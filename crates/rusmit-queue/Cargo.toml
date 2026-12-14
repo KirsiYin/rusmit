@@ -1,0 +1,18 @@
+[package]
+name = "rusmit-queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+rusmit-core = { workspace = true }
+rusmit-protocols = { workspace = true }
+rusmit-vfs = { workspace = true }
+uuid = { workspace = true }

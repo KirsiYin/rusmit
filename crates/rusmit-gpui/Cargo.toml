@@ -1,0 +1,46 @@
+[package]
+name = "rusmit-gpui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["gpui-native"]
+gpui-native = ["dep:gpui"]
+
+[[bin]]
+name = "rusmit"
+path = "src/main.rs"
+required-features = ["gpui-native"]
+
+[[bin]]
+name = "package-app"
+path = "src/bin/package_app.rs"
+
+[dependencies]
+chrono = { workspace = true }
+flate2 = { workspace = true }
+gpui = { workspace = true, optional = true }
+hex = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ssh-key = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+rusmit-core = { workspace = true }
+rusmit-favorites = { workspace = true }
+rusmit-protocols = { workspace = true }
+rusmit-queue = { workspace = true }
+rusmit-ssh = { workspace = true }
+rusmit-sync = { workspace = true }
+rusmit-vfs = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+russh = { workspace = true }
+russh-sftp = { workspace = true }

@@ -1,0 +1,104 @@
+services:
+  sftp:
+    image: atmoz/sftp:alpine
+    container_name: rusmit-testbed-sftp
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:2222:22"
+    environment:
+      SFTP_USERS: "testuser:testpass:1001::upload"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  ftps:
+    image: stilliard/pure-ftpd:hardened
+    container_name: rusmit-testbed-ftps
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:2121:21"
+      - "127.0.0.1:21100-21110:21100-21110"
+    environment:
+      FTP_USER_NAME: "testuser"
+      FTP_USER_PASS: "testpass"
+      FTP_USER_HOME: "/home/testuser"
+      PUBLICHOST: "127.0.0.1"
+      ADDED_FLAGS: "--tls=2 -p 21100:21110"
+    volumes:
+      - ./certs/pure-ftpd.pem:/etc/ssl/private/pure-ftpd.pem:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/21 && head -c 3 <&3 | grep -q 220'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  minio:
+    image: pgsty/minio:latest
+    container_name: rusmit-testbed-minio
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      MINIO_ROOT_USER: "minioadmin"
+      MINIO_ROOT_PASSWORD: "minioadmin"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  webdav:
+    image: httpd:2.4-alpine
+    container_name: rusmit-testbed-webdav
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./webdav/httpd.conf:/usr/local/apache2/conf/httpd.conf:ro
+    command:
+      - sh
+      - -c
+      - >-
+        if [ ! -e /usr/lib/apr-util-1/apr_dbm_gdbm-1.so ]; then apk add --no-cache apr-util-dbm_gdbm; fi &&
+        mkdir -p /usr/local/apache2/var /usr/local/apache2/htdocs/dav &&
+        printf 'ok\n' > /usr/local/apache2/htdocs/dav/.health &&
+        /usr/local/apache2/bin/htpasswd -bc /usr/local/apache2/conf/webdav.htpasswd testuser testpass &&
+        chown -R www-data:www-data /usr/local/apache2/var /usr/local/apache2/htdocs/dav &&
+        exec httpd-foreground
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://testuser:testpass@127.0.0.1:80/dav/.health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    container_name: rusmit-testbed-azurite
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:10001:10001"
+      - "127.0.0.1:10002:10002"
+    command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0
+    volumes:
+      - azurite_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('net').connect(10000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
+volumes:
+  minio_data:
+  azurite_data:

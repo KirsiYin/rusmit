@@ -1,0 +1,975 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use reqwest::{Client, Method, StatusCode};
+use rusmit_core::{ErrorKind, RusmitError, RusmitResult, TlsTrustPolicy, TrustDecision};
+use rusmit_protocols::{
+    parse_pasv_response, AzureConnection, AzureShareParser, SigV4Signer, WebDavConnection,
+    WebDavDepth,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const DEFAULT_AZURITE_ACCOUNT: &str = "devstoreaccount1";
+pub const DEFAULT_AZURITE_KEY: &str =
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockerTestbedConfig {
+    pub host: String,
+    pub sftp_port: u16,
+    pub sftp_user: String,
+    pub sftp_pass: String,
+    pub ftps_port: u16,
+    pub ftps_user: String,
+    pub ftps_pass: String,
+    pub ftps_cert_path: PathBuf,
+    pub minio_port: u16,
+    pub minio_access_key: String,
+    pub minio_secret_key: String,
+    pub webdav_port: u16,
+    pub webdav_user: String,
+    pub webdav_pass: String,
+    pub azurite_port: u16,
+    pub azurite_account: String,
+    pub azurite_key: String,
+}
+
+impl DockerTestbedConfig {
+    pub fn from_env_or_default() -> Self {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new("."));
+        let default_cert = workspace_root.join("infra/docker/certs/pure-ftpd.pem");
+
+        Self {
+            host: std::env::var("RUSMIT_TESTBED_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            sftp_port: env_u16("RUSMIT_TESTBED_SFTP_PORT", 2222),
+            sftp_user: std::env::var("RUSMIT_TESTBED_SFTP_USER")
+                .unwrap_or_else(|_| "testuser".into()),
+            sftp_pass: std::env::var("RUSMIT_TESTBED_SFTP_PASS")
+                .unwrap_or_else(|_| "testpass".into()),
+            ftps_port: env_u16("RUSMIT_TESTBED_FTPS_PORT", 2121),
+            ftps_user: std::env::var("RUSMIT_TESTBED_FTPS_USER")
+                .unwrap_or_else(|_| "testuser".into()),
+            ftps_pass: std::env::var("RUSMIT_TESTBED_FTPS_PASS")
+                .unwrap_or_else(|_| "testpass".into()),
+            ftps_cert_path: std::env::var("RUSMIT_TESTBED_FTPS_CERT")
+                .map(PathBuf::from)
+                .unwrap_or(default_cert),
+            minio_port: env_u16("RUSMIT_TESTBED_MINIO_PORT", 9000),
+            minio_access_key: std::env::var("RUSMIT_TESTBED_MINIO_USER")
+                .unwrap_or_else(|_| "minioadmin".into()),
+            minio_secret_key: std::env::var("RUSMIT_TESTBED_MINIO_PASS")
+                .unwrap_or_else(|_| "minioadmin".into()),
+            webdav_port: env_u16("RUSMIT_TESTBED_WEBDAV_PORT", 8080),
+            webdav_user: std::env::var("RUSMIT_TESTBED_WEBDAV_USER")
+                .unwrap_or_else(|_| "testuser".into()),
+            webdav_pass: std::env::var("RUSMIT_TESTBED_WEBDAV_PASS")
+                .unwrap_or_else(|_| "testpass".into()),
+            azurite_port: env_u16("RUSMIT_TESTBED_AZURITE_PORT", 10000),
+            azurite_account: std::env::var("RUSMIT_TESTBED_AZURITE_ACCOUNT")
+                .unwrap_or_else(|_| DEFAULT_AZURITE_ACCOUNT.into()),
+            azurite_key: std::env::var("RUSMIT_TESTBED_AZURITE_KEY")
+                .unwrap_or_else(|_| DEFAULT_AZURITE_KEY.into()),
+        }
+    }
+
+    pub fn sftp_addr(&self) -> String {
+        format!("{}:{}", self.host, self.sftp_port)
+    }
+
+    pub fn ftps_addr(&self) -> String {
+        format!("{}:{}", self.host, self.ftps_port)
+    }
+
+    pub fn minio_base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.minio_port)
+    }
+
+    pub fn webdav_base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.webdav_port)
+    }
+
+    pub fn azurite_base_url(&self) -> String {
+        format!("http://{}:{}", self.host, self.azurite_port)
+    }
+}
+
+fn env_u16(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+/// Builds a `reqwest::Client` with `.no_proxy()` so `HTTP_PROXY`/`HTTPS_PROXY`
+/// in the shell environment never intercepts `127.0.0.1` testbed requests.
+pub fn build_no_proxy_http_client() -> RusmitResult<Client> {
+    Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("http client init: {e}")))
+}
+
+#[derive(Debug)]
+struct PinnedTlsVerifier {
+    policy: TlsTrustPolicy,
+}
+
+impl ServerCertVerifier for PinnedTlsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fp = hex::encode(Sha256::digest(end_entity.as_ref()));
+        match self.policy.evaluate(&fp, false) {
+            TrustDecision::Trusted => Ok(ServerCertVerified::assertion()),
+            TrustDecision::Untrusted { reason } => Err(rustls::Error::General(reason)),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+        ]
+    }
+}
+
+fn load_ftps_trust_policy(cert_path: &Path) -> RusmitResult<TlsTrustPolicy> {
+    if !cert_path.exists() {
+        return Ok(TlsTrustPolicy::InsecureTestbedOnly);
+    }
+    let file = File::open(cert_path).map_err(|e| {
+        RusmitError::new(
+            ErrorKind::ConfigurationInvalid,
+            format!("failed to open FTPS cert {}: {e}", cert_path.display()),
+        )
+    })?;
+    let mut reader = BufReader::new(file);
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            RusmitError::malformed_response(format!("failed to parse FTPS PEM cert: {e}"))
+        })?;
+    let first = certs.first().ok_or_else(|| {
+        RusmitError::configuration_invalid("FTPS PEM file contains no certificates")
+    })?;
+    let fp = hex::encode(Sha256::digest(first.as_ref()));
+    Ok(TlsTrustPolicy::allow_fingerprint(fp))
+}
+
+fn build_ssh_kexinit_packet() -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.push(20u8); // SSH_MSG_KEXINIT
+    payload.extend_from_slice(&[0x42u8; 16]); // cookie
+    let name_lists = [
+        "curve25519-sha256,diffie-hellman-group14-sha256",
+        "ssh-ed25519,rsa-sha2-256",
+        "chacha20-poly1305@openssh.com,aes128-ctr",
+        "chacha20-poly1305@openssh.com,aes128-ctr",
+        "hmac-sha2-256",
+        "hmac-sha2-256",
+        "none",
+        "none",
+        "",
+        "",
+    ];
+    for list in name_lists {
+        let bytes = list.as_bytes();
+        payload.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        payload.extend_from_slice(bytes);
+    }
+    payload.push(0u8); // first_kex_packet_follows = false
+    payload.extend_from_slice(&0u32.to_be_bytes()); // reserved
+
+    let block_size = 8usize;
+    let unpadded = 4 + 1 + payload.len();
+    let mut padding_len = block_size - (unpadded % block_size);
+    if padding_len < 4 {
+        padding_len += block_size;
+    }
+    let packet_len = 1 + payload.len() + padding_len;
+
+    let mut packet = Vec::with_capacity(4 + packet_len);
+    packet.extend_from_slice(&(packet_len as u32).to_be_bytes());
+    packet.push(padding_len as u8);
+    packet.extend_from_slice(&payload);
+    packet.resize(packet.len() + padding_len, 0u8);
+    packet
+}
+
+/// Smoke 1: Connects to OpenSSH SFTP (`127.0.0.1:2222`), exchanges `SSH-2.0-` banners,
+/// and verifies the SSH_MSG_KEXINIT binary packet exchange.
+pub async fn smoke_sftp_handshake(cfg: &DockerTestbedConfig) -> RusmitResult<String> {
+    let addr = cfg.sftp_addr();
+    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| RusmitError::timeout("SFTP TCP connect timed out"))?
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP connect: {e}")))?;
+
+    let mut reader = TokioBufReader::new(stream);
+    let mut banner = String::new();
+    loop {
+        banner.clear();
+        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut banner))
+            .await
+            .map_err(|_| RusmitError::timeout("SFTP banner read timed out"))?
+            .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP banner: {e}")))?;
+        if n == 0 {
+            return Err(RusmitError::malformed_response(
+                "SFTP server closed connection before SSH banner",
+            ));
+        }
+        if banner.starts_with("SSH-2.0-") {
+            break;
+        }
+    }
+
+    let mut stream = reader.into_inner();
+    stream
+        .write_all(b"SSH-2.0-rusmit_testkit_0.1\r\n")
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP send banner: {e}")))?;
+
+    let kex_pkt = build_ssh_kexinit_packet();
+    stream
+        .write_all(&kex_pkt)
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP send KEXINIT: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP flush: {e}")))?;
+
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| RusmitError::timeout("SFTP KEXINIT length read timed out"))?
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP KEXINIT len: {e}")))?;
+
+    let pkt_len = u32::from_be_bytes(len_buf) as usize;
+    if !(2..=65536).contains(&pkt_len) {
+        return Err(RusmitError::malformed_response(format!(
+            "invalid SSH packet length {pkt_len}"
+        )));
+    }
+    let mut pkt_body = vec![0u8; pkt_len];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut pkt_body))
+        .await
+        .map_err(|_| RusmitError::timeout("SFTP KEXINIT body read timed out"))?
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("SFTP KEXINIT body: {e}")))?;
+
+    let padding_len = pkt_body[0] as usize;
+    if pkt_len < 2 + padding_len {
+        return Err(RusmitError::malformed_response(
+            "invalid SSH KEXINIT padding",
+        ));
+    }
+    let msg_type = pkt_body[1];
+    if msg_type != 20 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected SSH_MSG_KEXINIT (20), got {msg_type}"
+        )));
+    }
+
+    let _ = stream.shutdown().await;
+    Ok(banner.trim().to_string())
+}
+
+async fn read_ftp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> RusmitResult<(u16, String)> {
+    let mut first_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut first_line))
+        .await
+        .map_err(|_| RusmitError::timeout("FTP reply timed out"))?
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTP read: {e}")))?;
+    if n == 0 || first_line.len() < 3 {
+        return Err(RusmitError::malformed_response("truncated FTP reply"));
+    }
+    let code: u16 = first_line[..3]
+        .parse()
+        .map_err(|_| RusmitError::malformed_response(format!("bad FTP code: {first_line}")))?;
+    let mut full = first_line.clone();
+    if first_line.as_bytes().get(3) == Some(&b'-') {
+        let prefix = format!("{code:03} ");
+        loop {
+            let mut next = String::new();
+            let m = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut next))
+                .await
+                .map_err(|_| RusmitError::timeout("FTP multiline reply timed out"))?
+                .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTP read: {e}")))?;
+            if m == 0 {
+                return Err(RusmitError::malformed_response(
+                    "unexpected EOF in multiline FTP reply",
+                ));
+            }
+            full.push_str(&next);
+            if next.starts_with(&prefix) {
+                break;
+            }
+        }
+    }
+    Ok((code, full))
+}
+
+/// Smoke 2: Connects to Pure-FTPd (`127.0.0.1:2121`), negotiates `AUTH TLS`,
+/// verifies self-signed certificate via `TlsTrustPolicy`, logs in, runs `FEAT` and `PASV`,
+/// and closes cleanly with `QUIT`.
+pub async fn smoke_ftps_explicit_tls_and_list(cfg: &DockerTestbedConfig) -> RusmitResult<()> {
+    let addr = cfg.ftps_addr();
+    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| RusmitError::timeout("FTPS TCP connect timed out"))?
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS connect: {e}")))?;
+
+    let mut plain_reader = TokioBufReader::new(stream);
+    let (code, greeting) = read_ftp_reply(&mut plain_reader).await?;
+    if code != 220 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected 220 greeting, got {code}: {greeting}"
+        )));
+    }
+
+    let mut stream = plain_reader.into_inner();
+    stream
+        .write_all(b"AUTH TLS\r\n")
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("AUTH TLS write: {e}")))?;
+    let mut plain_reader = TokioBufReader::new(stream);
+    let (code, auth_reply) = read_ftp_reply(&mut plain_reader).await?;
+    if code != 234 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected 234 AUTH TLS, got {code}: {auth_reply}"
+        )));
+    }
+
+    let policy = load_ftps_trust_policy(&cfg.ftps_cert_path)?;
+    let verifier = Arc::new(PinnedTlsVerifier { policy });
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| RusmitError::new(ErrorKind::Internal, format!("rustls versions: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = ServerName::try_from(cfg.host.clone()).map_err(|e| {
+        RusmitError::configuration_invalid(format!("invalid FTPS server name: {e}"))
+    })?;
+
+    let tls_stream = tokio::time::timeout(
+        Duration::from_secs(10),
+        connector.connect(server_name, plain_reader.into_inner()),
+    )
+    .await
+    .map_err(|_| RusmitError::timeout("FTPS TLS handshake timed out"))?
+    .map_err(|e| RusmitError::new(ErrorKind::TlsUntrusted, format!("FTPS TLS error: {e}")))?;
+
+    let mut tls_reader = TokioBufReader::new(tls_stream);
+
+    tls_reader
+        .get_mut()
+        .write_all(format!("USER {}\r\n", cfg.ftps_user).as_bytes())
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS USER: {e}")))?;
+    let (code, reply) = read_ftp_reply(&mut tls_reader).await?;
+    if code != 331 {
+        return Err(RusmitError::auth_failed(format!(
+            "expected 331 after USER, got {code}: {reply}"
+        )));
+    }
+
+    tls_reader
+        .get_mut()
+        .write_all(format!("PASS {}\r\n", cfg.ftps_pass).as_bytes())
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS PASS: {e}")))?;
+    let (code, reply) = read_ftp_reply(&mut tls_reader).await?;
+    if code != 230 {
+        return Err(RusmitError::auth_failed(format!(
+            "expected 230 after PASS, got {code}: {reply}"
+        )));
+    }
+
+    tls_reader
+        .get_mut()
+        .write_all(b"FEAT\r\n")
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS FEAT: {e}")))?;
+    let (code, reply) = read_ftp_reply(&mut tls_reader).await?;
+    if code != 211 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected 211 FEAT, got {code}: {reply}"
+        )));
+    }
+
+    tls_reader
+        .get_mut()
+        .write_all(b"PASV\r\n")
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS PASV: {e}")))?;
+    let (code, pasv_reply) = read_ftp_reply(&mut tls_reader).await?;
+    if code != 227 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected 227 PASV, got {code}: {pasv_reply}"
+        )));
+    }
+    let pasv_endpoint = parse_pasv_response(&pasv_reply)?;
+    if !(21100..=21110).contains(&pasv_endpoint.port) {
+        return Err(RusmitError::malformed_response(format!(
+            "unexpected FTPS PASV port {} outside 21100..=21110",
+            pasv_endpoint.port
+        )));
+    }
+
+    tls_reader
+        .get_mut()
+        .write_all(b"QUIT\r\n")
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("FTPS QUIT: {e}")))?;
+    let (code, quit_reply) = read_ftp_reply(&mut tls_reader).await?;
+    if code != 221 {
+        return Err(RusmitError::malformed_response(format!(
+            "expected 221 QUIT, got {code}: {quit_reply}"
+        )));
+    }
+
+    let _ = tls_reader.into_inner().shutdown().await;
+    Ok(())
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_sigv4_request(
+    client: &Client,
+    cfg: &DockerTestbedConfig,
+    method: Method,
+    canonical_uri: &str,
+    body: &[u8],
+) -> RusmitResult<(StatusCode, Vec<u8>)> {
+    let now = Utc::now();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let region = "us-east-1";
+    let service = "s3";
+    let host_header = format!("{}:{}", cfg.host, cfg.minio_port);
+    let payload_hash = hex::encode(Sha256::digest(body));
+
+    let mut headers = BTreeMap::new();
+    headers.insert("host".to_string(), host_header.clone());
+    headers.insert("x-amz-content-sha256".to_string(), payload_hash.clone());
+    headers.insert("x-amz-date".to_string(), amz_date.clone());
+
+    let query_params = BTreeMap::new();
+    let canonical_request = SigV4Signer::canonical_request(
+        method.as_str(),
+        canonical_uri,
+        &query_params,
+        &headers,
+        &payload_hash,
+    );
+    let canonical_req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_req_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{}", cfg.minio_secret_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let auth_header = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}",
+        cfg.minio_access_key, scope, signature
+    );
+
+    let url = format!("{}{}", cfg.minio_base_url(), canonical_uri);
+    let resp = client
+        .request(method, &url)
+        .header("Host", &host_header)
+        .header("x-amz-content-sha256", &payload_hash)
+        .header("x-amz-date", &amz_date)
+        .header("Authorization", auth_header)
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("MinIO request: {e}")))?;
+
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("MinIO body: {e}")))?
+        .to_vec();
+    Ok((status, bytes))
+}
+
+/// Smoke 3: Verifies MinIO `/minio/health/live` == 200 and performs a SigV4-signed
+/// bucket create + `PUT`/`GET`/`DELETE` object + bucket teardown roundtrip.
+pub async fn smoke_minio_s3_health_and_sigv4(cfg: &DockerTestbedConfig) -> RusmitResult<()> {
+    let client = build_no_proxy_http_client()?;
+
+    let health_url = format!("{}/minio/health/live", cfg.minio_base_url());
+    let health = client
+        .get(&health_url)
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("MinIO health: {e}")))?;
+    if health.status() != StatusCode::OK {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("MinIO /minio/health/live returned {}", health.status()),
+        ));
+    }
+
+    let bucket = format!("rusmit-smoke-{}", Uuid::new_v4().simple());
+    let bucket_uri = format!("/{bucket}");
+    let object_uri = format!("/{bucket}/hello.txt");
+    let payload = b"rusmit-minio-sigv4-roundtrip";
+
+    let (status, body) = send_sigv4_request(&client, cfg, Method::PUT, &bucket_uri, b"").await?;
+    if status != StatusCode::OK && status != StatusCode::CONFLICT {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!(
+                "MinIO create bucket returned {status}: {}",
+                String::from_utf8_lossy(&body)
+            ),
+        ));
+    }
+
+    let result = async {
+        let (put_status, put_body) =
+            send_sigv4_request(&client, cfg, Method::PUT, &object_uri, payload).await?;
+        if put_status != StatusCode::OK {
+            return Err(RusmitError::new(
+                ErrorKind::NetworkIo,
+                format!(
+                    "MinIO PUT object returned {put_status}: {}",
+                    String::from_utf8_lossy(&put_body)
+                ),
+            ));
+        }
+
+        let (get_status, get_body) =
+            send_sigv4_request(&client, cfg, Method::GET, &object_uri, b"").await?;
+        if get_status != StatusCode::OK || get_body.as_slice() != payload {
+            return Err(RusmitError::new(
+                ErrorKind::MalformedResponse,
+                format!("MinIO GET mismatch (status {get_status})"),
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    let (del_obj_status, _) =
+        send_sigv4_request(&client, cfg, Method::DELETE, &object_uri, b"").await?;
+    let (del_bkt_status, _) =
+        send_sigv4_request(&client, cfg, Method::DELETE, &bucket_uri, b"").await?;
+
+    result?;
+    if !del_obj_status.is_success() && del_obj_status != StatusCode::NOT_FOUND {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("MinIO DELETE object cleanup returned {del_obj_status}"),
+        ));
+    }
+    if !del_bkt_status.is_success() && del_bkt_status != StatusCode::NOT_FOUND {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("MinIO DELETE bucket cleanup returned {del_bkt_status}"),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Smoke 4: Verifies Apache `mod_dav` WebDAV `OPTIONS`, `PROPFIND` (207 XML parsed with
+/// `quick-xml`), `PUT`, `GET`, and `DELETE` teardown.
+pub async fn smoke_webdav_propfind_and_roundtrip(cfg: &DockerTestbedConfig) -> RusmitResult<()> {
+    let client = build_no_proxy_http_client()?;
+    let auth_token = BASE64.encode(format!("{}:{}", cfg.webdav_user, cfg.webdav_pass));
+    let auth_header = format!("Basic {auth_token}");
+
+    let dav_root = format!("{}/dav/", cfg.webdav_base_url());
+    let opt_resp = client
+        .request(Method::OPTIONS, &dav_root)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV OPTIONS: {e}")))?;
+    if !opt_resp.status().is_success() {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("WebDAV OPTIONS returned {}", opt_resp.status()),
+        ));
+    }
+    let dav_cap = opt_resp
+        .headers()
+        .get("DAV")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !dav_cap.contains('1') || !dav_cap.contains('2') {
+        return Err(RusmitError::malformed_response(format!(
+            "WebDAV OPTIONS missing DAV 1,2 capability header: '{dav_cap}'"
+        )));
+    }
+
+    let propfind_method = Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
+    let (depth_key, depth_val) = WebDavConnection::depth_header(WebDavDepth::One);
+    let prop_resp = client
+        .request(propfind_method, &dav_root)
+        .header("Authorization", &auth_header)
+        .header(depth_key, depth_val)
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV PROPFIND: {e}")))?;
+    if prop_resp.status() != StatusCode::MULTI_STATUS {
+        return Err(RusmitError::malformed_response(format!(
+            "WebDAV PROPFIND expected 207 Multi-Status, got {}",
+            prop_resp.status()
+        )));
+    }
+    let prop_xml = prop_resp
+        .text()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV XML body: {e}")))?;
+
+    let mut xml = XmlReader::from_str(&prop_xml);
+    let mut saw_multistatus = false;
+    let mut saw_response = false;
+    loop {
+        match xml.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                if name.eq_ignore_ascii_case("multistatus") {
+                    saw_multistatus = true;
+                } else if name.eq_ignore_ascii_case("response") {
+                    saw_response = true;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(RusmitError::malformed_response(format!(
+                    "WebDAV PROPFIND XML parse failed: {e}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if !saw_multistatus || !saw_response {
+        return Err(RusmitError::malformed_response(
+            "WebDAV PROPFIND 207 missing multistatus/response elements",
+        ));
+    }
+
+    let file_url = format!("{}/dav/smoke-{}.txt", cfg.webdav_base_url(), Uuid::new_v4());
+    let payload = b"rusmit-webdav-smoke";
+
+    let roundtrip = async {
+        let put_resp = client
+            .put(&file_url)
+            .header("Authorization", &auth_header)
+            .body(payload.to_vec())
+            .send()
+            .await
+            .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV PUT: {e}")))?;
+        if !put_resp.status().is_success() {
+            return Err(RusmitError::new(
+                ErrorKind::NetworkIo,
+                format!("WebDAV PUT returned {}", put_resp.status()),
+            ));
+        }
+
+        let get_resp = client
+            .get(&file_url)
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV GET: {e}")))?;
+        if get_resp.status() != StatusCode::OK {
+            return Err(RusmitError::new(
+                ErrorKind::NetworkIo,
+                format!("WebDAV GET returned {}", get_resp.status()),
+            ));
+        }
+        let body = get_resp
+            .bytes()
+            .await
+            .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV GET body: {e}")))?;
+        if body.as_ref() != payload {
+            return Err(RusmitError::malformed_response(
+                "WebDAV GET payload mismatch",
+            ));
+        }
+        Ok(())
+    }
+    .await;
+
+    let del_resp = client
+        .delete(&file_url)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("WebDAV DELETE: {e}")))?;
+
+    roundtrip?;
+    if !del_resp.status().is_success() && del_resp.status() != StatusCode::NOT_FOUND {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("WebDAV DELETE cleanup returned {}", del_resp.status()),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_azurite_request(
+    client: &Client,
+    cfg: &DockerTestbedConfig,
+    method: Method,
+    path: &str,
+    query: &[(&str, &str)],
+    extra_x_ms: &[(&str, &str)],
+    body: &[u8],
+) -> RusmitResult<(StatusCode, Vec<u8>)> {
+    let ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let ms_version = "2021-08-06";
+    let content_length_str = if body.is_empty() {
+        String::new()
+    } else {
+        body.len().to_string()
+    };
+
+    let mut x_ms_headers: Vec<(&str, &str)> = vec![
+        ("x-ms-date", ms_date.as_str()),
+        ("x-ms-version", ms_version),
+    ];
+    x_ms_headers.extend_from_slice(extra_x_ms);
+    let canonical_headers = AzureConnection::canonicalize_x_ms_headers(&x_ms_headers);
+
+    // Path-style Azurite URLs have `/<account><path>` as the request URI path, so
+    // Azure SharedKey CanonicalizedResource is `/<account>/<account><path>`.
+    let mut canonical_resource =
+        format!("/{}/{}{}", cfg.azurite_account, cfg.azurite_account, path);
+    if !query.is_empty() {
+        let mut sorted_q = BTreeMap::new();
+        for (k, v) in query {
+            sorted_q.insert(k.to_ascii_lowercase(), *v);
+        }
+        for (k, v) in sorted_q {
+            canonical_resource.push_str(&format!("\n{k}:{v}"));
+        }
+    }
+
+    let string_to_sign = format!(
+        "{}\n\n\n{}\n\n\n\n\n\n\n\n\n{}\n{}",
+        method.as_str(),
+        content_length_str,
+        canonical_headers,
+        canonical_resource
+    );
+
+    let key_bytes = BASE64
+        .decode(&cfg.azurite_key)
+        .map_err(|e| RusmitError::configuration_invalid(format!("bad Azurite key: {e}")))?;
+    let sig = BASE64.encode(hmac_sha256(&key_bytes, string_to_sign.as_bytes()));
+    let auth_header = format!("SharedKey {}:{sig}", cfg.azurite_account);
+
+    let mut url = format!("{}/{}{}", cfg.azurite_base_url(), cfg.azurite_account, path);
+    if !query.is_empty() {
+        let qs = query
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.push('?');
+        url.push_str(&qs);
+    }
+
+    let mut req = client
+        .request(method, &url)
+        .header("x-ms-date", &ms_date)
+        .header("x-ms-version", ms_version)
+        .header("Authorization", auth_header);
+    for (k, v) in extra_x_ms {
+        req = req.header(*k, *v);
+    }
+    let resp = req
+        .body(body.to_vec())
+        .send()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("Azurite request: {e}")))?;
+    let status = resp.status();
+    let resp_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| RusmitError::new(ErrorKind::NetworkIo, format!("Azurite body: {e}")))?
+        .to_vec();
+    Ok((status, resp_bytes))
+}
+
+/// Smoke 5: Connects to Azurite (`127.0.0.1:10000`), executes SharedKey-signed
+/// container `PUT` + blob `PUT` + `GET` + container `DELETE` teardown.
+pub async fn smoke_azurite_blob_roundtrip(cfg: &DockerTestbedConfig) -> RusmitResult<()> {
+    let client = build_no_proxy_http_client()?;
+    let container = format!("smoke-{}", Uuid::new_v4().simple());
+    AzureShareParser::validate_container_name(&container)?;
+
+    let container_path = format!("/{container}");
+    let blob_path = format!("/{container}/hello.txt");
+    let payload = b"rusmit-azurite-sharedkey-roundtrip";
+
+    let (c_status, c_body) = send_azurite_request(
+        &client,
+        cfg,
+        Method::PUT,
+        &container_path,
+        &[("restype", "container")],
+        &[],
+        b"",
+    )
+    .await?;
+    if c_status != StatusCode::CREATED && c_status != StatusCode::CONFLICT {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!(
+                "Azurite create container returned {c_status}: {}",
+                String::from_utf8_lossy(&c_body)
+            ),
+        ));
+    }
+
+    let roundtrip = async {
+        let (p_status, p_body) = send_azurite_request(
+            &client,
+            cfg,
+            Method::PUT,
+            &blob_path,
+            &[],
+            &[("x-ms-blob-type", "BlockBlob")],
+            payload,
+        )
+        .await?;
+        if p_status != StatusCode::CREATED {
+            return Err(RusmitError::new(
+                ErrorKind::NetworkIo,
+                format!(
+                    "Azurite PUT blob returned {p_status}: {}",
+                    String::from_utf8_lossy(&p_body)
+                ),
+            ));
+        }
+
+        let (g_status, g_body) =
+            send_azurite_request(&client, cfg, Method::GET, &blob_path, &[], &[], b"").await?;
+        if g_status != StatusCode::OK || g_body.as_slice() != payload {
+            return Err(RusmitError::malformed_response(format!(
+                "Azurite GET blob mismatch (status {g_status})"
+            )));
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = send_azurite_request(&client, cfg, Method::DELETE, &blob_path, &[], &[], b"").await?;
+    let (dc_status, _) = send_azurite_request(
+        &client,
+        cfg,
+        Method::DELETE,
+        &container_path,
+        &[("restype", "container")],
+        &[],
+        b"",
+    )
+    .await?;
+
+    roundtrip?;
+    if !dc_status.is_success() && dc_status != StatusCode::NOT_FOUND {
+        return Err(RusmitError::new(
+            ErrorKind::NetworkIo,
+            format!("Azurite DELETE container cleanup returned {dc_status}"),
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_testbed_config_binds_loopback_ports() {
+        let cfg = DockerTestbedConfig::from_env_or_default();
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.sftp_port, 2222);
+        assert_eq!(cfg.ftps_port, 2121);
+        assert_eq!(cfg.minio_port, 9000);
+        assert_eq!(cfg.webdav_port, 8080);
+        assert_eq!(cfg.azurite_port, 10000);
+        assert!(cfg.minio_base_url().starts_with("http://127.0.0.1:"));
+        assert!(cfg.webdav_base_url().starts_with("http://127.0.0.1:"));
+        assert!(cfg.azurite_base_url().starts_with("http://127.0.0.1:"));
+    }
+}

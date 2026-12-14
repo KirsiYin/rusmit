@@ -1,0 +1,20 @@
+[package]
+name = "rusmit-vfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+md-5 = { workspace = true }
+notify = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+rusmit-core = { workspace = true }
+uuid = { workspace = true }

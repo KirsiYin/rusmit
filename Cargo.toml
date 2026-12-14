@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rusmit-core",
+    "crates/rusmit-vfs",
+    "crates/rusmit-ssh",
+    "crates/rusmit-protocols",
+    "crates/rusmit-queue",
+    "crates/rusmit-sync",
+    "crates/rusmit-favorites",
+    "crates/rusmit-cli",
+    "crates/rusmit-gpui",
+    "crates/rusmit-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = { version = "2", features = ["serde"] }
+tracing = "0.1"
+sha2 = "0.10"
+hex = "0.4"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+encoding_rs = "0.8"
+chardetng = "0.1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+hmac = "0.12"
+base64 = "0.22"
+quick-xml = "0.37"
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
+notify = "7"
+md-5 = "0.10"
+sha1 = "0.10"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+argon2 = "0.5"
+rand = "0.8"
+russh = "0.46"
+russh-sftp = "2.0"
+ssh-key = { version = "0.6", features = ["ed25519", "ecdsa", "rsa", "encryption", "rand_core"] }
+libloading = "0.8"
+mdns-sd = "0.11"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
+security-framework = "3"
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+flate2 = "1.1"
+rusmit-core = { path = "crates/rusmit-core" }
+rusmit-vfs = { path = "crates/rusmit-vfs" }
+rusmit-ssh = { path = "crates/rusmit-ssh" }
+rusmit-protocols = { path = "crates/rusmit-protocols" }
+rusmit-queue = { path = "crates/rusmit-queue" }
+rusmit-sync = { path = "crates/rusmit-sync" }
+rusmit-favorites = { path = "crates/rusmit-favorites" }
+rusmit-cli = { path = "crates/rusmit-cli" }
+rusmit-gpui = { path = "crates/rusmit-gpui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

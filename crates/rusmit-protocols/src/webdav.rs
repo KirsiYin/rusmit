@@ -1,0 +1,1372 @@
+use crate::connection::{
+    escape_public_url_path, ConnectionCredentials, ConnectionOptions, ProgressCallback,
+    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+};
+use crate::protocol::{ProtocolFamily, ProtocolKind};
+use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures::stream::StreamExt;
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use reqwest::{header, Client, Method, Response, StatusCode};
+use rusmit_core::{
+    build_rustls_client_config, run_with_cancel_and_timeout, CancellationToken, DeadlinePolicy,
+    ErrorKind, ProgressSnapshot, RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection,
+    TranscriptSink,
+};
+use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebDavDepth {
+    Zero,
+    One,
+    Infinity,
+}
+
+impl WebDavDepth {
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Zero => "0",
+            Self::One => "1",
+            Self::Infinity => "infinity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct DavCapabilities {
+    dav_levels: Vec<String>,
+    allowed_methods: Vec<String>,
+    supports_mod_exec: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WebDavSession {
+    client: Client,
+    origin_url: String,
+    auth_header: Option<String>,
+    current_dir: VfsPath,
+    cookies: Arc<Mutex<BTreeMap<String, String>>>,
+    capabilities: DavCapabilities,
+    deadline_policy: DeadlinePolicy,
+    transcript: Option<TranscriptSink>,
+}
+
+impl WebDavSession {
+    fn log_transcript(&self, dir: TranscriptDirection, line: &str) {
+        if let Some(sink) = &self.transcript {
+            sink.append(dir, line);
+        }
+    }
+
+    fn url_for_path(&self, path: &VfsPath, trailing_slash: bool) -> RusmitResult<String> {
+        let mut parsed = url::Url::parse(&self.origin_url).map_err(|e| {
+            RusmitError::configuration_invalid(format!("invalid WebDAV origin URL: {e}"))
+        })?;
+        {
+            let mut segs = parsed.path_segments_mut().map_err(|_| {
+                RusmitError::configuration_invalid("WebDAV origin URL cannot be a base")
+            })?;
+            segs.clear();
+            for seg in path.segments() {
+                segs.push(seg);
+            }
+            if trailing_slash && !path.is_root() {
+                segs.push("");
+            }
+        }
+        Ok(parsed.into())
+    }
+
+    fn apply_cookies_and_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(auth) = &self.auth_header {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        if let Ok(guard) = self.cookies.lock() {
+            if !guard.is_empty() {
+                let cookie_str = guard
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                req = req.header(header::COOKIE, cookie_str);
+            }
+        }
+        req
+    }
+
+    fn record_response_cookies(&self, resp: &Response) {
+        let Ok(mut guard) = self.cookies.lock() else {
+            return;
+        };
+        for val in resp.headers().get_all(header::SET_COOKIE) {
+            if let Ok(raw) = val.to_str() {
+                if let Some((kv, _)) = raw.split_once(';').or(Some((raw, ""))) {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        let key = k.trim();
+                        if !key.is_empty() {
+                            guard.insert(key.to_string(), v.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_request(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<reqwest::Body>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Response> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV request cancelled"));
+        }
+
+        self.log_transcript(TranscriptDirection::Outgoing, &format!("{method} {url}"));
+        let mut builder = self.client.request(method.clone(), url);
+        builder = self.apply_cookies_and_auth(builder);
+        for &(k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                self.log_transcript(TranscriptDirection::Outgoing, &format!("{k}: {v}"));
+            }
+            builder = builder.header(k, v);
+        }
+        if let Some(b) = body {
+            builder = builder.body(b);
+        }
+
+        let timeout = self.deadline_policy.io_timeout;
+        let resp = run_with_cancel_and_timeout(cancel, timeout, async {
+            builder.send().await.map_err(map_reqwest_error)
+        })
+        .await?;
+
+        self.log_transcript(
+            TranscriptDirection::Incoming,
+            &format!("{} {url} -> {}", method, resp.status()),
+        );
+        self.record_response_cookies(&resp);
+        Ok(resp)
+    }
+
+    async fn propfind_raw(
+        &self,
+        path: &VfsPath,
+        depth: WebDavDepth,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Vec<VfsNode>> {
+        let url = self.url_for_path(path, false)?;
+        let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:displayname/>
+    <D:getcontentlength/>
+    <D:getlastmodified/>
+    <D:resourcetype/>
+    <D:getetag/>
+  </D:prop>
+</D:propfind>"#;
+
+        let method = Method::from_bytes(b"PROPFIND").expect("valid PROPFIND method");
+        let (dk, dv) = WebDavConnection::depth_header(depth);
+        let resp = self
+            .send_request(
+                method,
+                &url,
+                &[(dk, dv), ("Content-Type", "application/xml; charset=utf-8")],
+                Some(reqwest::Body::from(propfind_body)),
+                cancel,
+            )
+            .await?;
+
+        let status = resp.status();
+        if status != StatusCode::MULTI_STATUS && !status.is_success() {
+            return Err(map_http_status(status, &resp, "PROPFIND failed"));
+        }
+
+        let xml_body =
+            run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
+                resp.text().await.map_err(map_reqwest_error)
+            })
+            .await?;
+
+        parse_propfind_multistatus(&xml_body, path, depth)
+    }
+}
+
+fn resolve_effective_trust_policy(
+    creds: &ConnectionCredentials,
+    options: &ConnectionOptions,
+) -> TlsTrustPolicy {
+    if !matches!(creds.trust_policy, TlsTrustPolicy::SystemRootsStrict) {
+        return creds.trust_policy.clone();
+    }
+    if options.insecure_testbed {
+        return TlsTrustPolicy::InsecureTestbedOnly;
+    }
+    if let Some(fp) = &options.pinned_fingerprint {
+        return TlsTrustPolicy::allow_fingerprint(fp);
+    }
+    creds.trust_policy.clone()
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> RusmitError {
+    if err.is_timeout() {
+        return RusmitError::timeout(format!("WebDAV request timed out: {err}"));
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        return RusmitError::tls_untrusted(format!("WebDAV TLS error: {err}"));
+    }
+    RusmitError::network_io(format!("WebDAV HTTP error: {err}"))
+}
+
+fn parse_retry_after_ms(resp: &Response) -> Option<u64> {
+    let val = resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?;
+    val.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|s| s.saturating_mul(1000))
+}
+
+fn map_http_status(status: StatusCode, resp: &Response, context: &str) -> RusmitError {
+    let code_str = format!("HTTP_{}", status.as_u16());
+    let kind = match status {
+        StatusCode::UNAUTHORIZED => ErrorKind::AuthenticationFailed,
+        StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
+        StatusCode::NOT_FOUND | StatusCode::GONE => ErrorKind::NotFound,
+        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => ErrorKind::AlreadyExists,
+        StatusCode::METHOD_NOT_ALLOWED => ErrorKind::AlreadyExists,
+        StatusCode::TOO_MANY_REQUESTS => {
+            return RusmitError::rate_limited(
+                parse_retry_after_ms(resp),
+                format!("{context}: HTTP 429"),
+            )
+            .with_protocol_code(code_str);
+        }
+        StatusCode::INSUFFICIENT_STORAGE => ErrorKind::QuotaExceeded,
+        StatusCode::NOT_IMPLEMENTED => ErrorKind::UnsupportedOperation,
+        StatusCode::RANGE_NOT_SATISFIABLE => ErrorKind::ConfigurationInvalid,
+        s if s.is_server_error() => ErrorKind::NetworkIo,
+        _ => ErrorKind::NetworkIo,
+    };
+    RusmitError::new(kind, format!("{context}: HTTP {status}")).with_protocol_code(code_str)
+}
+
+fn percent_decode_str(input: &str) -> RusmitResult<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            if let (Some(d1), Some(d2)) = (hex_val(h1), hex_val(h2)) {
+                let byte = (d1 << 4) | d2;
+                if byte == 0 {
+                    return Err(RusmitError::invalid_path(
+                        "WebDAV href contains percent-encoded NUL byte",
+                    ));
+                }
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == 0 {
+            return Err(RusmitError::malformed_response(
+                "WebDAV href contains NUL byte",
+            ));
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .map_err(|_| RusmitError::malformed_response("WebDAV href is not valid UTF-8"))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_href_to_path(raw_href: &str) -> RusmitResult<String> {
+    let trimmed = raw_href.trim();
+    let raw_path = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).map_err(|e| {
+            RusmitError::malformed_response(format!("invalid WebDAV href URL '{trimmed}': {e}"))
+        })?;
+        parsed.path().to_string()
+    } else {
+        trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string()
+    };
+    let decoded = percent_decode_str(&raw_path)?;
+    for seg in decoded.split('/') {
+        if seg == ".." {
+            return Err(RusmitError::invalid_path(format!(
+                "WebDAV href '{decoded}' contains path traversal"
+            )));
+        }
+    }
+    Ok(decoded)
+}
+
+fn parse_dav_datetime(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    None
+}
+
+#[derive(Default)]
+struct ParsedPropstat {
+    status_ok: bool,
+    is_collection: bool,
+    content_length: Option<u64>,
+    last_modified: Option<DateTime<Utc>>,
+    etag: Option<String>,
+    executable: Option<bool>,
+}
+
+#[derive(Default)]
+struct ParsedResponse {
+    href: Option<String>,
+    propstats: Vec<ParsedPropstat>,
+}
+
+pub fn parse_propfind_multistatus(
+    xml_body: &str,
+    queried_path: &VfsPath,
+    depth: WebDavDepth,
+) -> RusmitResult<Vec<VfsNode>> {
+    let mut reader = XmlReader::from_str(xml_body);
+    reader.config_mut().trim_text(true);
+
+    let mut saw_multistatus = false;
+    let mut current_resp: Option<ParsedResponse> = None;
+    let mut current_propstat: Option<ParsedPropstat> = None;
+    let mut in_resourcetype = false;
+    let mut active_tag: Option<String> = None;
+    let mut text_buf = String::new();
+    let mut responses: Vec<ParsedResponse> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                match local.as_str() {
+                    "multistatus" => saw_multistatus = true,
+                    "response" => current_resp = Some(ParsedResponse::default()),
+                    "propstat" => current_propstat = Some(ParsedPropstat::default()),
+                    "resourcetype" => in_resourcetype = true,
+                    "collection" if in_resourcetype => {
+                        if let Some(ps) = &mut current_propstat {
+                            ps.is_collection = true;
+                        }
+                    }
+                    "href" | "status" | "getcontentlength" | "getlastmodified" | "getetag"
+                    | "executable" => {
+                        active_tag = Some(local);
+                        text_buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if local == "collection" && in_resourcetype {
+                    if let Some(ps) = &mut current_propstat {
+                        ps.is_collection = true;
+                    }
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if active_tag.is_some() {
+                    let txt = e.unescape().map_err(|err| {
+                        RusmitError::malformed_response(format!("WebDAV XML text unescape: {err}"))
+                    })?;
+                    text_buf.push_str(&txt);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if active_tag.is_some() {
+                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                match local.as_str() {
+                    "resourcetype" => in_resourcetype = false,
+                    "propstat" => {
+                        if let (Some(resp), Some(ps)) = (&mut current_resp, current_propstat.take())
+                        {
+                            resp.propstats.push(ps);
+                        }
+                    }
+                    "response" => {
+                        if let Some(resp) = current_resp.take() {
+                            responses.push(resp);
+                        }
+                    }
+                    tag if active_tag.as_deref() == Some(tag) => {
+                        let val = text_buf.trim().to_string();
+                        match tag {
+                            "href" => {
+                                if let Some(resp) = &mut current_resp {
+                                    resp.href = Some(val);
+                                }
+                            }
+                            "status" => {
+                                if let Some(ps) = &mut current_propstat {
+                                    ps.status_ok = val.contains(" 200 ");
+                                }
+                            }
+                            "getcontentlength" => {
+                                if let Some(ps) = &mut current_propstat {
+                                    ps.content_length = val.parse::<u64>().ok();
+                                }
+                            }
+                            "getlastmodified" => {
+                                if let Some(ps) = &mut current_propstat {
+                                    ps.last_modified = parse_dav_datetime(&val);
+                                }
+                            }
+                            "getetag" => {
+                                if let Some(ps) = &mut current_propstat {
+                                    if !val.is_empty() {
+                                        ps.etag = Some(val);
+                                    }
+                                }
+                            }
+                            "executable" => {
+                                if let Some(ps) = &mut current_propstat {
+                                    ps.executable = Some(
+                                        val.eq_ignore_ascii_case("T")
+                                            || val.eq_ignore_ascii_case("true"),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        active_tag = None;
+                        text_buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(RusmitError::malformed_response(format!(
+                    "WebDAV 207 XML parse error: {e}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_multistatus {
+        return Err(RusmitError::malformed_response(
+            "WebDAV PROPFIND response missing <multistatus> root element",
+        ));
+    }
+
+    let queried_norm = queried_path.as_str().trim_end_matches('/');
+    let mut nodes = Vec::new();
+
+    for resp in responses {
+        let Some(raw_href) = resp.href else {
+            continue;
+        };
+        let decoded_href = decode_href_to_path(&raw_href)?;
+        let decoded_norm = decoded_href.trim_end_matches('/');
+
+        if depth == WebDavDepth::One && decoded_norm == queried_norm {
+            continue;
+        }
+        if depth == WebDavDepth::One && queried_norm.is_empty() && decoded_norm.is_empty() {
+            continue;
+        }
+
+        let vfs_path = VfsPath::parse(&decoded_href)?;
+        let name = vfs_path
+            .file_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| "/".to_string());
+
+        let mut is_collection = false;
+        let mut size_bytes = 0u64;
+        let mut modified_at = None;
+        let mut etag = None;
+        let mut executable = None;
+
+        for ps in resp.propstats {
+            if !ps.status_ok {
+                continue;
+            }
+            if ps.is_collection {
+                is_collection = true;
+            }
+            if let Some(sz) = ps.content_length {
+                size_bytes = sz;
+            }
+            if let Some(dt) = ps.last_modified {
+                modified_at = Some(dt);
+            }
+            if let Some(tag) = ps.etag {
+                etag = Some(tag);
+            }
+            if let Some(exec) = ps.executable {
+                executable = Some(exec);
+            }
+        }
+
+        let kind = if is_collection {
+            NodeKind::Folder
+        } else {
+            NodeKind::File
+        };
+        let mut node = VfsNode::new(name, vfs_path, kind, size_bytes);
+        node.modified_at = modified_at;
+        node.permissions.mode = Some(if is_collection || executable == Some(true) {
+            0o755
+        } else {
+            0o644
+        });
+        if let Some(tag) = etag {
+            node.extended_attributes.insert("etag".to_string(), tag);
+        }
+        nodes.push(node);
+    }
+
+    nodes.sort_by(VfsNode::compare_folders_first);
+    Ok(nodes)
+}
+
+pub struct WebDavConnection {
+    protocol: ProtocolKind,
+    options: ConnectionOptions,
+    transcript: Option<TranscriptSink>,
+    session: tokio::sync::Mutex<Option<WebDavSession>>,
+}
+
+impl std::fmt::Debug for WebDavConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebDavConnection")
+            .field("protocol", &self.protocol)
+            .field("options", &self.options)
+            .finish()
+    }
+}
+
+impl Default for WebDavConnection {
+    fn default() -> Self {
+        Self::new(ProtocolKind::WebDav)
+    }
+}
+
+impl WebDavConnection {
+    pub fn new(protocol: ProtocolKind) -> Self {
+        Self {
+            protocol,
+            options: ConnectionOptions::default(),
+            transcript: None,
+            session: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_options(protocol: ProtocolKind, options: ConnectionOptions) -> Self {
+        Self {
+            protocol,
+            options,
+            transcript: None,
+            session: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_transcript(mut self, transcript: TranscriptSink) -> Self {
+        self.transcript = Some(transcript);
+        self
+    }
+
+    pub fn set_transcript(&mut self, transcript: Option<TranscriptSink>) {
+        self.transcript = transcript;
+    }
+
+    pub fn depth_header(depth: WebDavDepth) -> (&'static str, &'static str) {
+        ("Depth", depth.as_header_value())
+    }
+
+    pub async fn dav_capabilities(&self) -> Option<(Vec<String>, Vec<String>, bool)> {
+        let guard = self.session.lock().await;
+        guard.as_ref().map(|s| {
+            (
+                s.capabilities.dav_levels.clone(),
+                s.capabilities.allowed_methods.clone(),
+                s.capabilities.supports_mod_exec,
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl RemoteConnection for WebDavConnection {
+    fn protocol(&self) -> ProtocolKind {
+        self.protocol
+    }
+
+    fn transcript(&self) -> Option<&TranscriptSink> {
+        self.transcript.as_ref()
+    }
+
+    fn as_streaming(&self) -> Option<&dyn StreamingRemoteConnection> {
+        Some(self)
+    }
+
+    async fn connect(
+        &mut self,
+        creds: &ConnectionCredentials,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if creds.protocol.family() != ProtocolFamily::WebDav {
+            return Err(RusmitError::configuration_invalid(format!(
+                "WebDavConnection cannot connect to non-WebDAV protocol {:?}",
+                creds.protocol
+            )));
+        }
+        self.protocol = creds.protocol;
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV connect cancelled"));
+        }
+
+        let scheme = if creds.protocol == ProtocolKind::WebDavHttps {
+            "https"
+        } else {
+            "http"
+        };
+        let port = if creds.port == 0 {
+            creds.protocol.default_port()
+        } else {
+            creds.port
+        };
+        let origin_url = format!("{scheme}://{}:{port}", creds.host);
+
+        let mut builder = Client::builder()
+            .no_proxy()
+            .connect_timeout(self.options.deadline_policy.connect_timeout)
+            .timeout(self.options.deadline_policy.io_timeout);
+
+        if creds.protocol == ProtocolKind::WebDavHttps {
+            let policy = resolve_effective_trust_policy(creds, &self.options);
+            let rustls_cfg = build_rustls_client_config(&policy)?;
+            builder = builder.use_preconfigured_tls(rustls_cfg);
+        }
+
+        let client = builder.build().map_err(|e| {
+            RusmitError::configuration_invalid(format!("failed to build WebDAV client: {e}"))
+        })?;
+
+        let auth_header = if !creds.username.is_empty() || creds.password_or_token.is_some() {
+            let pass = creds.password_or_token.as_deref().unwrap_or("");
+            let encoded = BASE64.encode(format!("{}:{pass}", creds.username));
+            Some(format!("Basic {encoded}"))
+        } else {
+            None
+        };
+
+        let initial_dir = creds.initial_path.clone().unwrap_or_else(VfsPath::root);
+        let mut sess = WebDavSession {
+            client,
+            origin_url,
+            auth_header,
+            current_dir: initial_dir.clone(),
+            cookies: Arc::new(Mutex::new(BTreeMap::new())),
+            capabilities: DavCapabilities::default(),
+            deadline_policy: self.options.deadline_policy.clone(),
+            transcript: self.transcript.clone(),
+        };
+
+        let probe_url = sess.url_for_path(&initial_dir, !initial_dir.is_root())?;
+        let opt_resp = sess
+            .send_request(Method::OPTIONS, &probe_url, &[], None, cancel)
+            .await?;
+
+        if !opt_resp.status().is_success() {
+            return Err(map_http_status(
+                opt_resp.status(),
+                &opt_resp,
+                "WebDAV OPTIONS failed",
+            ));
+        }
+
+        if let Some(dav_hdr) = opt_resp.headers().get("DAV").and_then(|v| v.to_str().ok()) {
+            sess.capabilities.dav_levels = dav_hdr
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(allow_hdr) = opt_resp
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+        {
+            sess.capabilities.allowed_methods = allow_hdr
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(server_hdr) = opt_resp
+            .headers()
+            .get(header::SERVER)
+            .and_then(|v| v.to_str().ok())
+        {
+            sess.capabilities.supports_mod_exec =
+                server_hdr.to_ascii_lowercase().contains("mod_exec");
+        }
+
+        // Verify auth and directory existence via PROPFIND Depth: 0
+        let _ = sess
+            .propfind_raw(&initial_dir, WebDavDepth::Zero, cancel)
+            .await?;
+
+        *self.session.lock().await = Some(sess);
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> RusmitResult<()> {
+        *self.session.lock().await = None;
+        Ok(())
+    }
+
+    async fn pwd(&self, cancel: &CancellationToken) -> RusmitResult<VfsPath> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV pwd cancelled"));
+        }
+        let guard = self.session.lock().await;
+        let sess = guard.as_ref().ok_or_else(|| {
+            RusmitError::configuration_invalid("WebDAV connection is not connected")
+        })?;
+        Ok(sess.current_dir.clone())
+    }
+
+    async fn change_dir(&mut self, path: &VfsPath, cancel: &CancellationToken) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV change_dir cancelled"));
+        }
+        let mut guard = self.session.lock().await;
+        let sess = guard.as_mut().ok_or_else(|| {
+            RusmitError::configuration_invalid("WebDAV connection is not connected")
+        })?;
+        let nodes = sess.propfind_raw(path, WebDavDepth::Zero, cancel).await?;
+        if let Some(node) = nodes.first() {
+            if !node.kind.is_folder_like() {
+                return Err(RusmitError::invalid_path(format!(
+                    "WebDAV path '{path}' is not a directory"
+                )));
+            }
+        }
+        sess.current_dir = path.clone();
+        Ok(())
+    }
+
+    async fn list_dir(
+        &self,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Vec<VfsNode>> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV list_dir cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        sess.propfind_raw(path, WebDavDepth::One, cancel).await
+    }
+
+    async fn stat(&self, path: &VfsPath, cancel: &CancellationToken) -> RusmitResult<VfsNode> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV stat cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let mut nodes = sess.propfind_raw(path, WebDavDepth::Zero, cancel).await?;
+        nodes
+            .pop()
+            .ok_or_else(|| RusmitError::not_found(format!("WebDAV path not found: {path}")))
+    }
+
+    async fn mkdir(
+        &self,
+        path: &VfsPath,
+        _perms: Option<&FilePermissions>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV mkdir cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(path, true)?;
+        let mkcol = Method::from_bytes(b"MKCOL").expect("valid MKCOL method");
+        let resp = sess.send_request(mkcol, &url, &[], None, cancel).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::CONFLICT {
+            return Err(RusmitError::not_found(format!(
+                "WebDAV MKCOL parent directory missing for '{path}'"
+            )));
+        }
+        Err(map_http_status(status, &resp, "WebDAV MKCOL failed"))
+    }
+
+    async fn download(
+        &self,
+        req: &TransferRequest,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Vec<u8>> {
+        req.validate()?;
+        let mut sink = Vec::new();
+        self.download_stream(req, &mut sink, None, cancel).await?;
+        Ok(sink)
+    }
+
+    async fn upload(
+        &self,
+        req: &TransferRequest,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        req.validate()?;
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV upload cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(&req.remote_path, false)?;
+        let total = bytes.len() as u64;
+        let resp = sess
+            .send_request(
+                Method::PUT,
+                &url,
+                &[],
+                Some(reqwest::Body::from(bytes.to_vec())),
+                cancel,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(map_http_status(resp.status(), &resp, "WebDAV PUT failed"));
+        }
+        Ok(total)
+    }
+
+    async fn delete(&self, path: &VfsPath, cancel: &CancellationToken) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV delete cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(path, false)?;
+        let resp = sess
+            .send_request(Method::DELETE, &url, &[], None, cancel)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(map_http_status(
+                resp.status(),
+                &resp,
+                "WebDAV DELETE failed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn rename(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV MOVE cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let src_url = sess.url_for_path(from, false)?;
+        let dst_url = sess.url_for_path(to, false)?;
+        let method = Method::from_bytes(b"MOVE").expect("valid MOVE method");
+        let resp = sess
+            .send_request(
+                method,
+                &src_url,
+                &[("Destination", dst_url.as_str()), ("Overwrite", "T")],
+                None,
+                cancel,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(map_http_status(resp.status(), &resp, "WebDAV MOVE failed"));
+        }
+        Ok(())
+    }
+
+    async fn move_node(
+        &self,
+        from: &VfsPath,
+        to_dir: &VfsPath,
+        new_name: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let dest = to_dir.join(new_name)?;
+        self.rename(from, &dest, cancel).await
+    }
+
+    async fn remote_copy(
+        &self,
+        from: &VfsPath,
+        to_dir: &VfsPath,
+        new_name: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV COPY cancelled"));
+        }
+        let dest = to_dir.join(new_name)?;
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let src_url = sess.url_for_path(from, false)?;
+        let dst_url = sess.url_for_path(&dest, false)?;
+        let method = Method::from_bytes(b"COPY").expect("valid COPY method");
+        let resp = sess
+            .send_request(
+                method,
+                &src_url,
+                &[("Destination", dst_url.as_str()), ("Overwrite", "T")],
+                None,
+                cancel,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(map_http_status(resp.status(), &resp, "WebDAV COPY failed"));
+        }
+        Ok(())
+    }
+
+    async fn change_attributes(
+        &self,
+        path: &VfsPath,
+        perms: &FilePermissions,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV PROPPATCH cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let exec_flag = perms
+            .mode
+            .map(|m| if (m & 0o111) != 0 { "T" } else { "F" })
+            .unwrap_or("F");
+        let body = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:lp2="http://apache.org/dav/props/">
+  <D:set>
+    <D:prop>
+      <lp2:executable>{exec_flag}</lp2:executable>
+    </D:prop>
+  </D:set>
+</D:propertyupdate>"#
+        );
+        let url = sess.url_for_path(path, false)?;
+        let method = Method::from_bytes(b"PROPPATCH").expect("valid PROPPATCH method");
+        let resp = sess
+            .send_request(
+                method,
+                &url,
+                &[("Content-Type", "application/xml; charset=utf-8")],
+                Some(reqwest::Body::from(body)),
+                cancel,
+            )
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::FORBIDDEN
+            || status == StatusCode::METHOD_NOT_ALLOWED
+            || status == StatusCode::NOT_IMPLEMENTED
+        {
+            return Err(RusmitError::unsupported(format!(
+                "WebDAV server rejected PROPPATCH executable attribute ({status})"
+            )));
+        }
+        if !status.is_success() && status != StatusCode::MULTI_STATUS {
+            return Err(map_http_status(status, &resp, "WebDAV PROPPATCH failed"));
+        }
+        Ok(())
+    }
+
+    async fn resolve_symlink(
+        &self,
+        _path: &VfsPath,
+        _cancel: &CancellationToken,
+    ) -> RusmitResult<VfsPath> {
+        Err(RusmitError::unsupported(
+            "WebDAV does not support symbolic link resolution",
+        ))
+    }
+
+    async fn create_symlink(
+        &self,
+        _link_path: &VfsPath,
+        _target: &VfsPath,
+        _cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        Err(RusmitError::unsupported(
+            "WebDAV does not support creating symbolic links",
+        ))
+    }
+
+    async fn public_url(&self, base_url: &str, path: &VfsPath) -> RusmitResult<String> {
+        escape_public_url_path(base_url, path)
+    }
+
+    async fn raw_command(
+        &self,
+        _command: &str,
+        _cancel: &CancellationToken,
+    ) -> RusmitResult<String> {
+        Err(RusmitError::unsupported(
+            "WebDAV does not support raw interactive commands",
+        ))
+    }
+
+    async fn keep_alive(&self, cancel: &CancellationToken) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV keep_alive cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(&sess.current_dir, !sess.current_dir.is_root())?;
+        let resp = sess
+            .send_request(Method::OPTIONS, &url, &[], None, cancel)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(map_http_status(
+                resp.status(),
+                &resp,
+                "WebDAV keep_alive OPTIONS failed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StreamingRemoteConnection for WebDavConnection {
+    async fn download_stream(
+        &self,
+        req: &TransferRequest,
+        sink: &mut (dyn AsyncWrite + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        req.validate()?;
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV download_stream cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(&req.remote_path, false)?;
+        let range_val;
+        let headers_slice: Vec<(&str, &str)> = if req.byte_offset > 0 {
+            range_val = format!("bytes={}-", req.byte_offset);
+            vec![("Range", range_val.as_str())]
+        } else {
+            Vec::new()
+        };
+
+        let resp = sess
+            .send_request(Method::GET, &url, &headers_slice, None, cancel)
+            .await?;
+        let status = resp.status();
+        if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+            return Err(map_http_status(status, &resp, "WebDAV GET failed"));
+        }
+
+        let content_len = resp.content_length().or(req.total_size);
+        let mut stream = resp.bytes_stream();
+        let mut total_written = 0u64;
+        let timeout = sess.deadline_policy.io_timeout;
+
+        while let Some(chunk_res) =
+            run_with_cancel_and_timeout(cancel, timeout, async { Ok(stream.next().await) }).await?
+        {
+            let chunk = chunk_res.map_err(map_reqwest_error)?;
+            sink.write_all(&chunk).await?;
+            total_written += chunk.len() as u64;
+            if let Some(cb) = progress {
+                cb(ProgressSnapshot {
+                    bytes_transferred: total_written,
+                    total_bytes: content_len,
+                    items_completed: 0,
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+        }
+
+        sink.flush().await?;
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: total_written,
+                total_bytes: content_len.or(Some(total_written)),
+                items_completed: 1,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+        Ok(total_written)
+    }
+
+    async fn upload_stream(
+        &self,
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        req.validate()?;
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("WebDAV upload_stream cancelled"));
+        }
+        let sess = {
+            let guard = self.session.lock().await;
+            guard.clone().ok_or_else(|| {
+                RusmitError::configuration_invalid("WebDAV connection is not connected")
+            })?
+        };
+        let url = sess.url_for_path(&req.remote_path, false)?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body_stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let body = reqwest::Body::wrap_stream(body_stream);
+
+        let item_label = req.remote_path.as_str().to_string();
+        let total_hint = req.total_size;
+        let timeout = sess.deadline_policy.io_timeout;
+
+        let producer = async {
+            let mut total_sent = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(RusmitError::cancelled("WebDAV upload_stream cancelled"));
+                }
+                let n = run_with_cancel_and_timeout(cancel, timeout, async {
+                    source.read(&mut buf).await.map_err(RusmitError::from)
+                })
+                .await?;
+                if n == 0 {
+                    break;
+                }
+                let chunk = Bytes::copy_from_slice(&buf[..n]);
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+                total_sent += n as u64;
+                if let Some(cb) = progress {
+                    cb(ProgressSnapshot {
+                        bytes_transferred: total_sent,
+                        total_bytes: total_hint,
+                        items_completed: 0,
+                        total_items: Some(1),
+                        bytes_per_second: 0,
+                        current_item: Some(item_label.clone()),
+                    });
+                }
+            }
+            drop(tx);
+            Ok(total_sent)
+        };
+
+        let sender = async {
+            let resp = sess
+                .send_request(Method::PUT, &url, &[], Some(body), cancel)
+                .await?;
+            if !resp.status().is_success() {
+                return Err(map_http_status(resp.status(), &resp, "WebDAV PUT failed"));
+            }
+            Ok(())
+        };
+
+        let (total_sent, ()) = tokio::try_join!(producer, sender)?;
+
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: total_sent,
+                total_bytes: total_hint.or(Some(total_sent)),
+                items_completed: 1,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+        Ok(total_sent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_depth_headers_format() {
+        assert_eq!(
+            WebDavConnection::depth_header(WebDavDepth::Zero),
+            ("Depth", "0")
+        );
+        assert_eq!(
+            WebDavConnection::depth_header(WebDavDepth::One),
+            ("Depth", "1")
+        );
+        assert_eq!(
+            WebDavConnection::depth_header(WebDavDepth::Infinity),
+            ("Depth", "infinity")
+        );
+    }
+
+    #[test]
+    fn parses_multistatus_propfind_namespaces_and_percent_decoding() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:lp1="DAV:" xmlns:lp2="http://apache.org/dav/props/">
+  <D:response>
+    <D:href>/dav/testdir/</D:href>
+    <D:propstat>
+      <D:prop>
+        <lp1:resourcetype><D:collection/></lp1:resourcetype>
+        <lp1:getlastmodified>Mon, 01 Jan 2025 00:00:00 GMT</lp1:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/testdir/sub%20folder/</D:href>
+    <D:propstat>
+      <D:prop>
+        <lp1:resourcetype><D:collection/></lp1:resourcetype>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/testdir/hello%20world.txt</D:href>
+    <D:propstat>
+      <D:prop>
+        <lp1:resourcetype/>
+        <lp1:getcontentlength>42</lp1:getcontentlength>
+        <lp1:getlastmodified>Tue, 02 Jan 2025 12:30:00 GMT</lp1:getlastmodified>
+        <lp1:getetag>"abc-123"</lp1:getetag>
+        <lp2:executable>T</lp2:executable>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop><D:missing/></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+        let base = VfsPath::parse("/dav/testdir").expect("base");
+        let nodes =
+            parse_propfind_multistatus(xml, &base, WebDavDepth::One).expect("parses 207 xml");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "sub folder");
+        assert_eq!(nodes[0].kind, NodeKind::Folder);
+        assert_eq!(nodes[1].name, "hello world.txt");
+        assert_eq!(nodes[1].kind, NodeKind::File);
+        assert_eq!(nodes[1].size_bytes, 42);
+        assert_eq!(nodes[1].permissions.mode, Some(0o755));
+        assert_eq!(
+            nodes[1].extended_attributes.get("etag").map(String::as_str),
+            Some("\"abc-123\"")
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_xml_and_traversal_href() {
+        let base = VfsPath::parse("/dav").expect("base");
+        let err = parse_propfind_multistatus("<unclosed", &base, WebDavDepth::One)
+            .expect_err("malformed XML rejected");
+        assert_eq!(err.kind, ErrorKind::MalformedResponse);
+
+        let trav_xml = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/../etc/passwd</D:href></D:response></D:multistatus>"#;
+        let trav_err = parse_propfind_multistatus(trav_xml, &base, WebDavDepth::One)
+            .expect_err("traversal href rejected");
+        assert_eq!(trav_err.kind, ErrorKind::InvalidPath);
+    }
+}
