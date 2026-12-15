@@ -459,6 +459,10 @@ impl PaneState {
     }
 }
 
+pub const MIN_SPLIT_RATIO: f32 = 0.18;
+pub const MAX_SPLIT_RATIO: f32 = 0.82;
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+
 #[derive(Debug, Clone)]
 pub struct TabState {
     pub id: Uuid,
@@ -469,6 +473,7 @@ pub struct TabState {
     pub active_error: Option<RusmitError>,
     pub active_pane: SelectedPane,
     pub split_mode: bool,
+    pub split_ratio: f32,
     pub link_folder_navigation: bool,
     pub inspector_open: bool,
 }
@@ -493,6 +498,7 @@ impl Default for TabState {
             active_error: None,
             active_pane: SelectedPane::Left,
             split_mode: true,
+            split_ratio: DEFAULT_SPLIT_RATIO,
             link_folder_navigation: false,
             inspector_open: false,
         }
@@ -530,6 +536,16 @@ impl TabState {
 
     pub fn new_child_cancel(&self) -> rusmit_core::CancellationToken {
         self.cancel_token.child_token()
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.split_ratio = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        }
+    }
+
+    pub fn reset_split_ratio(&mut self) {
+        self.split_ratio = DEFAULT_SPLIT_RATIO;
     }
 }
 

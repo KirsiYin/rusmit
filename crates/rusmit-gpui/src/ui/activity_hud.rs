@@ -2,10 +2,11 @@ use crate::state::ActiveSheet;
 use crate::ui::RootWindowView;
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
 use crate::ui::widgets::{
-    ButtonVariant, render_badge, render_button, render_checkbox, render_icon_button,
-    render_modal_overlay, render_popover_panel,
+    ButtonVariant, build_hover_tooltip, format_eta_seconds, format_transfer_bytes, render_badge,
+    render_button, render_checkbox, render_icon_button, render_modal_overlay, render_popover_panel,
+    render_progress_bar,
 };
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 use rusmit_queue::JobState;
 use rusmit_vfs::ConflictMode;
 use uuid::Uuid;
@@ -525,7 +526,7 @@ pub fn render_conflict_sheet(
                     let tab_id = tab.id;
                     let cancel = tab.new_child_cancel();
                     let bridge = v.engine.clone();
-                    v.spawn_engine(
+                    v.spawn_transfer_with_live_progress(
                         window,
                         cx,
                         async move {
@@ -707,6 +708,7 @@ fn render_job_row(
     let paused = hud.is_paused(job_id);
     let is_terminal = job.state.is_terminal();
     let job_err = hud.job_errors.get(&job_id).cloned();
+    let byte_prog = hud.job_progress.get(&job_id).copied().unwrap_or_default();
     let view_ent_pause = cx.entity();
     let view_ent_cancel = cx.entity();
     let view_ent_remove = cx.entity();
@@ -719,6 +721,73 @@ fn render_job_row(
         _ => palette.accent,
     };
 
+    let src_name = job
+        .source_path
+        .file_name()
+        .unwrap_or(job.source_path.as_str());
+    let tip_title: SharedString = src_name.to_string().into();
+    let tip_paths: SharedString = format!(
+        "{} → {}",
+        job.source_path.as_str(),
+        job.destination_path.as_str()
+    )
+    .into();
+
+    let bar_fraction = match job.state {
+        JobState::Completed => Some(1.0),
+        JobState::Queued => Some(0.0),
+        _ => byte_prog.fraction(),
+    };
+    let telemetry_text = match job.state {
+        JobState::Queued => "Queued".to_string(),
+        JobState::AcquiringConnection => "Connecting…".to_string(),
+        JobState::Completed => match byte_prog.total_bytes {
+            Some(tb) if tb > 0 => format!("{} transferred (100%)", format_transfer_bytes(tb)),
+            _ if byte_prog.bytes_transferred > 0 => format!(
+                "{} transferred",
+                format_transfer_bytes(byte_prog.bytes_transferred)
+            ),
+            _ => "Completed".to_string(),
+        },
+        JobState::Failed => "Failed".to_string(),
+        JobState::Cancelled => "Cancelled".to_string(),
+        JobState::Running | JobState::Paused => {
+            let done_s = format_transfer_bytes(byte_prog.bytes_transferred);
+            let mut parts = Vec::new();
+            if let Some(tb) = byte_prog.total_bytes {
+                let pct = if tb == 0 {
+                    100
+                } else {
+                    ((byte_prog.bytes_transferred as f64 * 100.0 / tb as f64).clamp(0.0, 100.0))
+                        as u8
+                };
+                parts.push(format!("{done_s} / {} ({pct}%)", format_transfer_bytes(tb)));
+                if job.state == JobState::Running && byte_prog.bytes_per_second > 0 {
+                    parts.push(format!(
+                        "{}/s",
+                        format_transfer_bytes(byte_prog.bytes_per_second)
+                    ));
+                    let rem = tb.saturating_sub(byte_prog.bytes_transferred);
+                    if let Some(eta) = format_eta_seconds(rem, byte_prog.bytes_per_second) {
+                        parts.push(eta);
+                    }
+                }
+            } else {
+                parts.push(done_s);
+                if job.state == JobState::Running && byte_prog.bytes_per_second > 0 {
+                    parts.push(format!(
+                        "{}/s",
+                        format_transfer_bytes(byte_prog.bytes_per_second)
+                    ));
+                }
+            }
+            if job.state == JobState::Paused {
+                parts.push("Paused".to_string());
+            }
+            parts.join(" • ")
+        }
+    };
+
     div()
         .id(("job-row", ix))
         .p(px(8.))
@@ -728,7 +797,10 @@ fn render_job_row(
         .border_color(palette.border_subtle)
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(5.))
+        .tooltip(move |_, cx| {
+            build_hover_tooltip(tip_title.clone(), Some(tip_paths.clone()), palette, cx)
+        })
         .child(
             div()
                 .flex()
@@ -743,13 +815,7 @@ fn render_job_row(
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .truncate()
-                        .child(format!(
-                            "{} → {}",
-                            job.source_path
-                                .file_name()
-                                .unwrap_or(job.source_path.as_str()),
-                            job.destination_path.as_str()
-                        )),
+                        .child(format!("{src_name} → {}", job.destination_path.as_str())),
                 )
                 .child(
                     div()
@@ -776,6 +842,23 @@ fn render_job_row(
                             ))
                         }),
                 ),
+        )
+        .when(
+            !matches!(job.state, JobState::Cancelled | JobState::Failed),
+            |col| {
+                col.child(render_progress_bar(
+                    bar_fraction,
+                    state_color,
+                    palette.badge_bg,
+                    5.0,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(telemetry_text.clone()),
+                )
+            },
         )
         .when_some(job_err, |col, err_msg| {
             col.child(

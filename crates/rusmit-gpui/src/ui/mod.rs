@@ -1300,6 +1300,8 @@ pub struct RootWindowView {
     pub active_dropdown: Option<String>,
     pub context_menu: Option<ContextMenuState>,
     pub oauth_cancel_token: Option<CancellationToken>,
+    pub dual_pane_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    pub resizing_dual_pane: bool,
 }
 
 impl Focusable for RootWindowView {
@@ -1329,6 +1331,8 @@ impl RootWindowView {
             active_dropdown: None,
             context_menu: None,
             oauth_cancel_token: None,
+            dual_pane_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            resizing_dual_pane: false,
         };
         let initial_palette = ThemePalette::for_mode(view.state.preferences.theme, Some(window));
         view.inputs.sync_palette(initial_palette, cx);
@@ -1366,6 +1370,73 @@ impl RootWindowView {
         });
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(val) = rx.await {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    on_done(this, val, window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn spawn_transfer_with_live_progress<T, Fut, Done>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        fut: Fut,
+        on_done: Done,
+    ) where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+        Done: FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let (tick_tx, mut tick_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Vec<rusmit_queue::LiveJobProgress>>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<T>();
+        let bridge_for_ticks = Arc::clone(&self.engine);
+
+        self.engine.runtime_handle().spawn(async move {
+            let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_ticker = Arc::clone(&stop_flag);
+            let tick_tx_loop = tick_tx.clone();
+            let bridge_loop = Arc::clone(&bridge_for_ticks);
+
+            let ticker = tokio::spawn(async move {
+                // Emit initial snapshot quickly right after enqueue
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(80));
+                while !stop_ticker.load(std::sync::atomic::Ordering::Relaxed) {
+                    interval.tick().await;
+                    if stop_ticker.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let snap = bridge_loop.live_queue_snapshot();
+                    if tick_tx_loop.send(snap).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let val = fut.await;
+            stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            ticker.abort();
+            let _ = tick_tx.send(bridge_for_ticks.live_queue_snapshot());
+            let _ = done_tx.send(val);
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Some(snap) = tick_rx.recv().await {
+                let alive = weak
+                    .update_in(cx, |this, _, cx| {
+                        this.state.activity_hud.apply_live_snapshot(&snap);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+            }
+            if let Ok(val) = done_rx.await {
                 let _ = weak.update_in(cx, |this, window, cx| {
                     on_done(this, val, window, cx);
                     cx.notify();
@@ -2326,9 +2397,13 @@ impl RootWindowView {
             }
         }
 
+        let item_count = payload.items.len();
+        self.set_status(format!("Transferring {item_count} item(s)…"), false);
+        cx.notify();
+
         let bridge = self.engine.clone();
 
-        self.spawn_engine(
+        self.spawn_transfer_with_live_progress(
             window,
             cx,
             async move {
@@ -2336,23 +2411,25 @@ impl RootWindowView {
                     .enqueue_drag_drop(tab_id, &payload, &dest_endpoint)
                     .await?;
                 let report = bridge.run_pending_transfers(&cancel).await?;
+                let live = bridge.live_queue_snapshot();
                 let jobs = bridge.queue_jobs_snapshot().await;
                 let errs = bridge.queue_job_errors_snapshot().await;
-                Ok::<_, rusmit_core::RusmitError>((ids.len(), report, jobs, errs))
+                Ok::<_, rusmit_core::RusmitError>((ids.len(), report, live, jobs, errs))
             },
             |this, res, window, cx| match res {
-                Ok((queued, report, jobs, errs)) => {
+                Ok((queued, report, live, jobs, errs)) => {
+                    this.state.activity_hud.apply_live_snapshot(&live);
                     if report.failed > 0 {
                         for j in &jobs {
-                            if j.state == rusmit_queue::JobState::Failed {
-                                if let Some(msg) = errs.get(&j.id) {
-                                    this.state.activity_hud.last_error = Some(msg.clone());
-                                    this.state.group_error.push_error(
-                                        j.destination_path.as_str(),
-                                        msg.clone(),
-                                        true,
-                                    );
-                                }
+                            if j.state == rusmit_queue::JobState::Failed
+                                && let Some(msg) = errs.get(&j.id)
+                            {
+                                this.state.activity_hud.last_error = Some(msg.clone());
+                                this.state.group_error.push_error(
+                                    j.destination_path.as_str(),
+                                    msg.clone(),
+                                    true,
+                                );
                             }
                         }
                     }
@@ -2363,8 +2440,11 @@ impl RootWindowView {
                     this.refresh_active_tab_panes(window, cx);
                     this.set_status(
                         format!(
-                            "Transferred {}/{} item(s) ({} failed)",
-                            report.completed, queued, report.failed
+                            "Transferred {}/{} item(s) ({}, {} failed)",
+                            report.completed,
+                            queued,
+                            widgets::format_transfer_bytes(report.bytes_transferred),
+                            report.failed
                         ),
                         report.failed > 0,
                     );
@@ -2440,25 +2520,29 @@ impl RootWindowView {
             .active_tab()
             .new_child_cancel();
         let bridge = self.engine.clone();
-        self.spawn_engine(
+        self.spawn_transfer_with_live_progress(
             window,
             cx,
             async move {
                 let report = bridge.run_pending_transfers(&cancel).await?;
+                let live = bridge.live_queue_snapshot();
                 let jobs = bridge.queue_jobs_snapshot().await;
                 let errs = bridge.queue_job_errors_snapshot().await;
-                Ok::<_, rusmit_core::RusmitError>((report, jobs, errs))
+                Ok::<_, rusmit_core::RusmitError>((report, live, jobs, errs))
             },
             |this, res, window, cx| match res {
-                Ok((rep, jobs, errs)) => {
+                Ok((rep, live, jobs, errs)) => {
+                    this.state.activity_hud.apply_live_snapshot(&live);
                     this.state.activity_hud.jobs = jobs;
                     this.state.activity_hud.job_errors = errs;
                     this.refresh_queue_snapshot(cx);
                     this.refresh_active_tab_panes(window, cx);
                     this.set_status(
                         format!(
-                            "Queue finished: {} completed, {} failed",
-                            rep.completed, rep.failed
+                            "Queue finished: {} completed ({}), {} failed",
+                            rep.completed,
+                            widgets::format_transfer_bytes(rep.bytes_transferred),
+                            rep.failed
                         ),
                         rep.failed > 0,
                     );
@@ -3059,6 +3143,45 @@ impl Render for RootWindowView {
             .flex_col()
             .bg(palette.window_bg)
             .text_color(palette.text_primary)
+            .on_mouse_move(cx.listener(|v, ev: &gpui::MouseMoveEvent, _, cx| {
+                if v.resizing_dual_pane {
+                    if !ev.dragging() {
+                        v.resizing_dual_pane = false;
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(bounds) = v.dual_pane_bounds.get() {
+                        let w = f32::from(bounds.size.width);
+                        if w > 80.0 {
+                            let rel_x = f32::from(ev.position.x - bounds.origin.x);
+                            v.state
+                                .active_window_mut()
+                                .dual_pane
+                                .active_tab_mut()
+                                .set_split_ratio(rel_x / w);
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _: &gpui::MouseUpEvent, _, cx| {
+                    if v.resizing_dual_pane {
+                        v.resizing_dual_pane = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _: &gpui::MouseUpEvent, _, cx| {
+                    if v.resizing_dual_pane {
+                        v.resizing_dual_pane = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|v, _: &CmdEscapeModal, window, cx| {
                 if v.state.confirm_quit_prompt_open {
                     v.state.cancel_quit();
@@ -3244,6 +3367,178 @@ impl Render for RootWindowView {
                     .child(inspector_el),
             )
             .child(transcript_el)
+            // Prominent Live Transfer Progress Strip (auto-shown while transfers are active)
+            .when(active_jobs > 0, |col| {
+                let prog = self.state.activity_hud.progress.clone();
+                let all_paused = self
+                    .state
+                    .activity_hud
+                    .jobs
+                    .iter()
+                    .filter(|j| !j.state.is_terminal())
+                    .all(|j| j.state == rusmit_queue::JobState::Paused);
+                let any_running = self
+                    .state
+                    .activity_hud
+                    .jobs
+                    .iter()
+                    .any(|j| j.state == rusmit_queue::JobState::Running);
+                let current_name = prog
+                    .current_item
+                    .clone()
+                    .unwrap_or_else(|| "item".to_string());
+                let action_prefix = if all_paused {
+                    "Paused"
+                } else if any_running {
+                    "Transferring"
+                } else {
+                    "Connecting"
+                };
+                let bar_fraction = prog.total_bytes.map(|tb| {
+                    if tb == 0 {
+                        1.0
+                    } else {
+                        (prog.bytes_transferred as f64 / tb as f64).clamp(0.0, 1.0) as f32
+                    }
+                });
+                let metrics_summary = {
+                    let mut parts = Vec::new();
+                    let done_str = widgets::format_transfer_bytes(prog.bytes_transferred);
+                    if let Some(tb) = prog.total_bytes {
+                        let pct = if tb == 0 {
+                            100
+                        } else {
+                            ((prog.bytes_transferred as f64 * 100.0 / tb as f64).clamp(0.0, 100.0))
+                                as u8
+                        };
+                        parts.push(format!(
+                            "{done_str} / {} ({pct}%)",
+                            widgets::format_transfer_bytes(tb)
+                        ));
+                        if prog.bytes_per_second > 0 {
+                            parts.push(format!(
+                                "{}/s",
+                                widgets::format_transfer_bytes(prog.bytes_per_second)
+                            ));
+                            let rem = tb.saturating_sub(prog.bytes_transferred);
+                            if let Some(eta) =
+                                widgets::format_eta_seconds(rem, prog.bytes_per_second)
+                            {
+                                parts.push(eta);
+                            }
+                        }
+                    } else if any_running {
+                        parts.push(done_str);
+                        if prog.bytes_per_second > 0 {
+                            parts.push(format!(
+                                "{}/s",
+                                widgets::format_transfer_bytes(prog.bytes_per_second)
+                            ));
+                        }
+                    } else {
+                        parts.push("Preparing transfer…".to_string());
+                    }
+                    parts.push(format!("{active_jobs} remaining"));
+                    parts.join(" • ")
+                };
+
+                let view_ent_pop = cx.entity();
+                let view_ent_cancel = cx.entity();
+                let bar_color = if all_paused {
+                    palette.warning
+                } else {
+                    palette.accent
+                };
+
+                col.child(
+                    div()
+                        .id("live-transfer-progress-strip")
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .bg(palette.surface_alt_bg)
+                        .border_t_1()
+                        .border_color(palette.accent.opacity(0.45))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(render_icon(IconKind::Activity, 14.0, bar_color))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .truncate()
+                                                .child(format!("{action_prefix}: {current_name}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_secondary)
+                                                .child(metrics_summary),
+                                        )
+                                        .child(render_button(
+                                            "live-strip-details-btn",
+                                            "Details",
+                                            ButtonVariant::Secondary,
+                                            false,
+                                            palette,
+                                            move |_, cx| {
+                                                view_ent_pop.update(cx, |v, cx| {
+                                                    v.activity_popover_open = true;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                        .child(render_button(
+                                            "live-strip-cancel-btn",
+                                            "Cancel",
+                                            ButtonVariant::Danger,
+                                            false,
+                                            palette,
+                                            move |_, cx| {
+                                                view_ent_cancel.update(cx, |v, cx| {
+                                                    v.engine.queue_controller().cancel_all();
+                                                    v.state.activity_hud.apply_live_snapshot(
+                                                        &v.engine.live_queue_snapshot(),
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(widgets::render_progress_bar(
+                            bar_fraction,
+                            bar_color,
+                            palette.badge_bg,
+                            6.0,
+                        )),
+                )
+            })
             // Bottom Activity & Status Bar
             .when(show_activity_bar, |col| {
                 let view_ent_hud = cx.entity();

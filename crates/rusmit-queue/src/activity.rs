@@ -16,7 +16,9 @@ use rusmit_vfs::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
@@ -128,11 +130,35 @@ pub struct QueueRunReport {
     pub used_fxp_count: usize,
 }
 
+const UNKNOWN_TOTAL_BYTES: u64 = u64::MAX;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveJobProgress {
+    pub job: TransferJob,
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+    pub bytes_per_second: u64,
+}
+
+fn compute_bps(delta_bytes: u64, elapsed: Duration) -> u64 {
+    let secs = elapsed.as_secs_f64();
+    if secs < 0.03 || delta_bytes == 0 {
+        0
+    } else {
+        (delta_bytes as f64 / secs) as u64
+    }
+}
+
 #[derive(Debug, Clone)]
 struct JobRuntimeControl {
+    order: usize,
+    job_meta: TransferJob,
     cancel: CancellationToken,
     pause_tx: watch::Sender<bool>,
     state: Arc<Mutex<JobState>>,
+    bytes_done: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+    bytes_per_sec: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -237,6 +263,46 @@ impl ActivityQueueController {
 
     pub fn subscribe_progress(&self) -> broadcast::Receiver<ProgressSnapshot> {
         self.progress_tx.subscribe()
+    }
+
+    /// Lock-free (with respect to `ActivityQueue`'s async execution lock) snapshot
+    /// of all tracked jobs and their live atomic byte counts and transfer speeds.
+    pub fn live_jobs_snapshot(&self) -> Vec<LiveJobProgress> {
+        let Ok(guard) = self.controls.lock() else {
+            return Vec::new();
+        };
+        let mut items: Vec<(usize, LiveJobProgress)> = guard
+            .values()
+            .map(|ctrl| {
+                let mut job = ctrl.job_meta.clone();
+                if let Ok(st) = ctrl.state.lock() {
+                    job.state = *st;
+                }
+                let raw_total = ctrl.total_bytes.load(Ordering::Relaxed);
+                let total_bytes = if raw_total == UNKNOWN_TOTAL_BYTES {
+                    None
+                } else {
+                    Some(raw_total)
+                };
+                let bytes_transferred = ctrl.bytes_done.load(Ordering::Relaxed);
+                let bytes_per_second = if job.state == JobState::Running {
+                    ctrl.bytes_per_sec.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                (
+                    ctrl.order,
+                    LiveJobProgress {
+                        job,
+                        bytes_transferred,
+                        total_bytes,
+                        bytes_per_second,
+                    },
+                )
+            })
+            .collect();
+        items.sort_by_key(|(ord, _)| *ord);
+        items.into_iter().map(|(_, p)| p).collect()
     }
 }
 
@@ -353,9 +419,14 @@ impl ActivityQueue {
 
         let (pause_tx, _) = watch::channel(false);
         let control = JobRuntimeControl {
+            order,
+            job_meta: job.clone(),
             cancel: CancellationToken::new(),
             pause_tx,
             state: Arc::new(Mutex::new(job.state)),
+            bytes_done: Arc::new(AtomicU64::new(0)),
+            total_bytes: Arc::new(AtomicU64::new(UNKNOWN_TOTAL_BYTES)),
+            bytes_per_sec: Arc::new(AtomicU64::new(0)),
         };
 
         if let Ok(mut guard) = self.controls.lock() {
@@ -558,6 +629,9 @@ impl ActivityQueue {
             let queue_cancel = cancel.clone();
             let pause_rx = rec.control.pause_tx.subscribe();
             let ctrl_state = Arc::clone(&rec.control.state);
+            let bytes_done = Arc::clone(&rec.control.bytes_done);
+            let total_bytes = Arc::clone(&rec.control.total_bytes);
+            let bytes_per_sec = Arc::clone(&rec.control.bytes_per_sec);
             let sem_clone = Arc::clone(&sem);
             let pool_clone = pool.clone();
             let factory_clone = Arc::clone(factory);
@@ -606,6 +680,9 @@ impl ActivityQueue {
                         progress_tx,
                         max_retries,
                         prefer_fxp,
+                        bytes_done,
+                        total_bytes,
+                        bytes_per_sec,
                     },
                     ctrl_state,
                     pause_rx,
@@ -631,6 +708,19 @@ impl ActivityQueue {
                         rec.checksum_sha256 = outcome.checksum_sha256;
                         rec.used_fxp = outcome.used_fxp;
                         rec.last_error = outcome.error;
+                        rec.control.bytes_per_sec.store(0, Ordering::Relaxed);
+                        if outcome.final_state == JobState::Completed {
+                            let known_total = rec.control.total_bytes.load(Ordering::Relaxed);
+                            let final_done = if known_total != UNKNOWN_TOTAL_BYTES {
+                                known_total.max(outcome.bytes_transferred)
+                            } else {
+                                rec.control
+                                    .total_bytes
+                                    .store(outcome.bytes_transferred, Ordering::Relaxed);
+                                outcome.bytes_transferred
+                            };
+                            rec.control.bytes_done.store(final_done, Ordering::Relaxed);
+                        }
                         set_ctrl_state(&rec.control, outcome.final_state);
                     }
                     match outcome.final_state {
@@ -709,6 +799,9 @@ struct JobExecParams {
     progress_tx: broadcast::Sender<ProgressSnapshot>,
     max_retries: u32,
     prefer_fxp: bool,
+    bytes_done: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
+    bytes_per_sec: Arc<AtomicU64>,
 }
 
 struct JobExecOutcome {
@@ -790,9 +883,21 @@ async fn execute_job_with_retries(
         if let Ok(mut st) = state_lock.lock() {
             *st = JobState::AcquiringConnection;
         }
+        params.bytes_done.store(0, Ordering::Relaxed);
+        params.bytes_per_sec.store(0, Ordering::Relaxed);
 
         match execute_single_attempt(&params, &state_lock, &mut pause_rx, &cancel).await {
             Ok((bytes, checksum, used_fxp)) => {
+                params.bytes_per_sec.store(0, Ordering::Relaxed);
+                let known_total = params.total_bytes.load(Ordering::Relaxed);
+                if known_total == UNKNOWN_TOTAL_BYTES {
+                    params.total_bytes.store(bytes, Ordering::Relaxed);
+                    params.bytes_done.store(bytes, Ordering::Relaxed);
+                } else {
+                    params
+                        .bytes_done
+                        .store(known_total.max(bytes), Ordering::Relaxed);
+                }
                 if let Ok(mut st) = state_lock.lock() {
                     *st = JobState::Completed;
                 }
@@ -879,6 +984,11 @@ async fn execute_single_attempt(
 ) -> RusmitResult<(u64, Option<String>, bool)> {
     match (&params.source, &params.destination) {
         (TransferEndpoint::Local(src_local), TransferEndpoint::Local(dst_local)) => {
+            if let Ok(meta) = tokio::fs::metadata(src_local).await
+                && meta.is_file()
+            {
+                params.total_bytes.store(meta.len(), Ordering::Relaxed);
+            }
             if let Ok(mut st) = state_lock.lock() {
                 *st = JobState::Running;
             }
@@ -892,6 +1002,7 @@ async fn execute_single_attempt(
                 .copy_file_or_dir_to(src_local, dst_local, effective_mode, cancel)
                 .await?;
             let bytes = copied.map(|n| n.size_bytes).unwrap_or(0);
+            params.bytes_done.store(bytes, Ordering::Relaxed);
             Ok((bytes, None, false))
         }
         (
@@ -905,6 +1016,7 @@ async fn execute_single_attempt(
         ) => {
             let meta = tokio::fs::metadata(src_local).await?;
             let total_size = meta.len();
+            params.total_bytes.store(total_size, Ordering::Relaxed);
             let mut conn = params
                 .pool
                 .acquire_connection_with_options(
@@ -968,6 +1080,8 @@ async fn execute_single_attempt(
             let mut pause_pump = pause_rx.clone();
             let state_pump = Arc::clone(state_lock);
             let cancel_pump = cancel.clone();
+            let bytes_done_pump = Arc::clone(&params.bytes_done);
+            let bps_pump = Arc::clone(&params.bytes_per_sec);
 
             let pump_fut = async move {
                 let mut duplex_writer = duplex_writer;
@@ -975,8 +1089,10 @@ async fn execute_single_attempt(
                 if byte_offset > 0 {
                     file.seek(std::io::SeekFrom::Start(byte_offset)).await?;
                 }
+                bytes_done_pump.store(byte_offset, Ordering::Relaxed);
+                let started_at = Instant::now();
                 let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 let mut transferred = byte_offset;
                 loop {
                     wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
@@ -993,12 +1109,18 @@ async fn execute_single_attempt(
                     hasher.update(&buf[..n]);
                     duplex_writer.write_all(&buf[..n]).await?;
                     transferred += n as u64;
+                    let bps = compute_bps(
+                        transferred.saturating_sub(byte_offset),
+                        started_at.elapsed(),
+                    );
+                    bytes_done_pump.store(transferred, Ordering::Relaxed);
+                    bps_pump.store(bps, Ordering::Relaxed);
                     let _ = progress_tx.send(ProgressSnapshot {
                         bytes_transferred: transferred,
                         total_bytes: Some(total_size),
                         items_completed: 0,
                         total_items: Some(1),
-                        bytes_per_second: 0,
+                        bytes_per_second: bps,
                         current_item: Some(item_label.clone()),
                     });
                 }
@@ -1059,6 +1181,7 @@ async fn execute_single_attempt(
 
             let remote_meta = conn.stat(remote_src, cancel).await?;
             let total_size = remote_meta.size_bytes;
+            params.total_bytes.store(total_size, Ordering::Relaxed);
 
             let effective_mode = resolve_conflict(
                 params.conflict_mode,
@@ -1138,6 +1261,8 @@ async fn execute_single_attempt(
             let mut pause_pump = pause_rx.clone();
             let state_pump = Arc::clone(state_lock);
             let cancel_pump = cancel.clone();
+            let bytes_done_sink = Arc::clone(&params.bytes_done);
+            let bps_sink = Arc::clone(&params.bytes_per_sec);
 
             let download_fut = async {
                 let mut duplex_writer = duplex_writer;
@@ -1165,8 +1290,10 @@ async fn execute_single_attempt(
                 } else {
                     tokio::fs::File::create(&part_path_writer).await?
                 };
+                bytes_done_sink.store(byte_offset, Ordering::Relaxed);
+                let started_at = Instant::now();
                 let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; 256 * 1024];
                 let mut received = 0u64;
                 loop {
                     wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
@@ -1183,12 +1310,16 @@ async fn execute_single_attempt(
                     hasher.update(&buf[..n]);
                     out_file.write_all(&buf[..n]).await?;
                     received += n as u64;
+                    let total_done = byte_offset + received;
+                    let bps = compute_bps(received, started_at.elapsed());
+                    bytes_done_sink.store(total_done, Ordering::Relaxed);
+                    bps_sink.store(bps, Ordering::Relaxed);
                     let _ = progress_tx.send(ProgressSnapshot {
-                        bytes_transferred: byte_offset + received,
+                        bytes_transferred: total_done,
                         total_bytes: Some(total_size),
                         items_completed: 0,
                         total_items: Some(1),
-                        bytes_per_second: 0,
+                        bytes_per_second: bps,
                         current_item: Some(item_label.clone()),
                     });
                 }
@@ -1313,6 +1444,7 @@ async fn execute_server_to_server(
 
     let src_stat = src_conn.stat(src_path, cancel).await?;
     let total_size = src_stat.size_bytes;
+    params.total_bytes.store(total_size, Ordering::Relaxed);
 
     let dl_req = TransferRequest {
         remote_path: src_path.clone(),
@@ -1336,6 +1468,8 @@ async fn execute_server_to_server(
     let mut pause_pump = pause_rx.clone();
     let state_pump = Arc::clone(state_lock);
     let cancel_pump = cancel.clone();
+    let bytes_done_relay = Arc::clone(&params.bytes_done);
+    let bps_relay = Arc::clone(&params.bytes_per_sec);
 
     let download_fut = async {
         let mut dl_tx = dl_tx;
@@ -1355,8 +1489,9 @@ async fn execute_server_to_server(
     let relay_fut = async move {
         let mut dl_rx = dl_rx;
         let mut ul_tx = ul_tx;
+        let started_at = Instant::now();
         let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; 256 * 1024];
         let mut relayed = 0u64;
         loop {
             wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
@@ -1376,12 +1511,15 @@ async fn execute_server_to_server(
             hasher.update(&buf[..n]);
             ul_tx.write_all(&buf[..n]).await?;
             relayed += n as u64;
+            let bps = compute_bps(relayed, started_at.elapsed());
+            bytes_done_relay.store(relayed, Ordering::Relaxed);
+            bps_relay.store(bps, Ordering::Relaxed);
             let _ = progress_tx.send(ProgressSnapshot {
                 bytes_transferred: relayed,
                 total_bytes: Some(total_size),
                 items_completed: 0,
                 total_items: Some(1),
-                bytes_per_second: 0,
+                bytes_per_second: bps,
                 current_item: Some(item_label.clone()),
             });
         }

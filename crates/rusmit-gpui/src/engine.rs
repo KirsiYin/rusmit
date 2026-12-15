@@ -26,8 +26,8 @@ use rusmit_protocols::{
 };
 use rusmit_queue::{
     ActivityQueue, ActivityQueueController, BandwidthThrottle, ConflictResolver, ConnectionPool,
-    EndpointKey, PoolConfig, QueueRunReport, RuleSet, SharedBandwidthThrottle, TransferEndpoint,
-    TransferJob,
+    EndpointKey, LiveJobProgress, PoolConfig, QueueRunReport, RuleSet, SharedBandwidthThrottle,
+    TransferEndpoint, TransferJob,
 };
 use rusmit_ssh::{
     HostKeyVerifier, KeyGenSpec, RusshConnector, SshKeyLoader, SshKeyType,
@@ -1373,6 +1373,10 @@ impl AppEngineBridge {
 
     pub async fn queue_jobs_snapshot(&self) -> Vec<TransferJob> {
         self.activity_queue.lock().await.jobs().to_vec()
+    }
+
+    pub fn live_queue_snapshot(&self) -> Vec<LiveJobProgress> {
+        self.queue_controller.live_jobs_snapshot()
     }
 
     pub async fn queue_job_errors_snapshot(&self) -> BTreeMap<Uuid, String> {

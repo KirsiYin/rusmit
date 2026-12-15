@@ -2009,6 +2009,122 @@ pub fn render_field_row_sized(
         .into_any_element()
 }
 
+pub struct HoverTooltip {
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    palette: ThemePalette,
+}
+
+impl gpui::Render for HoverTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(640.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .bg(self.palette.elevated_bg)
+            .border_1()
+            .border_color(self.palette.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(self.palette.text_primary)
+                    .whitespace_normal()
+                    .child(self.title.clone()),
+            )
+            .when_some(self.subtitle.clone(), |col, sub| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(self.palette.text_secondary)
+                        .whitespace_normal()
+                        .child(sub),
+                )
+            })
+    }
+}
+
+pub fn build_hover_tooltip(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    palette: ThemePalette,
+    cx: &mut App,
+) -> gpui::AnyView {
+    let title = title.into();
+    cx.new(|_| HoverTooltip {
+        title,
+        subtitle,
+        palette,
+    })
+    .into()
+}
+
+pub fn render_progress_bar(
+    fraction: Option<f32>,
+    fill_color: Hsla,
+    track_color: Hsla,
+    height_px: f32,
+) -> AnyElement {
+    let radius = (height_px * 0.5).max(2.0);
+    let inner = match fraction {
+        Some(f) if f <= 0.0 => div().w(px(0.)).h_full().rounded(px(radius)).bg(fill_color),
+        Some(f) => div()
+            .w(relative(f.clamp(0.02, 1.0)))
+            .h_full()
+            .rounded(px(radius))
+            .bg(fill_color),
+        None => div()
+            .w(relative(0.28))
+            .h_full()
+            .rounded(px(radius))
+            .bg(fill_color.opacity(0.75)),
+    };
+
+    div()
+        .w_full()
+        .h(px(height_px))
+        .rounded(px(radius))
+        .bg(track_color)
+        .overflow_hidden()
+        .child(inner)
+        .into_any_element()
+}
+
+pub fn format_transfer_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_eta_seconds(remaining_bytes: u64, bytes_per_sec: u64) -> Option<String> {
+    if remaining_bytes == 0 || bytes_per_sec == 0 {
+        return None;
+    }
+    let secs = remaining_bytes.div_ceil(bytes_per_sec);
+    if secs >= 3600 {
+        Some(format!("~{}h {}m left", secs / 3600, (secs % 3600) / 60))
+    } else if secs >= 60 {
+        Some(format!("~{}m {}s left", secs / 60, secs % 60))
+    } else {
+        Some(format!("~{secs}s left"))
+    }
+}
+
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut clamped = idx.min(s.len());
     while clamped > 0 && !s.is_char_boundary(clamped) {

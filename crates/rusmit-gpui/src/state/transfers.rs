@@ -2,17 +2,37 @@ use crate::state::browser::SelectedPane;
 use chrono::{DateTime, Utc};
 use rusmit_core::{ProgressSnapshot, TranscriptDirection, TranscriptEntry};
 use rusmit_protocols::ProtocolKind;
-use rusmit_queue::{JobState, TransferJob};
+use rusmit_queue::{JobState, LiveJobProgress, TransferJob};
 use rusmit_vfs::{ConflictMode, VfsPath};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobByteProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+    pub bytes_per_second: u64,
+}
+
+impl JobByteProgress {
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total_bytes?;
+        if total == 0 {
+            Some(1.0)
+        } else {
+            Some((self.bytes_transferred as f64 / total as f64).clamp(0.0, 1.0) as f32)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityQueueHudModel {
     pub jobs: Vec<TransferJob>,
     #[serde(default)]
     pub job_errors: std::collections::BTreeMap<Uuid, String>,
+    #[serde(default)]
+    pub job_progress: std::collections::BTreeMap<Uuid, JobByteProgress>,
     pub progress: ProgressSnapshot,
     pub last_error: Option<String>,
     pub visible: bool,
@@ -58,6 +78,7 @@ impl ActivityQueueHudModel {
         self.jobs.retain(|j| {
             if j.state.is_terminal() {
                 self.job_errors.remove(&j.id);
+                self.job_progress.remove(&j.id);
                 self.paused_job_ids.retain(|&pid| pid != j.id);
                 false
             } else {
@@ -73,10 +94,80 @@ impl ActivityQueueHudModel {
         self.jobs.retain(|j| j.id != id);
         self.paused_job_ids.retain(|&pid| pid != id);
         self.job_errors.remove(&id);
+        self.job_progress.remove(&id);
         if self.failed_count() == 0 {
             self.last_error = None;
         }
         self.jobs.len() != before
+    }
+
+    pub fn apply_live_snapshot(&mut self, live: &[LiveJobProgress]) {
+        let mut jobs = Vec::with_capacity(live.len());
+        let mut sum_done = 0u64;
+        let mut sum_total = 0u64;
+        let mut all_active_totals_known = true;
+        let mut any_active = false;
+        let mut sum_bps = 0u64;
+        let mut current_item: Option<String> = None;
+
+        self.job_progress.clear();
+        for entry in live {
+            self.job_progress.insert(
+                entry.job.id,
+                JobByteProgress {
+                    bytes_transferred: entry.bytes_transferred,
+                    total_bytes: entry.total_bytes,
+                    bytes_per_second: entry.bytes_per_second,
+                },
+            );
+            if !entry.job.state.is_terminal() {
+                any_active = true;
+                sum_done = sum_done.saturating_add(entry.bytes_transferred);
+                if let Some(tb) = entry.total_bytes {
+                    sum_total = sum_total.saturating_add(tb);
+                } else {
+                    all_active_totals_known = false;
+                }
+                sum_bps = sum_bps.saturating_add(entry.bytes_per_second);
+                if current_item.is_none()
+                    || matches!(
+                        entry.job.state,
+                        JobState::Running | JobState::AcquiringConnection
+                    )
+                {
+                    let fname = entry
+                        .job
+                        .source_path
+                        .file_name()
+                        .unwrap_or(entry.job.source_path.as_str())
+                        .to_string();
+                    if current_item.is_none() || entry.job.state == JobState::Running {
+                        current_item = Some(fname);
+                    }
+                }
+            }
+            jobs.push(entry.job.clone());
+        }
+
+        let total_items = jobs.len() as u64;
+        let completed_items = jobs
+            .iter()
+            .filter(|j| j.state == JobState::Completed)
+            .count() as u64;
+
+        self.jobs = jobs;
+        self.progress = ProgressSnapshot {
+            bytes_transferred: sum_done,
+            total_bytes: if any_active && all_active_totals_known {
+                Some(sum_total)
+            } else {
+                None
+            },
+            items_completed: completed_items,
+            total_items: Some(total_items),
+            bytes_per_second: sum_bps,
+            current_item,
+        };
     }
 }
 
@@ -435,5 +526,63 @@ mod tests {
         assert_eq!(hud.jobs[0].id, queued_id);
         assert_eq!(hud.finished_count(), 0);
         assert_eq!(hud.active_count(), 1);
+    }
+
+    #[test]
+    fn live_snapshot_updates_progress_percentages_and_split_ratio_clamps() {
+        let mut running_job = TransferJob::new(
+            VfsPath::parse("/src/archive_2026_very_long_filename.tar.gz").expect("src"),
+            VfsPath::parse("/dst/archive_2026_very_long_filename.tar.gz").expect("dst"),
+        );
+        running_job.transition_to(JobState::Running).expect("run");
+        let run_id = running_job.id;
+
+        let mut done_job = TransferJob::new(
+            VfsPath::parse("/src/readme.md").expect("s2"),
+            VfsPath::parse("/dst/readme.md").expect("d2"),
+        );
+        done_job.transition_to(JobState::Running).expect("r2");
+        done_job.transition_to(JobState::Completed).expect("c2");
+
+        let mut hud = ActivityQueueHudModel::default();
+        hud.apply_live_snapshot(&[
+            LiveJobProgress {
+                job: done_job,
+                bytes_transferred: 1024,
+                total_bytes: Some(1024),
+                bytes_per_second: 0,
+            },
+            LiveJobProgress {
+                job: running_job,
+                bytes_transferred: 50 * 1024 * 1024,
+                total_bytes: Some(100 * 1024 * 1024),
+                bytes_per_second: 10 * 1024 * 1024,
+            },
+        ]);
+
+        assert_eq!(hud.active_count(), 1);
+        assert_eq!(hud.completed_count(), 1);
+        assert_eq!(hud.progress.items_completed, 1);
+        assert_eq!(hud.progress.total_items, Some(2));
+        assert_eq!(hud.progress.bytes_transferred, 50 * 1024 * 1024);
+        assert_eq!(hud.progress.total_bytes, Some(100 * 1024 * 1024));
+        assert_eq!(hud.progress.bytes_per_second, 10 * 1024 * 1024);
+        assert_eq!(
+            hud.progress.current_item.as_deref(),
+            Some("archive_2026_very_long_filename.tar.gz")
+        );
+        let jp = hud.job_progress.get(&run_id).expect("job progress present");
+        assert!((jp.fraction().expect("fraction") - 0.5).abs() < 1e-4);
+
+        let mut tab = crate::state::TabState::default();
+        assert!((tab.split_ratio - 0.5).abs() < 1e-4);
+        tab.set_split_ratio(0.02);
+        assert!((tab.split_ratio - crate::state::MIN_SPLIT_RATIO).abs() < 1e-4);
+        tab.set_split_ratio(0.99);
+        assert!((tab.split_ratio - crate::state::MAX_SPLIT_RATIO).abs() < 1e-4);
+        tab.set_split_ratio(0.35);
+        assert!((tab.split_ratio - 0.35).abs() < 1e-4);
+        tab.reset_split_ratio();
+        assert!((tab.split_ratio - 0.5).abs() < 1e-4);
     }
 }

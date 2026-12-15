@@ -4,10 +4,12 @@ use crate::state::{
 };
 use crate::ui::RootWindowView;
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
-use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
+use crate::ui::widgets::{
+    ButtonVariant, build_hover_tooltip, render_badge, render_button, render_icon_button,
+};
 use gpui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, Pixels, Point, Window, div,
-    prelude::*, px, uniform_list,
+    AnyElement, ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Window, canvas, div, prelude::*, px, relative, uniform_list,
 };
 use rusmit_vfs::{ConflictMode, NodeKind, VfsNode, VfsPath};
 use std::collections::HashSet;
@@ -49,19 +51,102 @@ pub fn render_dual_pane_workspace(
 ) -> AnyElement {
     let tab = view.state.active_window().dual_pane.active_tab();
     let split = tab.split_mode;
+    let split_ratio = tab
+        .split_ratio
+        .clamp(crate::state::MIN_SPLIT_RATIO, crate::state::MAX_SPLIT_RATIO);
     let active_pane = tab.active_pane;
+    let is_resizing = view.resizing_dual_pane;
 
     if split {
-        div()
-            .size_full()
+        let bounds_slot = Rc::clone(&view.dual_pane_bounds);
+        let bounds_probe = canvas(
+            move |bounds, _, _| {
+                bounds_slot.set(Some(bounds));
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+        .absolute()
+        .inset_0();
+
+        let mut splitter = div()
+            .id("dual-pane-splitter")
+            .w(px(7.))
+            .h_full()
+            .flex_none()
             .flex()
-            .flex_row()
-            .gap(px(1.))
-            .bg(palette.border)
+            .items_center()
+            .justify_center()
+            .bg(if is_resizing {
+                palette.accent_soft
+            } else {
+                palette.surface_alt_bg
+            })
+            .hover(move |s| s.bg(palette.accent_soft))
+            .tooltip(move |_, cx| {
+                build_hover_tooltip(
+                    "Drag to resize panes • Double-click to reset 50/50",
+                    None,
+                    palette,
+                    cx,
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count >= 2 {
+                        v.resizing_dual_pane = false;
+                        v.state
+                            .active_window_mut()
+                            .dual_pane
+                            .active_tab_mut()
+                            .reset_split_ratio();
+                    } else {
+                        v.resizing_dual_pane = true;
+                    }
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
-                    .flex_1()
+                    .w(px(if is_resizing { 3. } else { 1. }))
                     .h_full()
+                    .bg(if is_resizing {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(3.))
+                            .h(px(28.))
+                            .rounded(px(2.))
+                            .bg(if is_resizing {
+                                palette.accent
+                            } else {
+                                palette.text_muted.opacity(0.55)
+                            }),
+                    ),
+            );
+        splitter.style().mouse_cursor = Some(CursorStyle::ResizeLeftRight);
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_row()
+            .bg(palette.surface_bg)
+            .child(bounds_probe)
+            .child(
+                div()
+                    .w(relative(split_ratio))
+                    .min_w(px(160.))
+                    .h_full()
+                    .flex_none()
                     .overflow_hidden()
                     .child(render_single_pane(
                         view,
@@ -72,9 +157,11 @@ pub fn render_dual_pane_workspace(
                         cx,
                     )),
             )
+            .child(splitter)
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(160.))
                     .h_full()
                     .overflow_hidden()
                     .child(render_single_pane(
@@ -234,7 +321,10 @@ fn render_single_pane(
                                                     .child("›"),
                                             )
                                         })
-                                        .child(
+                                        .child({
+                                            let tip_label: SharedString = bc.label.clone().into();
+                                            let tip_path: SharedString =
+                                                bc.path.as_str().to_string().into();
                                             div()
                                                 .id((pane_id_prefix, 200 + b_ix))
                                                 .px(px(4.))
@@ -244,6 +334,14 @@ fn render_single_pane(
                                                 .text_color(palette.text_primary)
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(palette.accent_soft))
+                                                .tooltip(move |_, cx| {
+                                                    build_hover_tooltip(
+                                                        tip_label.clone(),
+                                                        Some(tip_path.clone()),
+                                                        palette,
+                                                        cx,
+                                                    )
+                                                })
                                                 .on_click(cx.listener(move |v, _, window, cx| {
                                                     v.navigate_pane_to(
                                                         which,
@@ -252,8 +350,8 @@ fn render_single_pane(
                                                         cx,
                                                     );
                                                 }))
-                                                .child(bc.label),
-                                        )
+                                                .child(bc.label)
+                                        })
                                 })),
                         ),
                 )
@@ -744,6 +842,14 @@ fn render_outline_view(
                             SelectedPane::Left => ("outline-row-l", ix),
                             SelectedPane::Right => ("outline-row-r", ix),
                         };
+                        let tip_name: SharedString = node.name.clone().into();
+                        let tip_meta: SharedString = format!(
+                            "{} • {} • {}",
+                            format_node_kind(node),
+                            format_node_size(node),
+                            format_node_date(node, rel_dates)
+                        )
+                        .into();
 
                         rows.push(
                             div()
@@ -759,6 +865,14 @@ fn render_outline_view(
                                 .bg(row_bg)
                                 .hover(move |s| s.bg(palette.accent_soft))
                                 .cursor_pointer()
+                                .tooltip(move |_, cx| {
+                                    build_hover_tooltip(
+                                        tip_name.clone(),
+                                        Some(tip_meta.clone()),
+                                        palette,
+                                        cx,
+                                    )
+                                })
                                 .on_drag(drag_info, |info: &PaneDragInfo, pos, _, cx| {
                                     let mut copy = info.clone();
                                     copy.position = pos;
@@ -944,6 +1058,14 @@ fn render_icon_view(
                         SelectedPane::Left => ("icon-card-l", ix),
                         SelectedPane::Right => ("icon-card-r", ix),
                     };
+                    let tip_name: SharedString = node.name.clone().into();
+                    let tip_meta: SharedString = format!(
+                        "{} • {} • {}",
+                        format_node_kind(node),
+                        format_node_size(node),
+                        format_node_date(node, pane.view_options.show_relative_dates)
+                    )
+                    .into();
 
                     div()
                         .id(card_id)
@@ -967,6 +1089,14 @@ fn render_icon_view(
                         .gap(px(6.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(palette.accent_soft))
+                        .tooltip(move |_, cx| {
+                            build_hover_tooltip(
+                                tip_name.clone(),
+                                Some(tip_meta.clone()),
+                                palette,
+                                cx,
+                            )
+                        })
                         .on_drag(drag_info, |info: &PaneDragInfo, pos, _, cx| {
                             let mut copy = info.clone();
                             copy.position = pos;
@@ -1066,6 +1196,14 @@ fn render_column_view(
                     let row_id = gpui::ElementId::Name(
                         format!("miller-row-{}-{}-{}", which as usize, col_ix, row_ix).into(),
                     );
+                    let tip_name: SharedString = node.name.clone().into();
+                    let tip_meta: SharedString = format!(
+                        "{} • {} • {}",
+                        format_node_kind(&node),
+                        format_node_size(&node),
+                        format_node_date(&node, pane.view_options.show_relative_dates)
+                    )
+                    .into();
                     div()
                         .id(row_id)
                         .px(px(8.))
@@ -1082,6 +1220,14 @@ fn render_column_view(
                         .gap(px(6.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(palette.accent_soft))
+                        .tooltip(move |_, cx| {
+                            build_hover_tooltip(
+                                tip_name.clone(),
+                                Some(tip_meta.clone()),
+                                palette,
+                                cx,
+                            )
+                        })
                         .on_drag(drag_info, |info: &PaneDragInfo, pos, _, cx| {
                             let mut copy = info.clone();
                             copy.position = pos;
@@ -1245,15 +1391,20 @@ fn render_gallery_view(
                 .justify_center()
                 .gap(px(10.))
                 .child(render_node_icon(hero, 76.0, palette))
-                .child(
+                .child({
+                    let hero_tip: SharedString = hero.name.clone().into();
                     div()
+                        .id(("gal-hero-name", which as usize))
                         .max_w_full()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .truncate()
-                        .child(hero.name.clone()),
-                )
+                        .tooltip(move |_, cx| {
+                            build_hover_tooltip(hero_tip.clone(), None, palette, cx)
+                        })
+                        .child(hero.name.clone())
+                })
                 .when(pane.gallery.show_metadata_strip, |col| {
                     col.child(
                         div()
@@ -1331,6 +1482,9 @@ fn render_gallery_view(
                         SelectedPane::Left => ("gal-thumb-l", item_ix),
                         SelectedPane::Right => ("gal-thumb-r", item_ix),
                     };
+                    let tip_name: SharedString = node.name.clone().into();
+                    let tip_meta: SharedString =
+                        format!("{} • {}", format_node_kind(node), format_node_size(node)).into();
                     div()
                         .id(thumb_id)
                         .w(px(84.))
@@ -1355,6 +1509,14 @@ fn render_gallery_view(
                         .justify_center()
                         .gap(px(4.))
                         .cursor_pointer()
+                        .tooltip(move |_, cx| {
+                            build_hover_tooltip(
+                                tip_name.clone(),
+                                Some(tip_meta.clone()),
+                                palette,
+                                cx,
+                            )
+                        })
                         .on_drag(drag_info, |info: &PaneDragInfo, pos, _, cx| {
                             let mut copy = info.clone();
                             copy.position = pos;

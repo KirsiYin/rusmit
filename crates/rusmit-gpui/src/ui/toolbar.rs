@@ -1,8 +1,10 @@
 use crate::state::{ActiveSheet, FileViewMode, MenuCommand};
 use crate::ui::RootWindowView;
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
-use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
-use gpui::{AnyElement, Context, Window, div, prelude::*, px};
+use crate::ui::widgets::{
+    ButtonVariant, build_hover_tooltip, render_badge, render_button, render_icon_button,
+};
+use gpui::{AnyElement, Context, SharedString, Window, div, prelude::*, px};
 
 pub fn render_toolbar(
     view: &mut RootWindowView,
@@ -22,6 +24,18 @@ pub fn render_toolbar(
     let transcript_open = view.state.transcript_drawer.open;
     let active_jobs = view.state.activity_hud.active_count();
     let failed_jobs = view.state.activity_hud.failed_count();
+    let active_pct: Option<u8> = if active_jobs > 0 {
+        view.state.activity_hud.progress.total_bytes.map(|tb| {
+            if tb == 0 {
+                100
+            } else {
+                ((view.state.activity_hud.progress.bytes_transferred as f64 * 100.0 / tb as f64)
+                    .clamp(0.0, 100.0)) as u8
+            }
+        })
+    } else {
+        None
+    };
     let can_back = !focused_pane.history_back.is_empty();
     let can_forward = !focused_pane.history_forward.is_empty();
     let tabs_meta: Vec<(usize, String, bool, bool)> = win
@@ -390,13 +404,17 @@ pub fn render_toolbar(
                                 .flex()
                                 .items_center()
                                 .gap(px(5.))
-                                .bg(if view.activity_popover_open {
+                                .bg(if view.activity_popover_open || active_jobs > 0 {
                                     palette.accent_soft
                                 } else {
                                     palette.surface_alt_bg
                                 })
                                 .border_1()
-                                .border_color(palette.border_subtle)
+                                .border_color(if active_jobs > 0 {
+                                    palette.accent
+                                } else {
+                                    palette.border_subtle
+                                })
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(palette.accent_soft))
                                 .on_click(cx.listener(|v, _, window, cx| {
@@ -418,8 +436,21 @@ pub fn render_toolbar(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .child(format!("{active_jobs}")),
+                                        .font_weight(if active_jobs > 0 {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(if active_jobs > 0 {
+                                            palette.accent
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(match (active_jobs, active_pct) {
+                                            (0, _) => "0".to_string(),
+                                            (n, Some(pct)) => format!("{n} active • {pct}%"),
+                                            (n, None) => format!("{n} active…"),
+                                        }),
                                 )
                                 .when(failed_jobs > 0, |d| {
                                     d.child(render_badge(
@@ -506,6 +537,7 @@ pub fn render_toolbar(
                     } else {
                         palette.sidebar_bg
                     };
+                    let tip_title: SharedString = title.clone().into();
                     div()
                         .id(("tab-item", ix))
                         .h(px(24.))
@@ -527,6 +559,9 @@ pub fn render_toolbar(
                         .justify_between()
                         .gap(px(6.))
                         .cursor_pointer()
+                        .tooltip(move |_, cx| {
+                            build_hover_tooltip(tip_title.clone(), None, palette, cx)
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.state.active_window_mut().dual_pane.select_tab(ix);
                             cx.notify();

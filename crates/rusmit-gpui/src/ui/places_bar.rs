@@ -1,8 +1,10 @@
 use crate::state::{ActiveSheet, PaneEndpointKind, SelectedPane};
 use crate::ui::RootWindowView;
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
-use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
-use gpui::{AnyElement, App, Context, Window, div, prelude::*, px};
+use crate::ui::widgets::{
+    ButtonVariant, build_hover_tooltip, render_badge, render_button, render_icon_button,
+};
+use gpui::{AnyElement, App, Context, SharedString, Window, div, prelude::*, px};
 use rusmit_favorites::{BonjourServiceRecord, PlaceBookmark};
 use rusmit_protocols::ProtocolKind;
 use rusmit_vfs::VfsPath;
@@ -88,6 +90,8 @@ pub fn render_places_bar(
                                 let place_path = place.local_path.clone();
                                 let place_id = place.id;
                                 let place_name = place.label.clone();
+                                let tip_name: SharedString = place_name.clone().into();
+                                let tip_path: SharedString = place_path.clone().into();
                                 div()
                                     .id(("place-local", ix))
                                     .px(px(8.))
@@ -99,6 +103,14 @@ pub fn render_places_bar(
                                     .gap(px(6.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(palette.accent_soft))
+                                    .tooltip(move |_, cx| {
+                                        build_hover_tooltip(
+                                            tip_name.clone(),
+                                            Some(tip_path.clone()),
+                                            palette,
+                                            cx,
+                                        )
+                                    })
                                     .on_click(cx.listener(move |v, _, window, cx| {
                                         v.navigate_pane_local_path(
                                             SelectedPane::Left,
@@ -204,6 +216,14 @@ pub fn render_places_bar(
                             .enumerate()
                             .map(|(ix, fav)| {
                                 let fav_clone = fav.clone();
+                                let tip_fav: SharedString = fav.name.clone().into();
+                                let tip_host: SharedString = format!(
+                                    "{} ({}:{})",
+                                    fav.protocol.family().display_name(),
+                                    fav.host,
+                                    fav.port
+                                )
+                                .into();
                                 div()
                                     .id(("place-fav", ix))
                                     .px(px(8.))
@@ -215,6 +235,14 @@ pub fn render_places_bar(
                                     .gap(px(6.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(palette.accent_soft))
+                                    .tooltip(move |_, cx| {
+                                        build_hover_tooltip(
+                                            tip_fav.clone(),
+                                            Some(tip_host.clone()),
+                                            palette,
+                                            cx,
+                                        )
+                                    })
                                     .on_click(cx.listener(move |v, _, window, cx| {
                                         v.connect_with_favorite(&fav_clone, window, cx);
                                     }))
