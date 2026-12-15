@@ -1,11 +1,11 @@
-use crate::config::{glob_match, home_dir, StrictHostKeyChecking};
-use crate::keys::{public_key_sha256_fingerprint, SshKeyType};
+use crate::config::{StrictHostKeyChecking, glob_match, home_dir};
+use crate::keys::{SshKeyType, public_key_sha256_fingerprint};
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, Mac};
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use rusmit_core::{CancellationToken, ErrorKind, RusmitError, RusmitResult};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;

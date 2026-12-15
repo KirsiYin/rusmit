@@ -2,11 +2,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Method, Response};
 use rusmit_core::{
-    build_rustls_client_config, CancellationToken, DeadlinePolicy, ErrorKind, ProgressSnapshot,
-    RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection, TranscriptSink,
+    CancellationToken, DeadlinePolicy, ErrorKind, ProgressSnapshot, RusmitError, RusmitResult,
+    TlsTrustPolicy, TranscriptDirection, TranscriptSink, build_rustls_client_config,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;

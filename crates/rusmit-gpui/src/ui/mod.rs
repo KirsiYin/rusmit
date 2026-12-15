@@ -18,22 +18,23 @@ pub use gpui;
 
 use crate::engine::AppEngineBridge;
 use crate::state::{
-    parse_unknown_ssh_host_key_error, ActiveSheet, AppState, DragDropEndpoint, DragDropPayload,
-    FileViewMode, MenuCommand, NewItemKind, PaneEndpointKind, SelectedPane, ShortcutRegistry,
+    ActiveSheet, AppState, DragDropEndpoint, DragDropPayload, FileViewMode, MenuCommand,
+    NewItemKind, PaneEndpointKind, SelectedPane, ShortcutRegistry,
+    parse_unknown_ssh_host_key_error,
 };
 use crate::ui::browser_pane::render_dual_pane_workspace;
 use crate::ui::places_bar::render_places_bar;
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
 use crate::ui::toolbar::render_toolbar;
 use crate::ui::transcript_drawer::render_transcript_drawer;
 use crate::ui::widgets::{
-    render_button, render_context_menu_overlay, ButtonVariant, CodeEditorCallback, CodeEditorInput,
-    ContextMenuItemSpec, TextInput, TextInputCallback,
+    ButtonVariant, CodeEditorCallback, CodeEditorInput, ContextMenuItemSpec, TextInput,
+    TextInputCallback, render_button, render_context_menu_overlay,
 };
 use gpui::{
-    actions, div, prelude::*, px, size, AnyElement, App, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Point, Result,
-    SystemMenuType, WeakEntity, Window, WindowBounds, WindowOptions,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyBinding,
+    Menu, MenuItem, MouseButton, Pixels, Point, Result, SystemMenuType, WeakEntity, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use rusmit_core::CancellationToken;
 use rusmit_favorites::{
@@ -3043,7 +3044,7 @@ impl Render for RootWindowView {
         let ctx_menu_state = self.context_menu.clone();
 
         macro_rules! bind_cmd {
-            ($el:expr, $act:ty, $cmd:expr) => {
+            ($el:expr_2021, $act:ty, $cmd:expr_2021) => {
                 $el.on_action(cx.listener(|v, _: &$act, window, cx| {
                     v.execute_menu_command($cmd, window, cx);
                 }))

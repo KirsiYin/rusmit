@@ -1,21 +1,21 @@
 use crate::connection::{
-    escape_public_url_path, ConnectionCredentials, ConnectionOptions, ProgressCallback,
-    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ConnectionOptions, ProgressCallback, RemoteConnection,
+    StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
 use crate::protocol::{ProtocolFamily, ProtocolKind};
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::stream::StreamExt;
-use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
-use reqwest::{header, Client, Method, Response, StatusCode};
+use quick_xml::events::Event;
+use reqwest::{Client, Method, Response, StatusCode, header};
 use rusmit_core::{
-    build_rustls_client_config, run_with_cancel_and_timeout, CancellationToken, DeadlinePolicy,
-    ErrorKind, ProgressSnapshot, RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection,
-    TranscriptSink,
+    CancellationToken, DeadlinePolicy, ErrorKind, ProgressSnapshot, RusmitError, RusmitResult,
+    TlsTrustPolicy, TranscriptDirection, TranscriptSink, build_rustls_client_config,
+    run_with_cancel_and_timeout,
 };
 use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
 use std::collections::BTreeMap;

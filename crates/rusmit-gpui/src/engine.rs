@@ -6,9 +6,9 @@ use crate::state::{
 use chrono::Utc;
 use rand::RngCore;
 use rusmit_core::{
-    encode_for_remote, CancellationToken, DeadlinePolicy, EncodingDetector, ErrorKind,
-    InMemoryKeychainStore, KeychainStore, MimeTypeRegistry, NonInteractivePromptHandler,
-    PromptHandler, RusmitError, RusmitResult, TranscriptSink,
+    CancellationToken, DeadlinePolicy, EncodingDetector, ErrorKind, InMemoryKeychainStore,
+    KeychainStore, MimeTypeRegistry, NonInteractivePromptHandler, PromptHandler, RusmitError,
+    RusmitResult, TranscriptSink, encode_for_remote,
 };
 #[cfg(target_os = "macos")]
 use rusmit_core::{KeychainScope, MacOsKeychainStore};
@@ -30,16 +30,16 @@ use rusmit_queue::{
     TransferJob,
 };
 use rusmit_ssh::{
-    public_key_sha256_fingerprint, HostKeyVerifier, KeyGenSpec, RusshConnector, SshKeyLoader,
-    SshKeyType,
+    HostKeyVerifier, KeyGenSpec, RusshConnector, SshKeyLoader, SshKeyType,
+    public_key_sha256_fingerprint,
 };
 use rusmit_sync::{
     AesGcmVaultSync, EncryptedConfigSync, FolderSyncEngine, S3VaultOptions, SyncEndpoint,
     SyncOptions, SyncPlan, SyncReport, SyncVaultBackend, SyncVaultKey, VaultCursor,
 };
 use rusmit_vfs::{
-    hash_async_reader, ChecksumAlgorithm, ConflictMode, FilePermissions, LocalFileManager,
-    LocalFsClient, VfsNode, VfsPath,
+    ChecksumAlgorithm, ConflictMode, FilePermissions, LocalFileManager, LocalFsClient, VfsNode,
+    VfsPath, hash_async_reader,
 };
 use ssh_key::LineEnding;
 use std::collections::{BTreeMap, HashMap};
@@ -115,21 +115,22 @@ enum RuntimeHolder {
 
 impl RuntimeHolder {
     fn resolve() -> RusmitResult<Self> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            Ok(Self::Current(handle))
-        } else {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(2)
-                .thread_name("rusmit-engine")
-                .build()
-                .map_err(|e| {
-                    RusmitError::new(
-                        ErrorKind::Internal,
-                        format!("failed to initialize tokio runtime: {e}"),
-                    )
-                })?;
-            Ok(Self::Owned(rt))
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => Ok(Self::Current(handle)),
+            _ => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .worker_threads(2)
+                    .thread_name("rusmit-engine")
+                    .build()
+                    .map_err(|e| {
+                        RusmitError::new(
+                            ErrorKind::Internal,
+                            format!("failed to initialize tokio runtime: {e}"),
+                        )
+                    })?;
+                Ok(Self::Owned(rt))
+            }
         }
     }
 
@@ -469,10 +470,9 @@ impl AppEngineBridge {
 
     pub fn cleanup_tab_staging(&self, owner_tab_id: Uuid) {
         let paths = {
-            if let Ok(mut guard) = self.staging_files.lock() {
-                guard.remove(&owner_tab_id).unwrap_or_default()
-            } else {
-                Vec::new()
+            match self.staging_files.lock() {
+                Ok(mut guard) => guard.remove(&owner_tab_id).unwrap_or_default(),
+                _ => Vec::new(),
             }
         };
         for p in paths {
@@ -1924,9 +1924,11 @@ mod tests {
 
         // 2. OAuth2 PKCE preparation & code validation
         let mut form = ProtocolFormFields::default();
-        assert!(bridge
-            .prepare_oauth_authorization_url(ProtocolKind::GoogleDrive, &form)
-            .is_err());
+        assert!(
+            bridge
+                .prepare_oauth_authorization_url(ProtocolKind::GoogleDrive, &form)
+                .is_err()
+        );
         form.oauth_client_id = "test-client-id".to_string();
         let mut oauth_sheet = OAuthSheetModel::default();
         let session = bridge
@@ -1938,10 +1940,12 @@ mod tests {
 
         // Must reject empty auth code (never unconditionally succeed!)
         let cancel = CancellationToken::new();
-        assert!(bridge
-            .complete_oauth_sheet_exchange(&mut form, &mut oauth_sheet, &cancel)
-            .await
-            .is_err());
+        assert!(
+            bridge
+                .complete_oauth_sheet_exchange(&mut form, &mut oauth_sheet, &cancel)
+                .await
+                .is_err()
+        );
 
         // 3. Favorite SSH key sidecar persistence
         let fav_id = Uuid::new_v4();

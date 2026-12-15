@@ -1,11 +1,11 @@
 use crate::state::ActiveSheet;
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{
-    render_badge, render_button, render_checkbox, render_icon_button, render_modal_overlay,
-    render_popover_panel, ButtonVariant,
-};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{
+    ButtonVariant, render_badge, render_button, render_checkbox, render_icon_button,
+    render_modal_overlay, render_popover_panel,
+};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_queue::JobState;
 use rusmit_vfs::ConflictMode;
 use uuid::Uuid;

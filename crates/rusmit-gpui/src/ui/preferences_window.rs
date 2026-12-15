@@ -1,11 +1,11 @@
 use crate::state::{ActiveSheet, DoubleClickAction, PreferenceTab, ThemeMode};
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{
-    render_badge, render_button, render_checkbox, render_field_row, render_modal_overlay,
-    render_toggle_switch, ButtonVariant,
-};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{
+    ButtonVariant, render_badge, render_button, render_checkbox, render_field_row,
+    render_modal_overlay, render_toggle_switch,
+};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_core::{SkipRule, SkipRuleKind};
 use rusmit_ssh::SshKeyType;
 use rusmit_sync::{KdfAlgorithm, SyncVaultBackend};

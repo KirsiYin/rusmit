@@ -10,11 +10,11 @@ use rusmit_protocols::s3::S3Connection;
 use rusmit_protocols::sftp::SftpConnection;
 use rusmit_queue::ConflictResolver;
 use rusmit_sync::{
-    collect_endpoint_tree, derive_master_key, detect_server_time_offset, AesGcmVaultSync,
-    BidirectionalAction, BidirectionalSyncOptions, ComparisonCriterion, EncryptedConfigSync,
-    FolderSyncEngine, KdfAlgorithm, S3VaultOptions, SyncAction, SyncConflictPolicy, SyncDirection,
-    SyncEndpoint, SyncEngine, SyncOptions, SyncSnapshot, SyncVaultBackend, SyncVaultKey,
-    MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, MIN_KDF_ROUNDS,
+    AesGcmVaultSync, BidirectionalAction, BidirectionalSyncOptions, ComparisonCriterion,
+    EncryptedConfigSync, FolderSyncEngine, KdfAlgorithm, MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST,
+    MIN_ARGON2_T_COST, MIN_KDF_ROUNDS, S3VaultOptions, SyncAction, SyncConflictPolicy,
+    SyncDirection, SyncEndpoint, SyncEngine, SyncOptions, SyncSnapshot, SyncVaultBackend,
+    SyncVaultKey, collect_endpoint_tree, derive_master_key, detect_server_time_offset,
 };
 use rusmit_vfs::{ConflictMode, NodeKind, VfsNode, VfsPath};
 use std::collections::BTreeMap;
@@ -390,10 +390,12 @@ async fn bidirectional_sync_resolves_conflicts_across_policies() {
         )
         .await
         .expect("plan");
-    assert!(fail_plan
-        .actions
-        .iter()
-        .any(|a| matches!(a, BidirectionalAction::Conflict { .. })));
+    assert!(
+        fail_plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, BidirectionalAction::Conflict { .. }))
+    );
     let fail_err = engine
         .execute_bidirectional(&fail_plan, &fail_opts, &left_ep, &right_ep, &cancel)
         .await
@@ -468,10 +470,12 @@ async fn bidirectional_sync_resolves_conflicts_across_policies() {
         .plan_bidirectional(&[l_node], &[r_node], &newer_opts, &cancel)
         .await
         .expect("newer wins");
-    assert!(newer_plan
-        .actions
-        .iter()
-        .any(|a| matches!(a, BidirectionalAction::RightToLeft { .. })));
+    assert!(
+        newer_plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, BidirectionalAction::RightToLeft { .. }))
+    );
 }
 
 #[tokio::test]
@@ -553,9 +557,11 @@ async fn folder_sync_live_docker_sftp_and_minio_with_probe_teardown() {
 
         // Verify no leftover probe files after auto_detect_offset
         let sftp_listing = sftp_arc.list_dir(&sftp_dir, &cancel).await?;
-        assert!(!sftp_listing
-            .iter()
-            .any(|n| n.name.starts_with(".rusmit_time_probe_")));
+        assert!(
+            !sftp_listing
+                .iter()
+                .any(|n| n.name.starts_with(".rusmit_time_probe_"))
+        );
 
         // 3. Remote (SFTP) -> Local with Checksum criterion
         let local_dst_ep = SyncEndpoint::local(local_dst.path());

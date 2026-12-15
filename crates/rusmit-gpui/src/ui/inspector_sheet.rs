@@ -1,11 +1,11 @@
 use crate::state::PaneEndpointKind;
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{
-    render_badge, render_button, render_checkbox, render_field_row_compact, render_modal_overlay,
-    ButtonVariant,
-};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{
+    ButtonVariant, render_badge, render_button, render_checkbox, render_field_row_compact,
+    render_modal_overlay,
+};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_vfs::{ChecksumAlgorithm, NodeKind};
 use std::path::PathBuf;
 

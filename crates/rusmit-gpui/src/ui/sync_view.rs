@@ -1,11 +1,11 @@
 use crate::state::{PaneEndpointKind, SyncEndpointRole};
+use crate::ui::RootWindowView;
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{
-    render_badge, render_button, render_checkbox, render_field_row, render_modal_overlay,
-    ButtonVariant,
+    ButtonVariant, render_badge, render_button, render_checkbox, render_field_row,
+    render_modal_overlay,
 };
-use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, Window};
+use gpui::{AnyElement, ClipboardItem, Context, Window, div, prelude::*, px};
 use rusmit_sync::{ComparisonCriterion, SyncAction, SyncDirection, SyncEndpoint};
 use rusmit_vfs::VfsPath;
 use std::path::PathBuf;

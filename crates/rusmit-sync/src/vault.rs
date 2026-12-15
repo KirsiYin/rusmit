@@ -2,8 +2,8 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use hmac::Hmac;
 use rand::RngCore;
@@ -1293,17 +1293,21 @@ mod tests {
     #[test]
     fn user_owned_vault_backends_enumerated() {
         assert_eq!(SyncVaultBackend::ALL_KINDS.len(), 4);
-        assert!(SyncVaultBackend::LocalVault {
-            path: "/tmp/vault".to_string()
-        }
-        .validate()
-        .is_ok());
-        assert!(SyncVaultBackend::S3Bucket {
-            endpoint: "http://127.0.0.1:9000".to_string(),
-            bucket: "user-sync".to_string()
-        }
-        .validate()
-        .is_ok());
+        assert!(
+            SyncVaultBackend::LocalVault {
+                path: "/tmp/vault".to_string()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            SyncVaultBackend::S3Bucket {
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                bucket: "user-sync".to_string()
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[tokio::test]

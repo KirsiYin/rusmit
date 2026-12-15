@@ -1,8 +1,8 @@
 use crate::state::{ActiveSheet, FileViewMode, MenuCommand};
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{render_badge, render_button, render_icon_button, ButtonVariant};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 
 pub fn render_toolbar(
     view: &mut RootWindowView,

@@ -4,21 +4,21 @@ use rusmit_core::{
     CancellationToken, ErrorKind, ProgressSnapshot, RusmitError, RusmitResult, SkipDecision,
     SkipPredicate, SkipRule,
 };
+use rusmit_protocols::FtpConnection;
 use rusmit_protocols::connection::{
     ConnectionCredentials, ConnectionFactory, ConnectionOptions, DefaultStreamingAdapter,
     TransferRequest,
 };
 use rusmit_protocols::protocol::{ProtocolFamily, ProtocolKind};
-use rusmit_protocols::FtpConnection;
 use rusmit_vfs::{
-    unique_keep_both_name, ChecksumAlgorithm, ChecksumStream, ConflictMode, LocalFsClient, VfsPath,
+    ChecksumAlgorithm, ChecksumStream, ConflictMode, LocalFsClient, VfsPath, unique_keep_both_name,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -1435,7 +1435,7 @@ mod tests {
     use crate::throttle::BandwidthThrottle;
     use async_trait::async_trait;
     use rusmit_core::{SkipRuleKind, TlsTrustPolicy, TranscriptSink};
-    use rusmit_protocols::connection::{escape_public_url_path, FxpCapable, RemoteConnection};
+    use rusmit_protocols::connection::{FxpCapable, RemoteConnection, escape_public_url_path};
     use rusmit_vfs::{FilePermissions, NodeKind, VfsNode};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1457,11 +1457,7 @@ mod tests {
             self.proto
         }
         fn as_fxp_capable_mut(&mut self) -> Option<&mut dyn FxpCapable> {
-            if self.supports_fxp {
-                Some(self)
-            } else {
-                None
-            }
+            if self.supports_fxp { Some(self) } else { None }
         }
         async fn connect(
             &mut self,

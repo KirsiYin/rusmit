@@ -1,10 +1,10 @@
-use rand::rngs::OsRng;
 use rand::RngCore;
+use rand::rngs::OsRng;
 use rusmit_core::{ErrorKind, RusmitError, RusmitResult};
-use russh::keys::{decode_secret_key, ec, key as rkey, PublicKeyBase64};
+use russh::keys::{PublicKeyBase64, decode_secret_key, ec, key as rkey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh_key::{private::RsaKeypair, Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
+use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey, private::RsaKeypair};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -314,8 +314,8 @@ pub fn public_key_sha256_fingerprint(pk: &PublicKey) -> String {
 }
 
 pub fn wire_bytes_sha256_fingerprint(wire: &[u8]) -> String {
-    use base64::engine::general_purpose::STANDARD_NO_PAD;
     use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD_NO_PAD;
     let digest = Sha256::digest(wire);
     format!("SHA256:{}", STANDARD_NO_PAD.encode(digest))
 }

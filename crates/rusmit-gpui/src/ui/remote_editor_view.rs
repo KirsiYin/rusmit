@@ -1,13 +1,13 @@
 use crate::state::{
     ActiveSheet, CloseEditorGuard, PaneEndpointKind, QuickLookPreviewKind, SelectedPane,
 };
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{
-    render_badge, render_button, render_checkbox, render_dropdown_select, render_modal_overlay,
-    ButtonVariant, DropdownOption,
-};
 use crate::ui::RootWindowView;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, Image, ImageFormat, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{
+    ButtonVariant, DropdownOption, render_badge, render_button, render_checkbox,
+    render_dropdown_select, render_modal_overlay,
+};
+use gpui::{AnyElement, Context, Image, ImageFormat, Window, div, img, prelude::*, px};
 use rusmit_vfs::VfsNode;
 use std::path::PathBuf;
 use std::sync::Arc;

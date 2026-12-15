@@ -7,8 +7,8 @@ use rusmit_core::{
 use rusmit_protocols::connection::{DefaultStreamingAdapter, RemoteConnection, TransferRequest};
 use rusmit_queue::ConflictResolver;
 use rusmit_vfs::{
-    hash_async_reader, unique_keep_both_name, ChecksumAlgorithm, ChecksumWriter, ConflictMode,
-    LocalFileManager, LocalFsClient, NodeKind, VfsNode, VfsPath,
+    ChecksumAlgorithm, ChecksumWriter, ConflictMode, LocalFileManager, LocalFsClient, NodeKind,
+    VfsNode, VfsPath, hash_async_reader, unique_keep_both_name,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

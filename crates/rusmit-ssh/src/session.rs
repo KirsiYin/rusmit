@@ -3,14 +3,14 @@ use crate::config::{
     JumpHop, ResolvedSshHostConfig, SshConfig, StrictHostKeyChecking, VerifyHostKeyDns,
 };
 use crate::host_key::{
-    verify_sshfp_for_key, HostKeyDecision, HostKeyVerifier, SshfpDnsResolver,
-    SystemSshfpDnsResolver,
+    HostKeyDecision, HostKeyVerifier, SshfpDnsResolver, SystemSshfpDnsResolver,
+    verify_sshfp_for_key,
 };
 use crate::keys::russh_public_to_ssh_key;
 use async_trait::async_trait;
 use rusmit_core::{
-    run_with_cancel_and_timeout, CancellationToken, DeadlinePolicy, RusmitError, RusmitResult,
-    TranscriptDirection, TranscriptSink,
+    CancellationToken, DeadlinePolicy, RusmitError, RusmitResult, TranscriptDirection,
+    TranscriptSink, run_with_cancel_and_timeout,
 };
 use russh::client::{self, Handle, Msg};
 use russh::{Channel, ChannelMsg, Disconnect};

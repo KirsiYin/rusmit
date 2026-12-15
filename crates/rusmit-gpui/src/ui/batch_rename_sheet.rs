@@ -1,10 +1,10 @@
 use crate::state::{AddTextPlacement, BatchRenameMode, PaneEndpointKind};
+use crate::ui::RootWindowView;
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{
-    render_button, render_checkbox, render_field_row, render_modal_overlay, ButtonVariant,
+    ButtonVariant, render_button, render_checkbox, render_field_row, render_modal_overlay,
 };
-use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use std::path::PathBuf;
 
 pub fn render_batch_rename_sheet(

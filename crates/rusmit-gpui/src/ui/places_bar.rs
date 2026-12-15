@@ -1,8 +1,8 @@
 use crate::state::{ActiveSheet, PaneEndpointKind, SelectedPane};
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{render_badge, render_button, render_icon_button, ButtonVariant};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, App, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
+use gpui::{AnyElement, App, Context, Window, div, prelude::*, px};
 use rusmit_favorites::{BonjourServiceRecord, PlaceBookmark};
 use rusmit_protocols::ProtocolKind;
 use rusmit_vfs::VfsPath;

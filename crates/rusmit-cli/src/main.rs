@@ -1,5 +1,5 @@
 use clap::Parser;
-use rusmit_cli::{format_cli_error, run_cli_async, Cli};
+use rusmit_cli::{Cli, format_cli_error, run_cli_async};
 use rusmit_core::CancellationToken;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -21,7 +21,7 @@ async fn main() -> ExitCode {
     tokio::spawn(async move {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{signal, SignalKind};
+            use tokio::signal::unix::{SignalKind, signal};
             let mut sigterm = signal(SignalKind::terminate()).ok();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {

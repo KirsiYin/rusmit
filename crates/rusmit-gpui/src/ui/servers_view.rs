@@ -1,8 +1,8 @@
 use crate::state::{ActiveSheet, ProtocolKindDraft};
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{render_button, render_field_row, render_modal_overlay, ButtonVariant};
 use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{ButtonVariant, render_button, render_field_row, render_modal_overlay};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_favorites::{FavoriteGroup, FavoriteRecord};
 use rusmit_protocols::ProtocolKind;
 use uuid::Uuid;

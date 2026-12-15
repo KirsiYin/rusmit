@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use rand::RngCore;
@@ -24,13 +24,13 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 
 use crate::connection::{
-    escape_public_url_path, ConnectionCredentials, FilesystemSpace, ProgressCallback,
-    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, FilesystemSpace, ProgressCallback, RemoteConnection,
+    StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
 use crate::protocol::ProtocolKind;
 use crate::rest::{
-    parse_retry_after_ms, AbstractRestClient, OAuthTokenProvider, OAuthTokenSet, RestEndpointKind,
-    RestEndpointOverrides, RestRateLimitPolicy, RestRequestSpec, RestResponseData,
+    AbstractRestClient, OAuthTokenProvider, OAuthTokenSet, RestEndpointKind, RestEndpointOverrides,
+    RestRateLimitPolicy, RestRequestSpec, RestResponseData, parse_retry_after_ms,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,8 +364,7 @@ impl OAuth2PkceFlow {
             ));
         };
 
-        let body =
-            "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>";
+        let body = "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>";
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -5028,9 +5027,11 @@ mod tests {
 
     #[test]
     fn gdrive_pkce_config_valid() {
-        assert!(GoogleDriveConnection::default_pkce_config()
-            .validate()
-            .is_ok());
+        assert!(
+            GoogleDriveConnection::default_pkce_config()
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -5045,12 +5046,16 @@ mod tests {
 
     #[test]
     fn onedrive_and_business_pkce_valid() {
-        assert!(OneDriveConnection::personal_pkce_config()
-            .validate()
-            .is_ok());
-        assert!(OneDriveConnection::business_pkce_config()
-            .validate()
-            .is_ok());
+        assert!(
+            OneDriveConnection::personal_pkce_config()
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            OneDriveConnection::business_pkce_config()
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -5080,12 +5085,16 @@ mod tests {
         let session = flow
             .start_authorization("http://127.0.0.1:18081/callback")
             .expect("auth url built");
-        assert!(session
-            .authorization_url
-            .starts_with("http://127.0.0.1:18080/o/oauth2/v2/auth?"));
-        assert!(session
-            .authorization_url
-            .contains("code_challenge_method=S256"));
+        assert!(
+            session
+                .authorization_url
+                .starts_with("http://127.0.0.1:18080/o/oauth2/v2/auth?")
+        );
+        assert!(
+            session
+                .authorization_url
+                .contains("code_challenge_method=S256")
+        );
     }
 
     #[test]

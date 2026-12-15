@@ -643,11 +643,13 @@ mod tests {
             .save_with_secret(fav, "super_secret_token_99", &keychain)
             .await
             .expect("save_with_secret");
-        assert!(saved_fav
-            .secret_ref
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("keychain:"));
+        assert!(
+            saved_fav
+                .secret_ref
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("keychain:")
+        );
 
         // Raw secret must never appear in the persisted JSON file.
         let disk_json = tokio::fs::read_to_string(&store_path)
@@ -700,10 +702,12 @@ mod tests {
         assert!(reopened.load_history().await.expect("empty").is_empty());
 
         assert!(reopened.delete_place(place.id).await.expect("delete place"));
-        assert!(reopened
-            .delete_favorite_with_secret(saved_fav.id, &keychain)
-            .await
-            .expect("delete fav with secret"));
+        assert!(
+            reopened
+                .delete_favorite_with_secret(saved_fav.id, &keychain)
+                .await
+                .expect("delete fav with secret")
+        );
         assert_eq!(
             reopened
                 .load_secret(&saved_fav, &keychain)
@@ -826,25 +830,31 @@ mod tests {
 
         assert!(store.save_favorite(extra_fav).await.is_err());
         assert!(store.delete_favorite(existing_fav_id).await.is_err());
-        assert!(store
-            .save_group(FavoriteGroup::new("FailGroup", None).expect("group"))
-            .await
-            .is_err());
+        assert!(
+            store
+                .save_group(FavoriteGroup::new("FailGroup", None).expect("group"))
+                .await
+                .is_err()
+        );
         assert!(store.delete_group(existing_group_id).await.is_err());
-        assert!(store
-            .save_place(PlaceBookmark::new("FailPlace", "/tmp/fail").expect("place"))
-            .await
-            .is_err());
+        assert!(
+            store
+                .save_place(PlaceBookmark::new("FailPlace", "/tmp/fail").expect("place"))
+                .await
+                .is_err()
+        );
         assert!(store.delete_place(existing_place_id).await.is_err());
-        assert!(store
-            .append_history(HistoryEntry {
-                favorite_id: None,
-                protocol: ProtocolKind::Ftp,
-                host: "fail.example.test".to_string(),
-                connected_at: Utc::now(),
-            })
-            .await
-            .is_err());
+        assert!(
+            store
+                .append_history(HistoryEntry {
+                    favorite_id: None,
+                    protocol: ProtocolKind::Ftp,
+                    host: "fail.example.test".to_string(),
+                    connected_at: Utc::now(),
+                })
+                .await
+                .is_err()
+        );
         assert!(store.clear_history().await.is_err());
 
         // In-memory state must be completely unchanged after failed disk persistence.

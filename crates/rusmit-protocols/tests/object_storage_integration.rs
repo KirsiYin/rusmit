@@ -4,8 +4,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures::FutureExt;
 use rusmit_core::{CancellationToken, ErrorKind, ProgressSnapshot, TlsTrustPolicy, TranscriptSink};
@@ -18,7 +18,7 @@ use rusmit_protocols::connection::{
 use rusmit_protocols::protocol::ProtocolKind;
 use rusmit_protocols::rest::RestRateLimitPolicy;
 use rusmit_protocols::s3::{
-    AwsCredentialsLoader, S3Connection, S3IamConnection, SigV4Signer, MIN_S3_PART_SIZE,
+    AwsCredentialsLoader, MIN_S3_PART_SIZE, S3Connection, S3IamConnection, SigV4Signer,
 };
 use rusmit_protocols::swift::{SwiftAuthMode, SwiftConnection};
 use rusmit_vfs::{FilePermissions, NodeKind, VfsPath};
@@ -254,12 +254,16 @@ async fn s3_live_minio_positive_negative_cancel_and_teardown() {
             .list_dir(&bucket_path, &cancel)
             .await
             .expect("list bucket");
-        assert!(root_entries
-            .iter()
-            .any(|n| n.name == "docs" && n.kind == NodeKind::Folder));
-        assert!(root_entries
-            .iter()
-            .any(|n| n.name == "big-blob.bin" && n.size_bytes == large_size as u64));
+        assert!(
+            root_entries
+                .iter()
+                .any(|n| n.name == "docs" && n.kind == NodeKind::Folder)
+        );
+        assert!(
+            root_entries
+                .iter()
+                .any(|n| n.name == "big-blob.bin" && n.size_bytes == large_size as u64)
+        );
 
         // Stat & change_dir
         let st = conn.stat(&large_path, &cancel).await.expect("stat large");
@@ -548,12 +552,14 @@ async fn s3_iam_sts_and_malformed_xml_scenarios() {
         state.seen_acls.lock().unwrap().as_slice(),
         &["public-read".to_string()]
     );
-    assert!(state
-        .seen_security_tokens
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|t| t == "StsSessionToken789"));
+    assert!(
+        state
+            .seen_security_tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t == "StsSessionToken789")
+    );
     iam_conn.disconnect().await.unwrap();
 
     // Negative: AccessDenied from STS
@@ -1176,9 +1182,11 @@ async fn b2_mock_all_five_scenarios() {
         .expect("small b2 upload");
     }
     let listed = conn.list_dir(&bkt, &cancel).await.expect("paginated list");
-    assert!(listed
-        .iter()
-        .any(|n| n.name == "sub" && n.kind == NodeKind::Folder));
+    assert!(
+        listed
+            .iter()
+            .any(|n| n.name == "sub" && n.kind == NodeKind::Folder)
+    );
     assert!(listed.iter().any(|n| n.name == "c.txt"));
 
     // Large file upload (2500 bytes > 1024 part size -> 3 parts)
@@ -1342,12 +1350,16 @@ async fn azure_live_azurite_blob_positive_negative_cancel_and_teardown() {
             .list_dir(&container_path, &cancel)
             .await
             .expect("list container");
-        assert!(entries
-            .iter()
-            .any(|n| n.name == "folder" && n.kind == NodeKind::Folder));
-        assert!(entries
-            .iter()
-            .any(|n| n.name == "big-blocks.bin" && n.size_bytes == big_size as u64));
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.name == "folder" && n.kind == NodeKind::Folder)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|n| n.name == "big-blocks.bin" && n.size_bytes == big_size as u64)
+        );
 
         // Download full + Range
         let dl = conn
@@ -1918,7 +1930,7 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .filter(|c| q.marker.as_deref().map_or(true, |m| c.as_str() > m))
+                                .filter(|c| q.marker.as_deref().is_none_or(|m| c.as_str() > m))
                                 .map(|c| json!({"name": c, "count": 0, "bytes": 0}))
                                 .collect();
                             return (StatusCode::OK, Json(list)).into_response();

@@ -1,17 +1,17 @@
 use chrono::Utc;
 use clap::Parser;
 use futures::future;
-use rusmit_cli::{format_cli_error, run_cli, Cli};
+use rusmit_cli::{Cli, format_cli_error, run_cli};
 use rusmit_core::archive::{
     AesStrength, AesZipDecryptStream, LocalZipArchiveService, ZipArchiveService, ZipEntryMeta,
 };
 use rusmit_core::{
+    CancellationToken, DeadlinePolicy, EncodingDetector, ErrorKind, InMemoryKeychainStore,
+    KeychainStore, MimeTypeRegistry, NonInteractivePromptHandler, OperationRequest, PromptField,
+    PromptHandler, PromptResponse, RusmitError, RusmitResult, SkipDecision, SkipPredicate,
+    SkipRule, SkipRuleKind, TlsTrustPolicy, TranscriptDirection, TranscriptSink, TrustDecision,
     build_rustls_client_config, decode_remote_name, default_keychain_store, encode_for_remote,
-    extract_cert_sha256_fingerprint, run_with_cancel_and_timeout, CancellationToken,
-    DeadlinePolicy, EncodingDetector, ErrorKind, InMemoryKeychainStore, KeychainStore,
-    MimeTypeRegistry, NonInteractivePromptHandler, OperationRequest, PromptField, PromptHandler,
-    PromptResponse, RusmitError, RusmitResult, SkipDecision, SkipPredicate, SkipRule, SkipRuleKind,
-    TlsTrustPolicy, TranscriptDirection, TranscriptSink, TrustDecision,
+    extract_cert_sha256_fingerprint, run_with_cancel_and_timeout,
 };
 #[cfg(target_os = "macos")]
 use rusmit_core::{KeychainScope, MacOsKeychainStore};
@@ -20,48 +20,48 @@ use rusmit_favorites::{
     HistoryEntry, JsonFavoriteStore, MockBonjourDiscovery, PlaceBookmark, RusmitUrlAction,
 };
 use rusmit_gpui::bundle::{
-    assemble_bundle_from_binary, generate_info_plist, run_bundle_smoke_exit, validate_icns_bytes,
-    verify_bundle_cleanroom, write_cleanroom_icns, BundleConfig, DEFAULT_EXECUTABLE_NAME,
+    BundleConfig, DEFAULT_EXECUTABLE_NAME, assemble_bundle_from_binary, generate_info_plist,
+    run_bundle_smoke_exit, validate_icns_bytes, verify_bundle_cleanroom, write_cleanroom_icns,
 };
 use rusmit_gpui::{
-    validate_non_empty_name, ActivityQueueHudModel, AddTextPlacement, AppEngineBridge, AppState,
-    BatchRenameMode, BatchRenameModel, CloseEditorGuard, ConflictPromptModel, ConnectSheetModel,
-    DragDropEndpoint, DragDropPayload, DualPaneState, FavoritesEditorModel, FileViewMode,
-    GetInfoModel, GoToFolderModel, GroupErrorModel, KeyGenerationDraft, MenuCommand,
-    MoveFilesModel, NewItemKind, NewItemModel, NoAccessState, PaneEndpointKind, PaneState,
-    PreferenceTab, PreferencesModel, QuickFilterState, QuickLookPreviewKind, QuickLookPreviewModel,
-    RawCommandModel, RemoteEditorModel, SelectedPane, ServersViewModel, ShortcutRegistry,
-    SortColumn, SortDirection, SyncEndpointRole, SyncSheetModel, ThemeMode, TranscriptDrawerModel,
-    ViewOptionsModel,
+    ActivityQueueHudModel, AddTextPlacement, AppEngineBridge, AppState, BatchRenameMode,
+    BatchRenameModel, CloseEditorGuard, ConflictPromptModel, ConnectSheetModel, DragDropEndpoint,
+    DragDropPayload, DualPaneState, FavoritesEditorModel, FileViewMode, GetInfoModel,
+    GoToFolderModel, GroupErrorModel, KeyGenerationDraft, MenuCommand, MoveFilesModel, NewItemKind,
+    NewItemModel, NoAccessState, PaneEndpointKind, PaneState, PreferenceTab, PreferencesModel,
+    QuickFilterState, QuickLookPreviewKind, QuickLookPreviewModel, RawCommandModel,
+    RemoteEditorModel, SelectedPane, ServersViewModel, ShortcutRegistry, SortColumn, SortDirection,
+    SyncEndpointRole, SyncSheetModel, ThemeMode, TranscriptDrawerModel, ViewOptionsModel,
+    validate_non_empty_name,
 };
-use rusmit_protocols::ftp_parsers::{parse_contract_line, FtpListingParserRegistry};
+use rusmit_protocols::ftp_parsers::{FtpListingParserRegistry, parse_contract_line};
 use rusmit_protocols::{
-    escape_public_url_path, map_sftp_status_to_error_kind, AbstractRestClient, AzureConnection,
-    B2Connection, BoxConnection, ConnectionCredentials, ConnectionFactory, ConnectionOptions,
-    DropboxConnection, FtpDialect, GoogleDriveConnection, OAuth2PkceFlow, OneDriveConnection,
-    ProtocolConnectionFactory, ProtocolKind, RemoteConnection, RestEndpointKind,
-    RestEndpointOverrides, RestRateLimitPolicy, RestRequestSpec, S3Connection, S3IamConnection,
-    SftpConnection, SftpStatusCode, SwiftAuthMode, SwiftConnection, TransferRequest,
+    AbstractRestClient, AzureConnection, B2Connection, BoxConnection, ConnectionCredentials,
+    ConnectionFactory, ConnectionOptions, DropboxConnection, FtpDialect, GoogleDriveConnection,
+    OAuth2PkceFlow, OneDriveConnection, ProtocolConnectionFactory, ProtocolKind, RemoteConnection,
+    RestEndpointKind, RestEndpointOverrides, RestRateLimitPolicy, RestRequestSpec, S3Connection,
+    S3IamConnection, SftpConnection, SftpStatusCode, SwiftAuthMode, SwiftConnection,
+    TransferRequest, escape_public_url_path, map_sftp_status_to_error_kind,
 };
 use rusmit_queue::{
     ActivityQueue, BandwidthThrottle, ConnectionPool, EndpointKey, FxpTransferPlanner, JobState,
     PoolConfig, RuleSet, SharedBandwidthThrottle, TransferDirection, TransferEndpoint, TransferJob,
 };
 use rusmit_ssh::{
-    hash_known_host_entry, verify_sshfp_for_key, EcdsaCurveKind, HostKeyDecision, HostKeyRecord,
-    HostKeyVerifier, KeyGenSpec, MockPkcs11Backend, MockSkKeySigner, Pkcs11Backend,
-    Pkcs11ProviderContract, PortForwardSpec, SkKeySigner, SshConfig, SshEndpoint, SshKeyLoader,
-    SshKeyType, SshfpAlgorithm, SshfpRecord, StaticMockSshfpResolver, StrictHostKeyChecking,
+    EcdsaCurveKind, HostKeyDecision, HostKeyRecord, HostKeyVerifier, KeyGenSpec, MockPkcs11Backend,
+    MockSkKeySigner, Pkcs11Backend, Pkcs11ProviderContract, PortForwardSpec, SkKeySigner,
+    SshConfig, SshEndpoint, SshKeyLoader, SshKeyType, SshfpAlgorithm, SshfpRecord,
+    StaticMockSshfpResolver, StrictHostKeyChecking, hash_known_host_entry, verify_sshfp_for_key,
 };
 use rusmit_sync::{
     AesGcmVaultSync, BidirectionalAction, BidirectionalSyncOptions, ComparisonCriterion,
-    EncryptedConfigSync, FolderSyncEngine, KdfAlgorithm, SyncConflictPolicy, SyncDirection,
-    SyncEndpoint, SyncEngine, SyncOptions, SyncSnapshot, SyncVaultBackend, SyncVaultKey,
-    MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST, MIN_ARGON2_T_COST, MIN_KDF_ROUNDS,
+    EncryptedConfigSync, FolderSyncEngine, KdfAlgorithm, MIN_ARGON2_M_COST_KIB, MIN_ARGON2_P_COST,
+    MIN_ARGON2_T_COST, MIN_KDF_ROUNDS, SyncConflictPolicy, SyncDirection, SyncEndpoint, SyncEngine,
+    SyncOptions, SyncSnapshot, SyncVaultBackend, SyncVaultKey,
 };
 use rusmit_testkit::mock_servers::{
-    spawn_b2_mock, spawn_mock_ftp_server, spawn_oauth_drives_mock, spawn_sts_iam_mock,
-    spawn_swift_mock, MockFtpServerConfig,
+    MockFtpServerConfig, spawn_b2_mock, spawn_mock_ftp_server, spawn_oauth_drives_mock,
+    spawn_sts_iam_mock, spawn_swift_mock,
 };
 use rusmit_testkit::{ScenarioHarness, ScenarioKind};
 use rusmit_vfs::{
@@ -72,8 +72,8 @@ use rusmit_vfs::{
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -2820,11 +2820,13 @@ async fn cli_commands_scenarios() {
                 Cli::try_parse_from(["rusmit-cli", "--json", "ls", &format!("{ftp_base}/")])
                     .expect("parse");
             let ls_json: serde_json::Value = serde_json::from_str(&run_cli(ls_cli)?).unwrap();
-            assert!(ls_json
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n["name"] == "hello.txt"));
+            assert!(
+                ls_json
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n["name"] == "hello.txt")
+            );
 
             let get_cli = Cli::try_parse_from([
                 "rusmit-cli",
@@ -3742,9 +3744,11 @@ async fn gpui_ui_connect_favorites_scenarios() {
                 ..Default::default()
             };
             assert!(!format!("{fav_ed:?}").contains("SECRET_FAV_010"));
-            assert!(!serde_json::to_string(&fav_ed)
-                .expect("serialize fav")
-                .contains("SECRET_FAV_010"));
+            assert!(
+                !serde_json::to_string(&fav_ed)
+                    .expect("serialize fav")
+                    .contains("SECRET_FAV_010")
+            );
 
             Ok(
                 "empty host, invalid port, excluded scheme, and secret redaction verified"
@@ -4095,9 +4099,10 @@ async fn gpui_ui_activity_transcript_conflict_sync_scenarios() {
             assert_eq!(q_report.cancelled, 1);
             assert!(!dst_dir.join("cancelled.txt").exists());
             let snap = bridge.queue_jobs_snapshot().await;
-            assert!(snap
-                .iter()
-                .any(|j| j.id == job_id && j.state == JobState::Cancelled));
+            assert!(
+                snap.iter()
+                    .any(|j| j.id == job_id && j.state == JobState::Cancelled)
+            );
 
             // Cancel sync sheet plan
             let s_err = bridge
@@ -4502,10 +4507,12 @@ async fn gpui_ui_remote_editor_quicklook_scenarios() {
             assert_eq!(editor.line_count(), 2);
             assert_eq!(editor.line_numbers(), vec![1, 2]);
             assert!(!editor.dirty);
-            assert!(editor
-                .local_staging_path
-                .as_ref()
-                .is_some_and(|p| p.exists()));
+            assert!(
+                editor
+                    .local_staging_path
+                    .as_ref()
+                    .is_some_and(|p| p.exists())
+            );
 
             // Encoding switch + edit -> dirty -> upload-on-save
             assert!(editor.available_encodings.iter().any(|e| e == "ISO-8859-1"));
@@ -4542,11 +4549,13 @@ async fn gpui_ui_remote_editor_quicklook_scenarios() {
 
             let ql_hex = bridge.open_local_quicklook(&bin_path, &cancel).await?;
             assert_eq!(ql_hex.kind, QuickLookPreviewKind::Hex);
-            assert!(ql_hex
-                .hex_preview
-                .as_deref()
-                .unwrap_or("")
-                .contains("00 01 41 42"));
+            assert!(
+                ql_hex
+                    .hex_preview
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("00 01 41 42")
+            );
 
             let ql_img = bridge.open_local_quicklook(&png_path, &cancel).await?;
             assert_eq!(ql_img.kind, QuickLookPreviewKind::Image);

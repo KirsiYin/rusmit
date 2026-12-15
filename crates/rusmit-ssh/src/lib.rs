@@ -14,15 +14,15 @@ pub use config::{
     VerifyHostKeyDns,
 };
 pub use host_key::{
+    HostKeyDecision, HostKeyRecord, HostKeyVerifier, KnownHostMarker, KnownHostsEntry,
+    SshfpAlgorithm, SshfpDnsResolver, SshfpRecord, StaticMockSshfpResolver, SystemSshfpDnsResolver,
     format_known_host_token, hash_known_host_entry, parse_dig_sshfp_output, parse_known_hosts,
-    verify_sshfp_for_key, HostKeyDecision, HostKeyRecord, HostKeyVerifier, KnownHostMarker,
-    KnownHostsEntry, SshfpAlgorithm, SshfpDnsResolver, SshfpRecord, StaticMockSshfpResolver,
-    SystemSshfpDnsResolver,
+    verify_sshfp_for_key,
 };
 pub use keys::{
+    EcdsaCurveKind, KeyGenSpec, LoadedSshKey, SshKeyLoader, SshKeyType,
     public_key_sha256_fingerprint, russh_public_to_ssh_key, ssh_key_to_russh_public,
-    wire_bytes_sha256_fingerprint, EcdsaCurveKind, KeyGenSpec, LoadedSshKey, SshKeyLoader,
-    SshKeyType,
+    wire_bytes_sha256_fingerprint,
 };
 pub use session::{
     PortForwardHandle, PortForwardSpec, RemotePortForwardHandle, RusshConnector, RusshSession,

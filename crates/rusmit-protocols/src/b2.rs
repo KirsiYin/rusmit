@@ -1,19 +1,18 @@
 use crate::connection::{
-    escape_public_url_path, ConnectionCredentials, ConnectionOptions, ProgressCallback,
-    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ConnectionOptions, ProgressCallback, RemoteConnection,
+    StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
 use crate::protocol::ProtocolKind;
 use crate::rest::RestRateLimitPolicy;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use reqwest::{Client, StatusCode};
 use rusmit_core::{
-    build_rustls_client_config, CancellationToken, DeadlinePolicy, ErrorKind, MimeTypeRegistry,
-    ProgressSnapshot, RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection,
-    TranscriptSink,
+    CancellationToken, DeadlinePolicy, ErrorKind, MimeTypeRegistry, ProgressSnapshot, RusmitError,
+    RusmitResult, TlsTrustPolicy, TranscriptDirection, TranscriptSink, build_rustls_client_config,
 };
 use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
 use serde::{Deserialize, Serialize};
@@ -1526,11 +1525,7 @@ fn resolve_b2_auth_url(creds: &ConnectionCredentials) -> RusmitResult<String> {
         || creds.port == 80;
     let scheme = if use_http { "http" } else { "https" };
     let port = if creds.port == 0 {
-        if use_http {
-            80
-        } else {
-            443
-        }
+        if use_http { 80 } else { 443 }
     } else {
         creds.port
     };

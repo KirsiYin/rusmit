@@ -1,13 +1,13 @@
-use rusmit_core::{extract_cert_sha256_fingerprint, CancellationToken, TlsTrustPolicy};
+use rusmit_core::{CancellationToken, TlsTrustPolicy, extract_cert_sha256_fingerprint};
 use rusmit_protocols::{
     ConnectionCredentials, ConnectionFactory, ConnectionOptions, ProtocolConnectionFactory,
     ProtocolKind, TransferRequest,
 };
 use rusmit_testkit::docker::{
-    smoke_azurite_blob_roundtrip as run_azurite_smoke,
+    DockerTestbedConfig, smoke_azurite_blob_roundtrip as run_azurite_smoke,
     smoke_ftps_explicit_tls_and_list as run_ftps_smoke,
     smoke_minio_s3_health_and_sigv4 as run_minio_smoke, smoke_sftp_handshake as run_sftp_smoke,
-    smoke_webdav_propfind_and_roundtrip as run_webdav_smoke, DockerTestbedConfig,
+    smoke_webdav_propfind_and_roundtrip as run_webdav_smoke,
 };
 use rusmit_vfs::VfsPath;
 use std::fs::File;

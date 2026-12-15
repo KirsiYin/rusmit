@@ -1,22 +1,21 @@
 use crate::connection::{
-    escape_public_url_path, ConnectionCredentials, ConnectionOptions, ProgressCallback,
-    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ConnectionOptions, ProgressCallback, RemoteConnection,
+    StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
 use crate::protocol::ProtocolKind;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
-use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event;
 use reqwest::{Client, Method, StatusCode};
 use rusmit_core::{
-    build_rustls_client_config, CancellationToken, DeadlinePolicy, MimeTypeRegistry,
-    ProgressSnapshot, RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection,
-    TranscriptSink,
+    CancellationToken, DeadlinePolicy, MimeTypeRegistry, ProgressSnapshot, RusmitError,
+    RusmitResult, TlsTrustPolicy, TranscriptDirection, TranscriptSink, build_rustls_client_config,
 };
 use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
 use sha2::Sha256;
@@ -2455,11 +2454,7 @@ fn resolve_s3_endpoint(
         || creds.port == 80;
     let scheme = if use_http { "http" } else { "https" };
     let port = if creds.port == 0 {
-        if use_http {
-            80
-        } else {
-            443
-        }
+        if use_http { 80 } else { 443 }
     } else {
         creds.port
     };

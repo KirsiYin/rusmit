@@ -1,14 +1,14 @@
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event;
 use reqwest::{Client, Method, StatusCode};
 use rusmit_core::{ErrorKind, RusmitError, RusmitResult, TlsTrustPolicy, TrustDecision};
 use rusmit_protocols::{
-    parse_pasv_response, AzureConnection, AzureShareParser, SigV4Signer, WebDavConnection,
-    WebDavDepth,
+    AzureConnection, AzureShareParser, SigV4Signer, WebDavConnection, WebDavDepth,
+    parse_pasv_response,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

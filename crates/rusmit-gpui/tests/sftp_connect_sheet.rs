@@ -2,12 +2,12 @@ use async_trait::async_trait;
 use rusmit_core::{CancellationToken, ErrorKind, TlsTrustPolicy};
 use rusmit_gpui::engine::AppEngineBridge;
 use rusmit_gpui::state::{
-    parse_unknown_ssh_host_key_error, CertificateSheetModel, ConnectSheetModel, PreferencesModel,
+    CertificateSheetModel, ConnectSheetModel, PreferencesModel, parse_unknown_ssh_host_key_error,
 };
 use rusmit_protocols::ProtocolKind;
 use rusmit_ssh::{
-    public_key_sha256_fingerprint, russh_public_to_ssh_key, HostKeyVerifier, KeyGenSpec,
-    SshKeyLoader,
+    HostKeyVerifier, KeyGenSpec, SshKeyLoader, public_key_sha256_fingerprint,
+    russh_public_to_ssh_key,
 };
 use rusmit_vfs::VfsPath;
 use russh::server::{Auth, Msg, Server as _, Session};

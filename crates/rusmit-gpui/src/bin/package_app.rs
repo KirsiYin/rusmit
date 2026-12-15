@@ -1,7 +1,7 @@
 //! `package-app` Clean-Room macOS `.app` bundler CLI.
 
 use rusmit_gpui::bundle::{
-    find_workspace_root, package_app_bundle, BundleConfig, DEFAULT_BUNDLE_NAME,
+    BundleConfig, DEFAULT_BUNDLE_NAME, find_workspace_root, package_app_bundle,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;

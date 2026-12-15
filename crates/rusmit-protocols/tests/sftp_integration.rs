@@ -7,16 +7,16 @@ use rusmit_protocols::connection::{
     StreamingRemoteConnection, TransferRequest,
 };
 use rusmit_protocols::protocol::ProtocolKind;
-use rusmit_protocols::sftp::{map_sftp_status_to_error_kind, SftpConnection, SftpStatusCode};
+use rusmit_protocols::sftp::{SftpConnection, SftpStatusCode, map_sftp_status_to_error_kind};
 use rusmit_ssh::{
-    hash_known_host_entry, verify_sshfp_for_key, EcdsaCurveKind, HostKeyVerifier, KeyGenSpec,
-    MockPkcs11Backend, MockSkKeySigner, Pkcs11Backend, SkKeySigner, SshConfig, SshKeyLoader,
-    SshKeyType, SshfpAlgorithm, SshfpRecord, StaticMockSshfpResolver, StrictHostKeyChecking,
+    EcdsaCurveKind, HostKeyVerifier, KeyGenSpec, MockPkcs11Backend, MockSkKeySigner, Pkcs11Backend,
+    SkKeySigner, SshConfig, SshKeyLoader, SshKeyType, SshfpAlgorithm, SshfpRecord,
+    StaticMockSshfpResolver, StrictHostKeyChecking, hash_known_host_entry, verify_sshfp_for_key,
 };
 use rusmit_vfs::{FilePermissions, NodeKind, VfsPath};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncRead;
 use uuid::Uuid;
 
@@ -566,9 +566,11 @@ async fn ssh_hardware_sk_pkcs11_sshfp_and_config_contracts() {
     kh_verifier
         .load_known_hosts_str(&format!("{hashed} {pub_str}\n"))
         .expect("load hashed known_hosts");
-    assert!(kh_verifier
-        .verify_presented_key("bastion.example.com", 2222, host_kp.public_key())
-        .is_ok());
+    assert!(
+        kh_verifier
+            .verify_presented_key("bastion.example.com", 2222, host_kp.public_key())
+            .is_ok()
+    );
 
     // 3. DNS SSHFP resolver mock
     let wire = host_kp.public_key().to_bytes().expect("wire");

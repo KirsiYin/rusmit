@@ -383,9 +383,11 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{prompt:?}").contains("PROMPT_SECRET_VALUE"));
-        assert!(!serde_json::to_string(&prompt)
-            .expect("json")
-            .contains("PROMPT_SECRET_VALUE"));
+        assert!(
+            !serde_json::to_string(&prompt)
+                .expect("json")
+                .contains("PROMPT_SECRET_VALUE")
+        );
 
         let prefs = PreferencesModel {
             proxy_password: Some("PROXY_SECRET_PW".to_string()),
@@ -414,9 +416,11 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{fav_ed:?}").contains("FAV_DRAFT_SECRET"));
-        assert!(!serde_json::to_string(&fav_ed)
-            .expect("json")
-            .contains("FAV_DRAFT_SECRET"));
+        assert!(
+            !serde_json::to_string(&fav_ed)
+                .expect("json")
+                .contains("FAV_DRAFT_SECRET")
+        );
     }
 
     #[test]
@@ -798,11 +802,12 @@ mod tests {
             None,
         );
         assert_eq!(ql.kind, QuickLookPreviewKind::Hex);
-        assert!(ql
-            .hex_preview
-            .as_deref()
-            .unwrap_or("")
-            .contains("00 01 41 42"));
+        assert!(
+            ql.hex_preview
+                .as_deref()
+                .unwrap_or("")
+                .contains("00 01 41 42")
+        );
 
         ql.open_bytes(
             VfsPath::parse("/logo.png").expect("p"),

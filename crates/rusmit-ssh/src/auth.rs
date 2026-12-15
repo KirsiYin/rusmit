@@ -1,6 +1,6 @@
 use crate::keys::{
-    russh_public_to_ssh_key, sk_application_id, ssh_key_to_russh_public, LoadedSshKey,
-    SshKeyLoader, SshKeyType,
+    LoadedSshKey, SshKeyLoader, SshKeyType, russh_public_to_ssh_key, sk_application_id,
+    ssh_key_to_russh_public,
 };
 use async_trait::async_trait;
 use rusmit_core::{
@@ -1020,7 +1020,7 @@ impl SshAuthPipeline {
                         req.validate(&resp)?;
                         let pass = resp.values.get("passphrase").map(String::as_str);
                         let loaded = SshKeyLoader::load_private_key_file(path, pass)?;
-                        if let (Some(ref kc), Some(p)) = (&self.keychain, pass) {
+                        if let (Some(kc), Some(p)) = (&self.keychain, pass) {
                             let _ = kc.set_secret("rusmit.ssh-key", &account, p).await;
                         }
                         Ok(Some(loaded))

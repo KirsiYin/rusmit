@@ -1,9 +1,9 @@
 use crate::cancel::CancellationToken;
 use crate::error::{ErrorKind, RusmitError, RusmitResult};
 use async_trait::async_trait;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -673,10 +673,12 @@ mod tests {
             .set_secret("rusmit.ftp", "bob", "pw")
             .await
             .expect("set succeeds");
-        assert!(store
-            .delete_secret("rusmit.ftp", "bob")
-            .await
-            .expect("delete succeeds"));
+        assert!(
+            store
+                .delete_secret("rusmit.ftp", "bob")
+                .await
+                .expect("delete succeeds")
+        );
         assert_eq!(
             store
                 .get_secret("rusmit.ftp", "bob")
@@ -729,14 +731,18 @@ mod tests {
                 .as_deref(),
             Some("updated-val-99")
         );
-        assert!(store
-            .delete_secret("rusmit.test", "alice")
-            .await
-            .expect("delete secret"));
-        assert!(!store
-            .delete_secret("rusmit.test", "alice")
-            .await
-            .expect("delete missing"));
+        assert!(
+            store
+                .delete_secret("rusmit.test", "alice")
+                .await
+                .expect("delete secret")
+        );
+        assert!(
+            !store
+                .delete_secret("rusmit.test", "alice")
+                .await
+                .expect("delete missing")
+        );
 
         drop(store);
         assert!(!kc_path.exists(), "ephemeral keychain file cleaned on drop");
@@ -774,27 +780,35 @@ mod tests {
         let server_name = ServerName::try_from("localhost").expect("server name");
         let now = UnixTime::now();
 
-        assert!(pinned_verifier
-            .verify_server_cert(&cert, &[], &server_name, &[], now)
-            .is_ok());
+        assert!(
+            pinned_verifier
+                .verify_server_cert(&cert, &[], &server_name, &[], now)
+                .is_ok()
+        );
 
         let wrong_cert = CertificateDer::from(&b"different-der"[..]);
-        assert!(pinned_verifier
-            .verify_server_cert(&wrong_cert, &[], &server_name, &[], now)
-            .is_err());
+        assert!(
+            pinned_verifier
+                .verify_server_cert(&wrong_cert, &[], &server_name, &[], now)
+                .is_err()
+        );
 
         let strict_verifier =
             TrustPolicyCertVerifier::new(TlsTrustPolicy::SystemRootsStrict).expect("strict");
-        assert!(strict_verifier
-            .verify_server_cert(&cert, &[], &server_name, &[], now)
-            .is_err());
+        assert!(
+            strict_verifier
+                .verify_server_cert(&cert, &[], &server_name, &[], now)
+                .is_err()
+        );
         assert!(!strict_verifier.supported_verify_schemes().is_empty());
 
         let testbed_verifier =
             TrustPolicyCertVerifier::new(TlsTrustPolicy::InsecureTestbedOnly).expect("testbed");
-        assert!(testbed_verifier
-            .verify_server_cert(&cert, &[], &server_name, &[], now)
-            .is_ok());
+        assert!(
+            testbed_verifier
+                .verify_server_cert(&cert, &[], &server_name, &[], now)
+                .is_ok()
+        );
 
         let cfg = build_rustls_client_config(&TlsTrustPolicy::SystemRootsStrict)
             .expect("builds rustls ClientConfig");

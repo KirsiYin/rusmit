@@ -179,7 +179,7 @@ impl RusmitUrlAction {
                                 _ => {
                                     return Err(RusmitError::configuration_invalid(format!(
                                         "unsupported protocol parameter '{v}' in action URL"
-                                    )))
+                                    )));
                                 }
                             };
                         }

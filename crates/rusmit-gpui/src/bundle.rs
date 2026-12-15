@@ -414,8 +414,8 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], payload: &[u8]) {
 
 /// Encodes RGBA8 pixels as a compact, DEFLATE-compressed PNG using Sub scanline filtering.
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    use flate2::write::ZlibEncoder;
     use flate2::Compression;
+    use flate2::write::ZlibEncoder;
 
     assert_eq!(
         rgba.len(),

@@ -21,10 +21,10 @@ use rusmit_protocols::rest::{
     RestRequestSpec,
 };
 use rusmit_vfs::VfsPath;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -91,7 +91,7 @@ async fn mock_oauth_token(State(st): State<OAuthMockState>, body: Bytes) -> Resp
     match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
             if form.get("code").map(String::as_str) != Some("auth_code_pkce_42")
-                || form.get("code_verifier").map_or(true, |v| v.len() < 43)
+                || form.get("code_verifier").is_none_or(|v| v.len() < 43)
             {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -471,10 +471,8 @@ async fn gdrive_list_or_create(
     let mut matching: Vec<&DriveEntry> = entries
         .values()
         .filter(|e| {
-            parent_filter
-                .as_ref()
-                .map_or(true, |p| e.parents.contains(p))
-                && name_filter.as_ref().map_or(true, |n| &e.name == n)
+            parent_filter.as_ref().is_none_or(|p| e.parents.contains(p))
+                && name_filter.as_ref().is_none_or(|n| &e.name == n)
         })
         .collect();
     matching.sort_by(|a, b| a.id.cmp(&b.id));

@@ -158,9 +158,11 @@ mod tests {
             "client_secret=[REDACTED]&access_token=[REDACTED]&scope=read"
         );
         assert_eq!(entries[5].text, "[REDACTED_PRIVATE_KEY]");
-        assert!(!entries
-            .iter()
-            .any(|e| e.text.contains("supersecret123") || e.text.contains("tok_live_abc123")));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.text.contains("supersecret123") || e.text.contains("tok_live_abc123"))
+        );
     }
 
     #[test]

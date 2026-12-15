@@ -1,7 +1,7 @@
 use crate::state::ThemeMode;
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, rgba, AnyElement, Bounds, Hsla, PathBuilder, Pixels,
-    Point, Window,
+    AnyElement, Bounds, Hsla, PathBuilder, Pixels, Point, Window, canvas, div, point, prelude::*,
+    px, rgb, rgba,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]

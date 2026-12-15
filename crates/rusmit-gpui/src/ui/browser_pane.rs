@@ -2,12 +2,12 @@ use crate::state::{
     ActiveSheet, DragDropEndpoint, DragDropPayload, FileViewMode, PaneEndpointKind, PaneState,
     SelectedPane, SortColumn, SortDirection,
 };
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
-use crate::ui::widgets::{render_badge, render_button, render_icon_button, ButtonVariant};
 use crate::ui::RootWindowView;
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
+use crate::ui::widgets::{ButtonVariant, render_badge, render_button, render_icon_button};
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, MouseButton,
-    MouseDownEvent, Pixels, Point, Window,
+    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, Pixels, Point, Window, div,
+    prelude::*, px, uniform_list,
 };
 use rusmit_vfs::{ConflictMode, NodeKind, VfsNode, VfsPath};
 use std::collections::HashSet;

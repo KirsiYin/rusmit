@@ -15,12 +15,12 @@ pub mod webdav;
 pub use azure::{AzureConnection, AzureShareParser, AzureStorageMode};
 pub use b2::{B2Connection, B2PartRange};
 pub use connection::{
-    escape_public_url_path, ConnectionCredentials, ConnectionFactory, ConnectionOptions,
-    DefaultStreamingAdapter, FilesystemSpace, FxpCapable, ProgressCallback, RemoteConnection,
-    StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ConnectionFactory, ConnectionOptions, DefaultStreamingAdapter,
+    FilesystemSpace, FxpCapable, ProgressCallback, RemoteConnection, StreamingRemoteConnection,
+    TransferRequest, escape_public_url_path,
 };
 pub use factory::{ProtocolConnectionFactory, S3IamConfig};
-pub use ftp::{parse_epsv_response, parse_pasv_response, FtpConnection, FtpEndpoint};
+pub use ftp::{FtpConnection, FtpEndpoint, parse_epsv_response, parse_pasv_response};
 pub use ftp_parsers::{FtpDialect, FtpDialectParser, FtpListingParserRegistry};
 pub use oauth_providers::{
     BoxConnection, DropboxConnection, GoogleDriveConnection, OAuth2PkceConfig, OAuth2PkceFlow,
@@ -32,6 +32,6 @@ pub use rest::{
     RestRateLimitPolicy, RestRequestSpec, RestResponseData,
 };
 pub use s3::{AwsCredentialsLoader, S3Connection, S3IamConnection, SigV4Signer};
-pub use sftp::{map_sftp_status_to_error_kind, SftpConnection, SftpStatusCode};
+pub use sftp::{SftpConnection, SftpStatusCode, map_sftp_status_to_error_kind};
 pub use swift::{SwiftAuthMode, SwiftConnection, SwiftPath};
 pub use webdav::{WebDavConnection, WebDavDepth};

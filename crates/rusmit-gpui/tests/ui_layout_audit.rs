@@ -3,8 +3,8 @@
 use rusmit_gpui::ui::gpui::{point, px, size};
 use rusmit_gpui::ui::theme::ThemePalette;
 use rusmit_gpui::ui::widgets::{
-    compute_context_menu_bounds, CONTEXT_MENU_CHROME_HEIGHT_PX, CONTEXT_MENU_ITEM_HEIGHT_PX,
-    CONTEXT_MENU_SEPARATOR_HEIGHT_PX, CONTEXT_MENU_VIEWPORT_MARGIN_PX,
+    CONTEXT_MENU_CHROME_HEIGHT_PX, CONTEXT_MENU_ITEM_HEIGHT_PX, CONTEXT_MENU_SEPARATOR_HEIGHT_PX,
+    CONTEXT_MENU_VIEWPORT_MARGIN_PX, compute_context_menu_bounds,
 };
 use std::process::Command;
 

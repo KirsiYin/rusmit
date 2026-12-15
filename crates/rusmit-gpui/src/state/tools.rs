@@ -1,6 +1,6 @@
 use crate::state::browser::SelectedPane;
-use chrono::format::{Item as StrftimeItem, StrftimeItems};
 use chrono::Utc;
+use chrono::format::{Item as StrftimeItem, StrftimeItems};
 use regex::Regex;
 use rusmit_core::{RusmitError, RusmitResult, TlsTrustPolicy, TrustDecision};
 use rusmit_sync::{

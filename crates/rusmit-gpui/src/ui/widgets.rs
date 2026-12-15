@@ -1,11 +1,10 @@
-use crate::ui::theme::{render_icon, IconKind, ThemePalette};
+use crate::ui::theme::{IconKind, ThemePalette, render_icon};
 use gpui::{
-    actions, deferred, div, fill, point, prelude::*, px, relative, size, AnyElement, App, Bounds,
-    ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollHandle, ShapedLine, SharedString, Size, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollHandle, ShapedLine, SharedString, Size, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, deferred, div, fill, point, prelude::*, px, relative, size,
 };
 use std::ops::Range;
 use std::rc::Rc;

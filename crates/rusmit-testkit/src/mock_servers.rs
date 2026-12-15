@@ -4,10 +4,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1352,30 +1352,32 @@ pub async fn spawn_mock_ftp_server(cfg: MockFtpServerConfig) -> (SocketAddr, Joi
                                 let _ = w.write_all(b"501 Invalid PORT\r\n").await;
                             }
                         }
-                        "MLSD" => {
-                            if let Some(dl) = data_listener.take() {
+                        "MLSD" => match data_listener.take() {
+                            Some(dl) => {
                                 let _ = w.write_all(b"150 Opening MLSD\r\n").await;
                                 if let Ok((mut ds, _)) = dl.accept().await {
                                     let _ = ds.write_all(&cfg.mlsd_payload).await;
                                     let _ = ds.shutdown().await;
                                 }
                                 let _ = w.write_all(b"226 Transfer complete\r\n").await;
-                            } else {
+                            }
+                            _ => {
                                 let _ = w.write_all(b"425 No passive socket\r\n").await;
                             }
-                        }
-                        "LIST" => {
-                            if let Some(dl) = data_listener.take() {
+                        },
+                        "LIST" => match data_listener.take() {
+                            Some(dl) => {
                                 let _ = w.write_all(b"150 Opening LIST\r\n").await;
                                 if let Ok((mut ds, _)) = dl.accept().await {
                                     let _ = ds.write_all(&cfg.list_payload).await;
                                     let _ = ds.shutdown().await;
                                 }
                                 let _ = w.write_all(b"226 Transfer complete\r\n").await;
-                            } else {
+                            }
+                            _ => {
                                 let _ = w.write_all(b"425 No passive socket\r\n").await;
                             }
-                        }
+                        },
                         "RETR" => {
                             let data = cfg.files.lock().await.get(&arg).cloned();
                             let Some(bytes) = data else {
@@ -1390,19 +1392,24 @@ pub async fn spawn_mock_ftp_server(cfg: MockFtpServerConfig) -> (SocketAddr, Joi
                                     let _ = ds.shutdown().await;
                                 }
                                 let _ = w.write_all(b"226 Transfer complete\r\n").await;
-                            } else if let Some(dl) = data_listener.take() {
-                                let _ = w.write_all(b"150 RETR send\r\n").await;
-                                if let Ok((mut ds, _)) = dl.accept().await {
-                                    let _ = ds.write_all(&bytes).await;
-                                    let _ = ds.shutdown().await;
-                                }
-                                let _ = w.write_all(b"226 Transfer complete\r\n").await;
                             } else {
-                                let _ = w.write_all(b"425 No passive socket\r\n").await;
+                                match data_listener.take() {
+                                    Some(dl) => {
+                                        let _ = w.write_all(b"150 RETR send\r\n").await;
+                                        if let Ok((mut ds, _)) = dl.accept().await {
+                                            let _ = ds.write_all(&bytes).await;
+                                            let _ = ds.shutdown().await;
+                                        }
+                                        let _ = w.write_all(b"226 Transfer complete\r\n").await;
+                                    }
+                                    _ => {
+                                        let _ = w.write_all(b"425 No passive socket\r\n").await;
+                                    }
+                                }
                             }
                         }
-                        "STOR" => {
-                            if let Some(dl) = data_listener.take() {
+                        "STOR" => match data_listener.take() {
+                            Some(dl) => {
                                 let _ = w.write_all(b"150 Ready for STOR\r\n").await;
                                 if let Ok((mut ds, _)) = dl.accept().await {
                                     let mut buf = Vec::new();
@@ -1410,10 +1417,11 @@ pub async fn spawn_mock_ftp_server(cfg: MockFtpServerConfig) -> (SocketAddr, Joi
                                     cfg.files.lock().await.insert(arg.clone(), buf);
                                 }
                                 let _ = w.write_all(b"226 STOR complete\r\n").await;
-                            } else {
+                            }
+                            _ => {
                                 let _ = w.write_all(b"425 No passive socket\r\n").await;
                             }
-                        }
+                        },
                         "SIZE" => {
                             if let Some(sz) = cfg.files.lock().await.get(&arg).map(|v| v.len()) {
                                 let _ = w.write_all(format!("213 {sz}\r\n").as_bytes()).await;

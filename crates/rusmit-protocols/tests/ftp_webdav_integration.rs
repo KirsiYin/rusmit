@@ -1,19 +1,19 @@
+use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::any;
-use axum::Router;
 use rusmit_core::{
-    extract_cert_sha256_fingerprint, load_pem_certificates, CancellationToken, ErrorKind,
-    RusmitResult, TlsTrustPolicy, TranscriptSink,
+    CancellationToken, ErrorKind, RusmitResult, TlsTrustPolicy, TranscriptSink,
+    extract_cert_sha256_fingerprint, load_pem_certificates,
 };
 use rusmit_protocols::connection::{
     ConnectionCredentials, RemoteConnection, StreamingRemoteConnection, TransferRequest,
 };
-use rusmit_protocols::ftp::{parse_epsv_response, parse_pasv_response, FtpConnection};
-use rusmit_protocols::ftp_parsers::{parse_contract_line, FtpDialect};
+use rusmit_protocols::ftp::{FtpConnection, parse_epsv_response, parse_pasv_response};
+use rusmit_protocols::ftp_parsers::{FtpDialect, parse_contract_line};
 use rusmit_protocols::protocol::ProtocolKind;
-use rusmit_protocols::webdav::{parse_propfind_multistatus, WebDavConnection, WebDavDepth};
+use rusmit_protocols::webdav::{WebDavConnection, WebDavDepth, parse_propfind_multistatus};
 use rusmit_vfs::{FilePermissions, NodeKind, VfsPath};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -273,17 +273,22 @@ async fn handle_mock_ftp_client(socket: TcpStream, cfg: MockFtpConfig) {
                         let _ = ds.shutdown().await;
                     }
                     let _ = write_half.write_all(b"226 FXP send complete\r\n").await;
-                } else if let Some(dl) = data_listener.take() {
-                    let _ = write_half
-                        .write_all(b"150 Opening binary data connection\r\n")
-                        .await;
-                    if let Ok((mut ds, _)) = dl.accept().await {
-                        let _ = ds.write_all(&bytes).await;
-                        let _ = ds.shutdown().await;
-                    }
-                    let _ = write_half.write_all(b"226 Transfer complete\r\n").await;
                 } else {
-                    let _ = write_half.write_all(b"425 No data channel\r\n").await;
+                    match data_listener.take() {
+                        Some(dl) => {
+                            let _ = write_half
+                                .write_all(b"150 Opening binary data connection\r\n")
+                                .await;
+                            if let Ok((mut ds, _)) = dl.accept().await {
+                                let _ = ds.write_all(&bytes).await;
+                                let _ = ds.shutdown().await;
+                            }
+                            let _ = write_half.write_all(b"226 Transfer complete\r\n").await;
+                        }
+                        _ => {
+                            let _ = write_half.write_all(b"425 No data channel\r\n").await;
+                        }
+                    }
                 }
             }
             "STOR" => {

@@ -1,6 +1,6 @@
 use crate::connection::{
-    escape_public_url_path, ConnectionCredentials, ConnectionOptions, ProgressCallback,
-    RemoteConnection, StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ConnectionOptions, ProgressCallback, RemoteConnection,
+    StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
 use crate::protocol::ProtocolKind;
 use async_trait::async_trait;
@@ -9,16 +9,15 @@ use chrono::{DateTime, Utc};
 use futures::stream;
 use reqwest::{Body, Client, Method, StatusCode};
 use rusmit_core::{
-    build_rustls_client_config, CancellationToken, DeadlinePolicy, ErrorKind, MimeTypeRegistry,
-    ProgressSnapshot, RusmitError, RusmitResult, TlsTrustPolicy, TranscriptDirection,
-    TranscriptSink,
+    CancellationToken, DeadlinePolicy, ErrorKind, MimeTypeRegistry, ProgressSnapshot, RusmitError,
+    RusmitResult, TlsTrustPolicy, TranscriptDirection, TranscriptSink, build_rustls_client_config,
 };
 use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,11 +1433,7 @@ fn resolve_swift_auth_url(creds: &ConnectionCredentials) -> RusmitResult<String>
         || creds.port == 80;
     let scheme = if use_http { "http" } else { "https" };
     let port = if creds.port == 0 {
-        if use_http {
-            80
-        } else {
-            443
-        }
+        if use_http { 80 } else { 443 }
     } else {
         creds.port
     };

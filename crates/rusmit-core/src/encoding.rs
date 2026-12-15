@@ -1,6 +1,6 @@
 use crate::error::{RusmitError, RusmitResult};
 use chardetng::EncodingDetector as ChardetDetector;
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

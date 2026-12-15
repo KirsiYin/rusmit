@@ -11,20 +11,20 @@ pub mod trust;
 pub use archive::{
     AesStrength, AesZipDecryptStream, LocalZipArchiveService, ZipArchiveService, ZipEntryMeta,
 };
-pub use cancel::{run_with_cancel_and_timeout, CancellationToken, DeadlinePolicy};
+pub use cancel::{CancellationToken, DeadlinePolicy, run_with_cancel_and_timeout};
 pub use encoding::{
-    decode_remote_name, encode_for_remote, EncodingDetectionResult, EncodingDetector,
+    EncodingDetectionResult, EncodingDetector, decode_remote_name, encode_for_remote,
 };
 pub use error::{ErrorKind, RusmitError, RusmitResult};
 pub use mime::MimeTypeRegistry;
 pub use predicate::{SkipDecision, SkipPredicate, SkipRule, SkipRuleKind};
 pub use progress::ProgressSnapshot;
-pub use transcript::{redact_sensitive, TranscriptDirection, TranscriptEntry, TranscriptSink};
+pub use transcript::{TranscriptDirection, TranscriptEntry, TranscriptSink, redact_sensitive};
 #[cfg(target_os = "macos")]
 pub use trust::MacOsKeychainStore;
 pub use trust::{
-    build_rustls_client_config, build_tokio_tls_connector, default_keychain_store,
-    extract_cert_sha256_fingerprint, load_pem_certificates, InMemoryKeychainStore, KeychainScope,
-    KeychainStore, NonInteractivePromptHandler, OperationRequest, PromptField, PromptHandler,
-    PromptResponse, TlsTrustPolicy, TrustDecision, TrustPolicyCertVerifier,
+    InMemoryKeychainStore, KeychainScope, KeychainStore, NonInteractivePromptHandler,
+    OperationRequest, PromptField, PromptHandler, PromptResponse, TlsTrustPolicy, TrustDecision,
+    TrustPolicyCertVerifier, build_rustls_client_config, build_tokio_tls_connector,
+    default_keychain_store, extract_cert_sha256_fingerprint, load_pem_certificates,
 };

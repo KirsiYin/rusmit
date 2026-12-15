@@ -1,11 +1,11 @@
 use crate::state::{NewItemKind, PaneEndpointKind, SelectedPane, SortColumn, SortDirection};
+use crate::ui::RootWindowView;
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{
-    render_button, render_checkbox, render_field_row, render_modal_overlay, render_popover_panel,
-    ButtonVariant,
+    ButtonVariant, render_button, render_checkbox, render_field_row, render_modal_overlay,
+    render_popover_panel,
 };
-use crate::ui::RootWindowView;
-use gpui::{div, prelude::*, px, AnyElement, Context, Window};
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_vfs::{FilePermissions, VfsPath};
 use std::path::PathBuf;
 

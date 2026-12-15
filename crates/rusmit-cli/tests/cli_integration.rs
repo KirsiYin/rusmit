@@ -3,14 +3,14 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusmit_core::{
-    extract_cert_sha256_fingerprint, load_pem_certificates, CancellationToken, TlsTrustPolicy,
+    CancellationToken, TlsTrustPolicy, extract_cert_sha256_fingerprint, load_pem_certificates,
 };
 use rusmit_protocols::{
     AzureConnection, ConnectionCredentials, ConnectionFactory, ConnectionOptions,
     ProtocolConnectionFactory, ProtocolKind, RemoteConnection, S3Connection,
 };
 use rusmit_vfs::{ChecksumAlgorithm, ChecksumStream, VfsPath};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -212,9 +212,10 @@ async fn cli_docker_sftp_connect_put_ls_get_resume_sync_raw() {
         &envs,
     );
     let arr = ls_json.as_array().expect("ls returns array");
-    assert!(arr
-        .iter()
-        .any(|item| item["name"] == format!("cli_sftp_{run_id}.bin")));
+    assert!(
+        arr.iter()
+            .any(|item| item["name"] == format!("cli_sftp_{run_id}.bin"))
+    );
 
     // 4. get with --resume from partial file
     let local_dst = tmp_dir.join("downloaded.bin");
@@ -320,10 +321,12 @@ async fn cli_docker_sftp_connect_put_ls_get_resume_sync_raw() {
         let err_json: Value = serde_json::from_str(&raw_stderr).expect("raw stderr JSON");
         assert_eq!(err_json["ok"], false);
         assert_eq!(err_json["error"]["kind"]["kind"], "unsupported_operation");
-        assert!(err_json["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("sftp"));
+        assert!(
+            err_json["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sftp")
+        );
     }
 
     // Teardown
@@ -414,11 +417,13 @@ async fn cli_docker_ftps_pinned_fp_connect_put_ls_get_raw() {
         ],
         &envs,
     );
-    assert!(ls_json
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n["name"] == format!("cli_ftps_{run_id}.txt")));
+    assert!(
+        ls_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == format!("cli_ftps_{run_id}.txt"))
+    );
 
     let get_json = run_bin_json(
         &[
@@ -517,11 +522,13 @@ async fn cli_docker_minio_s3_and_webdav_and_azurite_roundtrip() {
         ],
         &s3_envs,
     );
-    assert!(ls_s3
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n["name"] == "hello.txt"));
+    assert!(
+        ls_s3
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "hello.txt")
+    );
 
     let get_s3 = run_bin_json(
         &[
@@ -574,11 +581,13 @@ async fn cli_docker_minio_s3_and_webdav_and_azurite_roundtrip() {
         &["--json", "--password-env", "CLI_DAV_PW", "ls", &dav_dir_url],
         &dav_envs,
     );
-    assert!(ls_dav
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|n| n["name"] == format!("cli_dav_{uid}.txt")));
+    assert!(
+        ls_dav
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == format!("cli_dav_{uid}.txt"))
+    );
 
     let get_dav = run_bin_json(
         &[
@@ -984,16 +993,19 @@ async fn spawn_fxp_mock_ftp_pair() -> (
                         );
                         let _ = w.write_all(msg.as_bytes()).await;
                     } else if upper.starts_with("STOR ") {
-                        if let Some(dl) = data_listener.take() {
-                            let _ = w.write_all(b"150 Ready for STOR\r\n").await;
-                            if let Ok((mut ds, _)) = dl.accept().await {
-                                let mut buf = Vec::new();
-                                let _ = ds.read_to_end(&mut buf).await;
-                                *sink.lock().await = buf;
+                        match data_listener.take() {
+                            Some(dl) => {
+                                let _ = w.write_all(b"150 Ready for STOR\r\n").await;
+                                if let Ok((mut ds, _)) = dl.accept().await {
+                                    let mut buf = Vec::new();
+                                    let _ = ds.read_to_end(&mut buf).await;
+                                    *sink.lock().await = buf;
+                                }
+                                let _ = w.write_all(b"226 STOR complete\r\n").await;
                             }
-                            let _ = w.write_all(b"226 STOR complete\r\n").await;
-                        } else {
-                            let _ = w.write_all(b"425 No PASV\r\n").await;
+                            _ => {
+                                let _ = w.write_all(b"425 No PASV\r\n").await;
+                            }
                         }
                     } else if upper.starts_with("SIZE ") {
                         let sz = sink.lock().await.len();
@@ -1204,7 +1216,7 @@ async fn cli_malformed_response_and_sigterm_cancellation_teardown() {
 #[tokio::test]
 async fn cli_run_cli_in_process_against_docker_and_cleanroom_check() {
     use clap::Parser;
-    use rusmit_cli::{run_cli, Cli};
+    use rusmit_cli::{Cli, run_cli};
 
     let host = testbed_host();
     let port = sftp_port();

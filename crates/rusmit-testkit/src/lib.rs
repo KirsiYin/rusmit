@@ -3,9 +3,9 @@ pub mod harness;
 pub mod mock_servers;
 
 pub use docker::{
-    build_no_proxy_http_client, smoke_azurite_blob_roundtrip, smoke_ftps_explicit_tls_and_list,
-    smoke_minio_s3_health_and_sigv4, smoke_sftp_handshake, smoke_webdav_propfind_and_roundtrip,
-    DockerTestbedConfig,
+    DockerTestbedConfig, build_no_proxy_http_client, smoke_azurite_blob_roundtrip,
+    smoke_ftps_explicit_tls_and_list, smoke_minio_s3_health_and_sigv4, smoke_sftp_handshake,
+    smoke_webdav_propfind_and_roundtrip,
 };
 pub use harness::{ScenarioHarness, ScenarioKind, ScenarioOutcome};
 use std::path::{Path, PathBuf};

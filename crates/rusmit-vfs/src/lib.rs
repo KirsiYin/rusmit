@@ -5,11 +5,11 @@ pub mod path;
 pub mod watcher;
 
 pub use checksum::{
-    hash_async_reader, ChecksumAlgorithm, ChecksumReader, ChecksumStream, ChecksumWriter,
+    ChecksumAlgorithm, ChecksumReader, ChecksumStream, ChecksumWriter, hash_async_reader,
 };
 pub use local_fs::{
-    unique_keep_both_name, ConfiguredLocalFsClient, LocalConflictCallback, LocalFileManager,
-    LocalFsClient, LocalFsOptions,
+    ConfiguredLocalFsClient, LocalConflictCallback, LocalFileManager, LocalFsClient,
+    LocalFsOptions, unique_keep_both_name,
 };
 pub use node::{ConflictMode, FilePermissions, NodeKind, VfsNode};
 pub use path::VfsPath;

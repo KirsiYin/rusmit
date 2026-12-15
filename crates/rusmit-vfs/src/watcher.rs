@@ -4,8 +4,8 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rusmit_core::{CancellationToken, RusmitError, RusmitResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 

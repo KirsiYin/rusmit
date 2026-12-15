@@ -91,8 +91,8 @@ where
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     struct DropFlag(Arc<AtomicBool>);

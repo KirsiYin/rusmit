@@ -46,7 +46,7 @@ pub fn validate_archive_destination_name(name: &str) -> RusmitResult<()> {
 #[async_trait]
 pub trait LocalFileManager: Send + Sync {
     async fn list_dir(&self, path: &Path, cancel: &CancellationToken)
-        -> RusmitResult<Vec<VfsNode>>;
+    -> RusmitResult<Vec<VfsNode>>;
     async fn copy_with_conflict(
         &self,
         sources: &[&Path],

@@ -146,11 +146,7 @@ fn month_name_to_num(token: &str) -> Option<u32> {
 }
 
 fn pivot_two_digit_year(yy: i32) -> i32 {
-    if yy < 70 {
-        2000 + yy
-    } else {
-        1900 + yy
-    }
+    if yy < 70 { 2000 + yy } else { 1900 + yy }
 }
 
 fn infer_year_for_month_day(month: u32, day: u32) -> i32 {
@@ -1924,9 +1920,11 @@ mod tests {
         assert_eq!(jp.name, "report.pdf");
         assert_eq!(jp.size_bytes, 2048);
 
-        assert!(parse_contract_line(FtpDialect::Unix, "total 64", &base)
-            .expect("total skipped")
-            .is_none());
+        assert!(
+            parse_contract_line(FtpDialect::Unix, "total 64", &base)
+                .expect("total skipped")
+                .is_none()
+        );
     }
 
     #[test]
@@ -2150,9 +2148,11 @@ mod tests {
                 .expect_err("NUL must be rejected");
             assert_eq!(nul_err.kind, ErrorKind::MalformedResponse);
 
-            assert!(parse_contract_line(dialect, "   ", &base)
-                .expect("empty skipped")
-                .is_none());
+            assert!(
+                parse_contract_line(dialect, "   ", &base)
+                    .expect("empty skipped")
+                    .is_none()
+            );
         }
 
         let trav_err = parse_contract_line(

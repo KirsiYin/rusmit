@@ -1,8 +1,8 @@
 use rusmit_core::{CancellationToken, ErrorKind, RusmitError, RusmitResult, TranscriptSink};
+use rusmit_protocols::ProtocolKind;
 use rusmit_protocols::connection::{
     ConnectionCredentials, ConnectionFactory, ConnectionOptions, RemoteConnection,
 };
-use rusmit_protocols::ProtocolKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -140,17 +140,21 @@ impl Drop for PooledConnection {
                         let _ = conn.disconnect().await;
                     });
                 }
-            } else if let Ok(mut guard) = self.slots.lock() {
-                let queue = guard.entry(self.key.clone()).or_default();
-                if queue.len() < self.max_connections {
-                    queue.push_back(IdleSlot {
-                        conn,
-                        idle_since: Instant::now(),
-                    });
-                } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = conn.disconnect().await;
-                    });
+            } else {
+                if let Ok(mut guard) = self.slots.lock() {
+                    let queue = guard.entry(self.key.clone()).or_default();
+                    if queue.len() < self.max_connections {
+                        queue.push_back(IdleSlot {
+                            conn,
+                            idle_since: Instant::now(),
+                        });
+                    } else {
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = conn.disconnect().await;
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -396,7 +400,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use rusmit_core::TlsTrustPolicy;
-    use rusmit_protocols::connection::{escape_public_url_path, TransferRequest};
+    use rusmit_protocols::connection::{TransferRequest, escape_public_url_path};
     use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
