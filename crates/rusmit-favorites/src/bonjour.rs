@@ -152,6 +152,80 @@ impl MdnsBonjourDiscovery {
         }
         trimmed.split('.').next().unwrap_or(trimmed).to_string()
     }
+
+    fn resolve_service_types(service_types: &[&str]) -> Vec<String> {
+        if service_types.is_empty() {
+            return DEFAULT_BONJOUR_SERVICE_TYPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        service_types
+            .iter()
+            .map(|s| normalize_bonjour_service_type(s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    fn record_from_resolved_info(
+        svc_type: &str,
+        info: &mdns_sd::ServiceInfo,
+    ) -> Option<BonjourServiceRecord> {
+        let raw_host = info.get_hostname().trim_end_matches('.').to_string();
+        let host = if raw_host.is_empty() {
+            info.get_addresses()
+                .iter()
+                .next()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default()
+        } else {
+            raw_host
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(BonjourServiceRecord {
+            instance_name: Self::extract_instance_name(info.get_fullname(), info.get_type()),
+            service_type: strip_local_domain(svc_type).to_string(),
+            host,
+            port: info.get_port(),
+        })
+    }
+
+    fn insert_unique_record(
+        rec: BonjourServiceRecord,
+        seen: &mut HashSet<(String, String, String, u16)>,
+        discovered: &mut Vec<BonjourServiceRecord>,
+    ) {
+        let key = (
+            rec.instance_name.clone(),
+            rec.service_type.clone(),
+            rec.host.clone(),
+            rec.port,
+        );
+        if seen.insert(key) {
+            discovered.push(rec);
+        }
+    }
+
+    fn drain_mdns_receivers(
+        receivers: &[(String, mdns_sd::Receiver<ServiceEvent>)],
+        seen: &mut HashSet<(String, String, String, u16)>,
+        discovered: &mut Vec<BonjourServiceRecord>,
+    ) -> bool {
+        let mut drained_any = false;
+        for (svc_type, rx) in receivers {
+            while let Ok(event) = rx.try_recv() {
+                drained_any = true;
+                if let ServiceEvent::ServiceResolved(info) = event {
+                    if let Some(rec) = Self::record_from_resolved_info(svc_type, &info) {
+                        Self::insert_unique_record(rec, seen, discovered);
+                    }
+                }
+            }
+        }
+        drained_any
+    }
 }
 
 #[async_trait]
@@ -166,19 +240,7 @@ impl BonjourDiscovery for MdnsBonjourDiscovery {
             return Err(RusmitError::cancelled("Bonjour discovery cancelled"));
         }
 
-        let types: Vec<String> = if service_types.is_empty() {
-            DEFAULT_BONJOUR_SERVICE_TYPES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        } else {
-            service_types
-                .iter()
-                .map(|s| normalize_bonjour_service_type(s))
-                .filter(|s| !s.is_empty())
-                .collect()
-        };
-
+        let types = Self::resolve_service_types(service_types);
         if types.is_empty() {
             return Ok(Vec::new());
         }
@@ -202,76 +264,26 @@ impl BonjourDiscovery for MdnsBonjourDiscovery {
 
         let deadline = Instant::now() + timeout;
         let mut discovered = Vec::new();
-        let mut seen: HashSet<(String, String, String, u16)> = HashSet::new();
+        let mut seen = HashSet::new();
         let mut cancelled = false;
 
-        loop {
+        while Instant::now() < deadline {
             if cancel.is_cancelled() {
                 cancelled = true;
                 break;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-
-            let mut drained_any = false;
-            for (svc_type, rx) in &receivers {
-                while let Ok(event) = rx.try_recv() {
-                    drained_any = true;
-                    if let ServiceEvent::ServiceResolved(info) = event {
-                        let raw_host = info.get_hostname().trim_end_matches('.').to_string();
-                        let host = if raw_host.is_empty() {
-                            info.get_addresses()
-                                .iter()
-                                .next()
-                                .map(|ip| ip.to_string())
-                                .unwrap_or_default()
-                        } else {
-                            raw_host
-                        };
-                        if host.is_empty() {
-                            continue;
-                        }
-                        let instance_name =
-                            Self::extract_instance_name(info.get_fullname(), info.get_type());
-                        let short_type = strip_local_domain(svc_type).to_string();
-                        let port = info.get_port();
-                        let key = (
-                            instance_name.clone(),
-                            short_type.clone(),
-                            host.clone(),
-                            port,
-                        );
-                        if seen.insert(key) {
-                            discovered.push(BonjourServiceRecord {
-                                instance_name,
-                                service_type: short_type,
-                                host,
-                                port,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let step = if drained_any {
-                Duration::from_millis(10)
-            } else {
-                Duration::from_millis(25)
-            };
+            let drained = Self::drain_mdns_receivers(&receivers, &mut seen, &mut discovered);
+            let step = Duration::from_millis(if drained { 10 } else { 25 });
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let sleep_dur = step.min(remaining);
-
             tokio::select! {
                 _ = cancel.cancelled() => {
                     cancelled = true;
                     break;
                 }
-                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = tokio::time::sleep(step.min(remaining)) => {}
             }
         }
 
@@ -294,54 +306,53 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn bonjour_service_maps_protocol_kind() {
-        let sftp = BonjourServiceRecord {
-            instance_name: "NAS".to_string(),
-            service_type: "_sftp-ssh._tcp.".to_string(),
-            host: "nas.local".to_string(),
-            port: 22,
-        };
-        assert_eq!(sftp.to_protocol_kind().expect("sftp"), ProtocolKind::Sftp);
+    fn strip_local_domain_normalize_protocol_mapping_and_dedup_matrix() {
+        let strip_cases = [
+            ("_sftp-ssh._tcp.local.", "_sftp-ssh._tcp"),
+            ("  _ftp._tcp.local  ", "_ftp._tcp"),
+            ("_webdav._tcp.", "_webdav._tcp"),
+            ("_http._tcp", "_http._tcp"),
+        ];
+        let mut stripped = 0usize;
+        for (raw, expected) in &strip_cases {
+            assert_eq!(strip_local_domain(raw), *expected);
+            stripped += 1;
+        }
+        assert_eq!(stripped, strip_cases.len());
 
-        let ftp = BonjourServiceRecord {
-            service_type: "_ftp._tcp".to_string(),
-            ..sftp.clone()
-        };
-        assert_eq!(ftp.to_protocol_kind().expect("ftp"), ProtocolKind::Ftp);
+        let norm_cases = [
+            ("", ""),
+            ("   ", ""),
+            ("_sftp-ssh._tcp", "_sftp-ssh._tcp.local."),
+            ("_ftp._tcp.", "_ftp._tcp.local."),
+            ("_webdav._tcp.local", "_webdav._tcp.local."),
+            ("_webdavs._tcp.local.", "_webdavs._tcp.local."),
+        ];
+        for (raw, expected) in &norm_cases {
+            assert_eq!(normalize_bonjour_service_type(raw), *expected);
+        }
 
-        let dav = BonjourServiceRecord {
-            service_type: "_webdav._tcp".to_string(),
-            ..sftp.clone()
-        };
-        assert_eq!(
-            dav.to_protocol_kind().expect("webdav"),
-            ProtocolKind::WebDav
-        );
+        let proto_cases = [
+            ("_sftp-ssh._tcp.", Ok(ProtocolKind::Sftp)),
+            ("_ftp._tcp", Ok(ProtocolKind::Ftp)),
+            ("_ftps._tcp.local.", Ok(ProtocolKind::FtpExplicitTls)),
+            ("_webdav._tcp", Ok(ProtocolKind::WebDav)),
+            ("_webdavs._tcp.local.", Ok(ProtocolKind::WebDavHttps)),
+            ("_http._tcp", Err(ErrorKind::UnsupportedOperation)),
+        ];
+        for (svc, expected) in &proto_cases {
+            let rec = BonjourServiceRecord {
+                instance_name: "Node".into(),
+                service_type: (*svc).into(),
+                host: "node.local".into(),
+                port: 22,
+            };
+            match expected {
+                Ok(p) => assert_eq!(rec.to_protocol_kind().expect("supported"), *p),
+                Err(k) => assert_eq!(rec.to_protocol_kind().unwrap_err().kind, *k),
+            }
+        }
 
-        let local_qualified = BonjourServiceRecord {
-            service_type: "_webdavs._tcp.local.".to_string(),
-            ..sftp
-        };
-        assert_eq!(
-            local_qualified.to_protocol_kind().expect("webdavs"),
-            ProtocolKind::WebDavHttps
-        );
-    }
-
-    #[test]
-    fn service_type_normalization_and_instance_extraction() {
-        assert_eq!(
-            normalize_bonjour_service_type("_sftp-ssh._tcp"),
-            "_sftp-ssh._tcp.local."
-        );
-        assert_eq!(
-            normalize_bonjour_service_type("_ftp._tcp."),
-            "_ftp._tcp.local."
-        );
-        assert_eq!(
-            normalize_bonjour_service_type("_webdav._tcp.local."),
-            "_webdav._tcp.local."
-        );
         assert_eq!(
             MdnsBonjourDiscovery::extract_instance_name(
                 "Studio NAS._sftp-ssh._tcp.local.",
@@ -349,39 +360,79 @@ mod tests {
             ),
             "Studio NAS"
         );
+        assert_eq!(
+            MdnsBonjourDiscovery::extract_instance_name("FallbackHost.other.", "_ftp._tcp.local."),
+            "FallbackHost"
+        );
+        assert_eq!(
+            MdnsBonjourDiscovery::resolve_service_types(&[]).len(),
+            DEFAULT_BONJOUR_SERVICE_TYPES.len()
+        );
+
+        // Deduplication check
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        let sample = BonjourServiceRecord {
+            instance_name: "NAS".into(),
+            service_type: "_sftp-ssh._tcp".into(),
+            host: "nas.local".into(),
+            port: 22,
+        };
+        MdnsBonjourDiscovery::insert_unique_record(sample.clone(), &mut seen, &mut list);
+        MdnsBonjourDiscovery::insert_unique_record(sample, &mut seen, &mut list);
+        assert_eq!(list.len(), 1);
     }
 
     #[tokio::test]
-    async fn mock_bonjour_discovery_filters_and_honors_cancellation() {
+    async fn bonjour_discovery_lifecycle_filtering_and_cancellation_matrix() {
         let mock = MockBonjourDiscovery::with_default_fixtures();
         let cancel = CancellationToken::new();
 
         let all = mock
-            .discover(&[], Duration::from_millis(50), &cancel)
+            .discover(&[], Duration::from_millis(20), &cancel)
             .await
-            .expect("discover all");
+            .expect("all");
         assert_eq!(all.len(), 3);
 
-        let sftp_only = mock
+        let filtered = mock
             .discover(
-                &["_sftp-ssh._tcp.local."],
-                Duration::from_millis(50),
+                &["_SFTP-SSH._TCP.local.", "_webdavs._tcp"],
+                Duration::from_millis(20),
                 &cancel,
             )
             .await
-            .expect("discover sftp");
-        assert_eq!(sftp_only.len(), 1);
-        assert_eq!(
-            sftp_only[0].to_protocol_kind().expect("sftp"),
-            ProtocolKind::Sftp
-        );
+            .expect("filtered");
+        assert_eq!(filtered.len(), 2);
 
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let err = mock
-            .discover(&[], Duration::from_millis(50), &cancelled)
+        let none = mock
+            .discover(&["_http._tcp"], Duration::from_millis(20), &cancel)
             .await
-            .expect_err("cancelled discovery fails");
-        assert_eq!(err.kind, ErrorKind::Cancelled);
+            .expect("none");
+        assert!(none.is_empty());
+
+        // MdnsBonjourDiscovery safe non-network paths (empty normalized list & pre-cancelled token)
+        let mdns = MdnsBonjourDiscovery::new();
+        let empty_res = mdns
+            .discover(&["   ", "..."], Duration::from_millis(10), &cancel)
+            .await
+            .expect("empty service types returns empty without opening socket");
+        assert!(empty_res.is_empty());
+
+        let pre = CancellationToken::new();
+        pre.cancel();
+        assert_eq!(
+            mock.discover(&[], Duration::from_millis(20), &pre)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            mdns.discover(&[], Duration::from_millis(20), &pre)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
     }
 }

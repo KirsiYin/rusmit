@@ -5,7 +5,7 @@ use rusmit_core::{
 use rusmit_favorites::{
     BonjourDiscovery, BonjourServiceRecord, FavoriteGroup, FavoriteRecord, FavoriteStore,
     HistoryEntry, JsonFavoriteStore, MockBonjourDiscovery, PlaceBookmark, RusmitUrlAction,
-    UrlActionKind,
+    UrlActionKind, format_secret_ref, parse_secret_ref, redact_url_credentials, strip_local_domain,
 };
 use rusmit_protocols::ProtocolKind;
 use std::fs;
@@ -36,152 +36,157 @@ impl Drop for TempTestDir {
 }
 
 #[tokio::test]
-async fn persistent_store_places_groups_history_and_isolated_keychain_roundtrip() {
-    let tmp = TempTestDir::new("rusmit_fav_store_it");
+async fn end_to_end_bonjour_url_action_store_and_keychain_pipeline() {
+    let tmp = TempTestDir::new("rusmit_fav_e2e");
     let store_path = tmp.child("favorites_store.json");
     let store = JsonFavoriteStore::open_or_create(&store_path)
         .await
         .expect("open_or_create")
-        .with_max_history(3);
+        .with_max_history(2);
+    let mem_kc = InMemoryKeychainStore::new();
 
-    let mem_keychain = InMemoryKeychainStore::new();
-
-    let parent_group = FavoriteGroup::new("Cloud", None).expect("parent group");
-    let child_group =
-        FavoriteGroup::new("Object Storage", Some(parent_group.id)).expect("child group");
-    store
-        .save_group(parent_group.clone())
+    // 1. Discover via Bonjour + parse URL action -> enroll into hierarchical FavoriteStore + Keychain
+    let discovery = MockBonjourDiscovery::new(vec![
+        BonjourServiceRecord {
+            instance_name: "Build SFTP".into(),
+            service_type: "_sftp-ssh._tcp.local.".into(),
+            host: "build.local".into(),
+            port: 2222,
+        },
+        BonjourServiceRecord {
+            instance_name: "Docs WebDAV".into(),
+            service_type: "_webdavs._tcp.local.".into(),
+            host: "docs.local".into(),
+            port: 443,
+        },
+    ]);
+    let cancel = CancellationToken::new();
+    let found = discovery
+        .discover(&["_sftp-ssh._tcp"], Duration::from_millis(30), &cancel)
         .await
-        .expect("save parent");
-    store
-        .save_group(child_group.clone())
-        .await
-        .expect("save child");
+        .expect("discover");
+    assert_eq!(found.len(), 1);
+    assert_eq!(strip_local_domain(&found[0].service_type), "_sftp-ssh._tcp");
 
-    let mut fav = FavoriteRecord::new("MinIO", ProtocolKind::S3, "127.0.0.1");
-    fav.port = 9000;
-    fav.username = Some("minioadmin".to_string());
-    fav.group_id = Some(child_group.id);
+    let url_act = RusmitUrlAction::parse(
+        "x-rusmit-action://connect?protocol=s3&host=127.0.0.1&port=9000&user=test-user&path=/bucket",
+    )
+    .expect("url action");
+    assert_eq!(url_act.action, UrlActionKind::Action);
+
+    let parent_g = FavoriteGroup::new("Cloud", None).unwrap();
+    let child_g = FavoriteGroup::new("Object Storage", Some(parent_g.id)).unwrap();
+    store.save_group(parent_g.clone()).await.unwrap();
+    store.save_group(child_g.clone()).await.unwrap();
+
+    let mut fav = FavoriteRecord::new("Object Store", url_act.protocol, &url_act.host);
+    fav.port = url_act.port;
+    fav.username = url_act.username;
+    fav.initial_path = Some(url_act.path);
+    fav.group_id = Some(child_g.id);
+    fav.secret_ref = Some(format_secret_ref("rusmit.s3", "test-user").unwrap());
     let saved = store
-        .save_with_secret(fav, "minio_secret_pw", &mem_keychain)
+        .save_with_secret(fav, "dummy-pass-s3", &mem_kc)
         .await
-        .expect("save_with_secret");
+        .unwrap();
+    assert_eq!(
+        parse_secret_ref(saved.secret_ref.as_deref().unwrap()).unwrap(),
+        ("rusmit.s3", "test-user")
+    );
 
-    let place = PlaceBookmark::new("Downloads", "/tmp/downloads").expect("place");
-    store.save_place(place.clone()).await.expect("save place");
+    let place = PlaceBookmark::new("Downloads", "/tmp/downloads").unwrap();
+    store.save_place(place).await.unwrap();
+    for h in ["127.0.0.1", "build.local", "docs.local"] {
+        store
+            .append_history(HistoryEntry {
+                favorite_id: Some(saved.id),
+                protocol: found[0].to_protocol_kind().unwrap(),
+                host: h.into(),
+                connected_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
 
-    store
-        .append_history(HistoryEntry {
-            favorite_id: Some(saved.id),
-            protocol: ProtocolKind::S3,
-            host: "127.0.0.1".to_string(),
-            connected_at: Utc::now(),
-        })
-        .await
-        .expect("append history");
-
-    // Verify no temp files leaked alongside store_path.
-    let sibling_temps: Vec<_> = fs::read_dir(&tmp.path)
-        .expect("read dir")
+    // Verify zero temp leftovers and zero secret leakage in JSON
+    let raw_json = fs::read_to_string(&store_path).expect("read json");
+    assert!(!raw_json.contains("dummy-pass-s3"));
+    let temps: Vec<_> = fs::read_dir(&tmp.path)
+        .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
         .collect();
-    assert!(sibling_temps.is_empty(), "temp file leaked on disk");
+    assert!(temps.is_empty());
 
-    // Verify secret never appears in JSON file on disk.
-    let raw_json = fs::read_to_string(&store_path).expect("read store json");
-    assert!(!raw_json.contains("minio_secret_pw"));
-
-    // Reopen and verify all sections.
-    let reopened = JsonFavoriteStore::open(&store_path)
-        .await
-        .expect("reopen store");
-    assert_eq!(reopened.load_favorites().await.expect("favs").len(), 1);
-    assert_eq!(reopened.load_groups().await.expect("groups").len(), 2);
-    assert_eq!(reopened.load_places().await.expect("places").len(), 1);
-    assert_eq!(reopened.load_history().await.expect("history").len(), 1);
+    let reopened = JsonFavoriteStore::open(&store_path).await.expect("reopen");
+    assert_eq!(reopened.load_favorites().await.unwrap().len(), 1);
+    assert_eq!(reopened.load_groups().await.unwrap().len(), 2);
+    assert_eq!(reopened.load_places().await.unwrap().len(), 1);
+    assert_eq!(reopened.load_history().await.unwrap().len(), 2);
     assert_eq!(
         reopened
-            .load_secret(&saved, &mem_keychain)
+            .load_secret(&saved, &mem_kc)
             .await
-            .expect("load secret")
+            .unwrap()
             .as_deref(),
-        Some("minio_secret_pw")
+        Some("dummy-pass-s3")
     );
+}
 
-    // Ephemeral macOS Keychain isolation check (never touches login.keychain-db).
+#[tokio::test]
+async fn ephemeral_macos_keychain_cancelled_bonjour_and_url_redaction_flow() {
+    let tmp = TempTestDir::new("rusmit_fav_sec");
+    let store = JsonFavoriteStore::open_or_create(tmp.child("favs.json"))
+        .await
+        .expect("store");
+
     #[cfg(target_os = "macos")]
     {
         let kc_path = tmp.child("ephemeral_fav.keychain-db");
         let mac_kc = rusmit_core::MacOsKeychainStore::new(KeychainScope::EphemeralTestFile {
             path: kc_path.clone(),
-            passphrase: "ephemeral-fav-test-pass".to_string(),
+            passphrase: "dummy-ephemeral-pass".into(),
         })
         .expect("create ephemeral keychain");
         let mac_fav = FavoriteRecord::new("Mac KC", ProtocolKind::Sftp, "host.example.test");
-        let mac_saved = reopened
-            .save_with_secret(mac_fav, "mac_kc_secret_42", &mac_kc)
+        let mac_saved = store
+            .save_with_secret(mac_fav, "dummy-mac-secret", &mac_kc)
             .await
             .expect("save with mac keychain");
         assert_eq!(
-            reopened
+            store
                 .load_secret(&mac_saved, &mac_kc)
                 .await
-                .expect("load mac secret")
+                .unwrap()
                 .as_deref(),
-            Some("mac_kc_secret_42")
+            Some("dummy-mac-secret")
         );
+        assert!(
+            store
+                .delete_favorite_with_secret(mac_saved.id, &mac_kc)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.load_secret(&mac_saved, &mac_kc).await.unwrap(), None);
         drop(mac_kc);
         assert!(!kc_path.exists());
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = KeychainScope::InMemory;
-}
-
-#[tokio::test]
-async fn isolated_mock_bonjour_and_url_handler_scenarios() {
-    let discovery = MockBonjourDiscovery::new(vec![
-        BonjourServiceRecord {
-            instance_name: "Build SFTP".to_string(),
-            service_type: "_sftp-ssh._tcp.".to_string(),
-            host: "build.local".to_string(),
-            port: 22,
-        },
-        BonjourServiceRecord {
-            instance_name: "Drop FTP".to_string(),
-            service_type: "_ftp._tcp".to_string(),
-            host: "drop.local".to_string(),
-            port: 21,
-        },
-    ]);
-
-    let cancel = CancellationToken::new();
-    let found = discovery
-        .discover(
-            &["_sftp-ssh._tcp.local."],
-            Duration::from_millis(50),
-            &cancel,
-        )
-        .await
-        .expect("discover sftp");
-    assert_eq!(found.len(), 1);
-    assert_eq!(
-        found[0].to_protocol_kind().expect("protocol"),
-        ProtocolKind::Sftp
-    );
+    {
+        let _ = (&store, KeychainScope::InMemory);
+    }
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let err: RusmitError = discovery
-        .discover(&[], Duration::from_millis(50), &cancelled)
+    let err: RusmitError = MockBonjourDiscovery::with_default_fixtures()
+        .discover(&[], Duration::from_millis(20), &cancelled)
         .await
-        .expect_err("cancelled discovery fails");
+        .expect_err("cancelled discovery");
     assert_eq!(err.kind, ErrorKind::Cancelled);
 
-    let parsed = RusmitUrlAction::parse(
-        "x-rusmit-action://connect?protocol=sftp&host=build.local&port=22&path=/var/www",
-    )
-    .expect("action url");
-    assert_eq!(parsed.action, UrlActionKind::Action);
-    assert_eq!(parsed.protocol, ProtocolKind::Sftp);
+    let redacted = redact_url_credentials("sftp://test-user:dummy-pass@host:22/dir?token=tok99");
+    assert_eq!(
+        redacted,
+        "sftp://test-user:[REDACTED]@host:22/dir?token=[REDACTED]"
+    );
 }

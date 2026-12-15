@@ -34,6 +34,36 @@ pub enum SwiftAuthMode {
     KeystoneV3,
 }
 
+#[derive(Clone, Copy)]
+struct KeystoneCreds<'a> {
+    username: &'a str,
+    secret: &'a str,
+    domain_name: &'a str,
+    project_name: Option<&'a str>,
+}
+
+fn extract_keystone_storage_endpoint(body: &[u8]) -> RusmitResult<String> {
+    let parsed: KeystoneTokenResponse = serde_json::from_slice(body)
+        .map_err(|e| RusmitError::malformed_response(format!("invalid Keystone v3 JSON: {e}")))?;
+    let obj_store = parsed
+        .token
+        .catalog
+        .into_iter()
+        .find(|c| c.catalog_type == "object-store")
+        .ok_or_else(|| {
+            RusmitError::malformed_response("Keystone v3 catalog missing object-store service")
+        })?;
+    obj_store
+        .endpoints
+        .iter()
+        .find(|e| e.interface == "public")
+        .or_else(|| obj_store.endpoints.first())
+        .map(|e| e.url.trim_end_matches('/').to_string())
+        .ok_or_else(|| {
+            RusmitError::malformed_response("Keystone v3 object-store service has no endpoints")
+        })
+}
+
 #[derive(Debug, Clone)]
 struct SwiftSession {
     client: Client,
@@ -185,15 +215,11 @@ impl SwiftConnection {
         Ok((storage_url, auth_token))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn authenticate_keystone_v3(
         &self,
         client: &Client,
         auth_base_url: &str,
-        username: &str,
-        password: &str,
-        domain_name: &str,
-        project_name: Option<&str>,
+        creds: KeystoneCreds<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<(String, String)> {
         let url = if auth_base_url.ends_with("/v3/auth/tokens") {
@@ -204,11 +230,11 @@ impl SwiftConnection {
             format!("{}/v3/auth/tokens", auth_base_url.trim_end_matches('/'))
         };
 
-        let scope = project_name.map(|proj| KeystoneScope {
+        let scope = creds.project_name.map(|proj| KeystoneScope {
             project: KeystoneProject {
                 name: proj.to_string(),
                 domain: KeystoneDomain {
-                    name: domain_name.to_string(),
+                    name: creds.domain_name.to_string(),
                 },
             },
         });
@@ -219,11 +245,11 @@ impl SwiftConnection {
                     methods: vec!["password".to_string()],
                     password: KeystonePasswordAuth {
                         user: KeystoneUser {
-                            name: username.to_string(),
+                            name: creds.username.to_string(),
                             domain: KeystoneDomain {
-                                name: domain_name.to_string(),
+                                name: creds.domain_name.to_string(),
                             },
-                            password: password.to_string(),
+                            password: creds.secret.to_string(),
                         },
                     },
                 },
@@ -257,97 +283,46 @@ impl SwiftConnection {
                     "Keystone v3 response missing X-Subject-Token header",
                 )
             })?;
-
-        let parsed: KeystoneTokenResponse = serde_json::from_slice(&body).map_err(|e| {
-            RusmitError::malformed_response(format!("invalid Keystone v3 JSON: {e}"))
-        })?;
-
-        let obj_store = parsed
-            .token
-            .catalog
-            .into_iter()
-            .find(|c| c.catalog_type == "object-store")
-            .ok_or_else(|| {
-                RusmitError::malformed_response("Keystone v3 catalog missing object-store service")
-            })?;
-
-        let endpoint_url = obj_store
-            .endpoints
-            .iter()
-            .find(|e| e.interface == "public")
-            .or_else(|| obj_store.endpoints.first())
-            .map(|e| e.url.trim_end_matches('/').to_string())
-            .ok_or_else(|| {
-                RusmitError::malformed_response("Keystone v3 object-store service has no endpoints")
-            })?;
-
+        let endpoint_url = extract_keystone_storage_endpoint(&body)?;
         Ok((endpoint_url, token))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn authenticate_with_mode(
         &self,
         client: &Client,
         auth_base_url: &str,
         mode: SwiftAuthMode,
-        username: &str,
-        secret: &str,
-        domain_name: &str,
-        project_name: Option<&str>,
+        creds: KeystoneCreds<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<(String, String, SwiftAuthMode)> {
         match mode {
             SwiftAuthMode::AuthV1 => {
                 let (su, tok) = self
-                    .authenticate_v1(client, auth_base_url, username, secret, cancel)
+                    .authenticate_v1(client, auth_base_url, creds.username, creds.secret, cancel)
                     .await?;
                 Ok((su, tok, SwiftAuthMode::AuthV1))
             }
             SwiftAuthMode::KeystoneV3 => {
                 let (su, tok) = self
-                    .authenticate_keystone_v3(
-                        client,
-                        auth_base_url,
-                        username,
-                        secret,
-                        domain_name,
-                        project_name,
-                        cancel,
-                    )
+                    .authenticate_keystone_v3(client, auth_base_url, creds, cancel)
                     .await?;
                 Ok((su, tok, SwiftAuthMode::KeystoneV3))
             }
             SwiftAuthMode::Auto => {
                 if auth_base_url.contains("/v3") {
                     let (su, tok) = self
-                        .authenticate_keystone_v3(
-                            client,
-                            auth_base_url,
-                            username,
-                            secret,
-                            domain_name,
-                            project_name,
-                            cancel,
-                        )
+                        .authenticate_keystone_v3(client, auth_base_url, creds, cancel)
                         .await?;
                     return Ok((su, tok, SwiftAuthMode::KeystoneV3));
                 }
                 match self
-                    .authenticate_v1(client, auth_base_url, username, secret, cancel)
+                    .authenticate_v1(client, auth_base_url, creds.username, creds.secret, cancel)
                     .await
                 {
                     Ok((su, tok)) => Ok((su, tok, SwiftAuthMode::AuthV1)),
                     Err(err) if err.kind == ErrorKind::NotFound => {
                         let (su, tok) = self
-                            .authenticate_keystone_v3(
-                                client,
-                                auth_base_url,
-                                username,
-                                secret,
-                                domain_name,
-                                project_name,
-                                cancel,
-                            )
+                            .authenticate_keystone_v3(client, auth_base_url, creds, cancel)
                             .await?;
                         Ok((su, tok, SwiftAuthMode::KeystoneV3))
                     }
@@ -360,15 +335,18 @@ impl SwiftConnection {
     async fn refresh_token(&self, cancel: &CancellationToken) -> RusmitResult<SwiftSession> {
         let _guard = self.refresh_lock.lock().await;
         let current = self.require_session().await?;
+        let kc = KeystoneCreds {
+            username: &current.username,
+            secret: &current.secret,
+            domain_name: &current.domain_name,
+            project_name: current.project_name.as_deref(),
+        };
         let (storage_url, auth_token, actual_mode) = self
             .authenticate_with_mode(
                 &current.client,
                 &current.auth_base_url,
                 current.auth_mode,
-                &current.username,
-                &current.secret,
-                &current.domain_name,
-                current.project_name.as_deref(),
+                kc,
                 cancel,
             )
             .await?;
@@ -461,6 +439,74 @@ impl SwiftConnection {
         Ok((status, headers, bytes.to_vec()))
     }
 
+    fn append_swift_entries_page(
+        entries: Vec<SwiftObjectEntry>,
+        prefix: &str,
+        base_dir: &VfsPath,
+        nodes: &mut Vec<VfsNode>,
+        raw_names: &mut Vec<String>,
+    ) -> RusmitResult<Option<String>> {
+        let mut last_name: Option<String> = None;
+        for entry in entries {
+            if let Some(subdir) = entry.subdir {
+                last_name = Some(subdir.clone());
+                let stripped = subdir
+                    .strip_prefix(prefix)
+                    .unwrap_or(&subdir)
+                    .trim_end_matches('/');
+                if !stripped.is_empty() {
+                    nodes.push(VfsNode::new(
+                        stripped,
+                        base_dir.join(stripped)?,
+                        NodeKind::Folder,
+                        0,
+                    ));
+                }
+                continue;
+            }
+            let Some(name) = entry.name else {
+                continue;
+            };
+            last_name = Some(name.clone());
+            raw_names.push(name.clone());
+            if name == prefix {
+                continue;
+            }
+            let rel = name.strip_prefix(prefix).unwrap_or(&name);
+            if rel.is_empty() {
+                continue;
+            }
+            if entry.content_type.as_deref() == Some("application/directory") || rel.ends_with('/')
+            {
+                let dir_name = rel.trim_end_matches('/');
+                if !dir_name.is_empty() && !nodes.iter().any(|n: &VfsNode| n.name == dir_name) {
+                    nodes.push(VfsNode::new(
+                        dir_name,
+                        base_dir.join(dir_name)?,
+                        NodeKind::Folder,
+                        0,
+                    ));
+                }
+                continue;
+            }
+            let mut node = VfsNode::new(
+                rel,
+                base_dir.join(rel)?,
+                NodeKind::File,
+                entry.bytes.unwrap_or(0),
+            );
+            node.modified_at = entry
+                .last_modified
+                .as_deref()
+                .and_then(parse_swift_datetime);
+            if let Some(hash) = entry.hash {
+                node.extended_attributes.insert("etag".to_string(), hash);
+            }
+            nodes.push(node);
+        }
+        Ok(last_name)
+    }
+
     async fn list_objects_raw(
         &self,
         container: &str,
@@ -507,80 +553,91 @@ impl SwiftConnection {
                 break;
             }
 
-            let mut last_name: Option<String> = None;
-            for entry in entries {
-                if let Some(subdir) = entry.subdir {
-                    last_name = Some(subdir.clone());
-                    let stripped = subdir
-                        .strip_prefix(prefix)
-                        .unwrap_or(&subdir)
-                        .trim_end_matches('/');
-                    if !stripped.is_empty() {
-                        let p = base_dir.join(stripped)?;
-                        nodes.push(VfsNode::new(stripped, p, NodeKind::Folder, 0));
-                    }
-                    continue;
-                }
-
-                let Some(name) = entry.name else {
-                    continue;
-                };
-                last_name = Some(name.clone());
-                raw_names.push(name.clone());
-                if name == prefix {
-                    continue;
-                }
-                let rel = name.strip_prefix(prefix).unwrap_or(&name);
-                if rel.is_empty() {
-                    continue;
-                }
-                if entry.content_type.as_deref() == Some("application/directory")
-                    || rel.ends_with('/')
-                {
-                    let dir_name = rel.trim_end_matches('/');
-                    if !dir_name.is_empty() && !nodes.iter().any(|n: &VfsNode| n.name == dir_name) {
-                        let p = base_dir.join(dir_name)?;
-                        nodes.push(VfsNode::new(dir_name, p, NodeKind::Folder, 0));
-                    }
-                    continue;
-                }
-                let p = base_dir.join(rel)?;
-                let mut node = VfsNode::new(rel, p, NodeKind::File, entry.bytes.unwrap_or(0));
-                if let Some(lm) = entry
-                    .last_modified
-                    .as_deref()
-                    .and_then(parse_swift_datetime)
-                {
-                    node.modified_at = Some(lm);
-                }
-                if let Some(hash) = entry.hash {
-                    node.extended_attributes.insert("etag".to_string(), hash);
-                }
-                nodes.push(node);
-            }
-
-            if last_name == marker {
+            let last_name = Self::append_swift_entries_page(
+                entries,
+                prefix,
+                base_dir,
+                &mut nodes,
+                &mut raw_names,
+            )?;
+            if last_name == marker || last_name.is_none() {
                 break;
             }
             marker = last_name;
-            // Swift servers usually return < 10000 items unless truncated; if we want to avoid
-            // an extra roundtrip when few items exist, wait — OpenStack Swift requires a marker
-            // check or returns [] on next call. Let's guard against servers that ignore marker
-            // by checking `last_name == marker` above, AND only looping if we got items AND
-            // `marker` advances. Wait: if a mock returns all items and ignores `marker`,
-            // `last_name` equals the last item, so the 2nd request would return the same list
-            // unless the mock handles `marker`! Wait: on 2nd request if `last_name == marker`,
-            // it breaks cleanly! Even better, let's check if any new items were added in the page!
-            if marker.is_none() {
-                break;
-            }
         }
 
-        // Deduplicate in case a server returned overlapping pages.
         let mut seen = std::collections::HashSet::new();
         nodes.retain(|n| seen.insert(n.path.as_str().to_string()));
         nodes.sort_by(VfsNode::compare_folders_first);
         Ok((nodes, raw_names))
+    }
+
+    async fn stat_swift_object(
+        &self,
+        container: &str,
+        key: &str,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<VfsNode> {
+        let rel = format!("/{container}/{key}");
+        let (status, headers, _) = self
+            .send_swift_request(
+                Method::HEAD,
+                &rel,
+                &[],
+                &BTreeMap::new(),
+                Bytes::new(),
+                cancel,
+            )
+            .await?;
+        if status.is_success() {
+            let is_dir = headers.get("content-type").and_then(|v| v.to_str().ok())
+                == Some("application/directory");
+            if is_dir {
+                return Ok(VfsNode::new(
+                    path.file_name().unwrap_or(key),
+                    path.clone(),
+                    NodeKind::Folder,
+                    0,
+                ));
+            }
+            let size = headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut node = VfsNode::new(
+                path.file_name().unwrap_or(key),
+                path.clone(),
+                NodeKind::File,
+                size,
+            );
+            node.modified_at = headers
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_swift_datetime);
+            if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
+                node.extended_attributes
+                    .insert("etag".to_string(), etag.trim_matches('"').to_string());
+            }
+            return Ok(node);
+        }
+
+        let prefix = format!("{}/", key.trim_matches('/'));
+        let (nodes, _) = self
+            .list_objects_raw(container, &prefix, Some("/"), path, cancel)
+            .await?;
+        if !nodes.is_empty() {
+            return Ok(VfsNode::new(
+                path.file_name().unwrap_or(key),
+                path.clone(),
+                NodeKind::Folder,
+                0,
+            ));
+        }
+        Err(RusmitError::not_found(format!(
+            "Swift object '{path}' not found"
+        )))
     }
 }
 
@@ -624,17 +681,14 @@ impl RemoteConnection for SwiftConnection {
 
         let auth_base_url = resolve_swift_auth_url(creds)?;
         let client = build_http_client(&trust_policy, &self.options.deadline_policy)?;
+        let kc = KeystoneCreds {
+            username: &username,
+            secret: &secret,
+            domain_name: &self.domain_name,
+            project_name: self.project_name.as_deref(),
+        };
         let (storage_url, auth_token, actual_mode) = self
-            .authenticate_with_mode(
-                &client,
-                &auth_base_url,
-                self.auth_mode,
-                &username,
-                &secret,
-                &self.domain_name,
-                self.project_name.as_deref(),
-                cancel,
-            )
+            .authenticate_with_mode(&client, &auth_base_url, self.auth_mode, kc, cancel)
             .await?;
 
         let sess = SwiftSession {
@@ -774,68 +828,8 @@ impl RemoteConnection for SwiftConnection {
                 ))
             }
             Some(key) => {
-                let rel = format!("/{}/{}", sp.container, key);
-                let (status, headers, _) = self
-                    .send_swift_request(
-                        Method::HEAD,
-                        &rel,
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
-                        cancel,
-                    )
-                    .await?;
-                if status.is_success() {
-                    let is_dir = headers.get("content-type").and_then(|v| v.to_str().ok())
-                        == Some("application/directory");
-                    if is_dir {
-                        return Ok(VfsNode::new(
-                            path.file_name().unwrap_or(&key),
-                            path.clone(),
-                            NodeKind::Folder,
-                            0,
-                        ));
-                    }
-                    let size = headers
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let mut node = VfsNode::new(
-                        path.file_name().unwrap_or(&key),
-                        path.clone(),
-                        NodeKind::File,
-                        size,
-                    );
-                    if let Some(lm) = headers
-                        .get("last-modified")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_swift_datetime)
-                    {
-                        node.modified_at = Some(lm);
-                    }
-                    if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
-                        node.extended_attributes
-                            .insert("etag".to_string(), etag.trim_matches('"').to_string());
-                    }
-                    return Ok(node);
-                }
-
-                let prefix = format!("{}/", key.trim_matches('/'));
-                let (nodes, _) = self
-                    .list_objects_raw(&sp.container, &prefix, Some("/"), path, cancel)
-                    .await?;
-                if !nodes.is_empty() {
-                    return Ok(VfsNode::new(
-                        path.file_name().unwrap_or(&key),
-                        path.clone(),
-                        NodeKind::Folder,
-                        0,
-                    ));
-                }
-                Err(RusmitError::not_found(format!(
-                    "Swift object '{path}' not found"
-                )))
+                self.stat_swift_object(&sp.container, &key, path, cancel)
+                    .await
             }
         }
     }
@@ -1142,6 +1136,47 @@ impl RemoteConnection for SwiftConnection {
     }
 }
 
+async fn pump_swift_stream_chunks(
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    req: &TransferRequest,
+    source: &mut (dyn AsyncRead + Send + Unpin),
+    progress: Option<&ProgressCallback>,
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    let mut uploaded = 0u64;
+    let mut scratch = vec![0u8; 64 * 1024];
+    let item_label = req.remote_path.as_str().to_string();
+    loop {
+        let n = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(RusmitError::cancelled("Swift upload_stream cancelled")),
+            r = source.read(&mut scratch) => r?,
+        };
+        if n == 0 {
+            break;
+        }
+        if tx
+            .send(Ok(Bytes::copy_from_slice(&scratch[..n])))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        uploaded += n as u64;
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: uploaded,
+                total_bytes: req.total_size,
+                items_completed: 0,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(item_label.clone()),
+            });
+        }
+    }
+    Ok(uploaded)
+}
+
 #[async_trait]
 impl StreamingRemoteConnection for SwiftConnection {
     async fn download_stream(
@@ -1251,49 +1286,12 @@ impl StreamingRemoteConnection for SwiftConnection {
         let body_stream = stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
-        let body = Body::wrap_stream(body_stream);
-
         let http_req = sess
             .client
             .put(&target_url)
             .header("X-Auth-Token", &sess.auth_token)
             .header("Content-Type", content_type)
-            .body(body);
-
-        let item_label = req.remote_path.as_str().to_string();
-        let total_hint = req.total_size;
-
-        let pump = async {
-            let mut uploaded = 0u64;
-            let mut scratch = vec![0u8; 64 * 1024];
-            loop {
-                let n = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(RusmitError::cancelled("Swift upload_stream cancelled")),
-                    r = source.read(&mut scratch) => r?,
-                };
-                if n == 0 {
-                    break;
-                }
-                let chunk = Bytes::copy_from_slice(&scratch[..n]);
-                if tx.send(Ok(chunk)).await.is_err() {
-                    break;
-                }
-                uploaded += n as u64;
-                if let Some(cb) = progress {
-                    cb(ProgressSnapshot {
-                        bytes_transferred: uploaded,
-                        total_bytes: total_hint,
-                        items_completed: 0,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(item_label.clone()),
-                    });
-                }
-            }
-            drop(tx);
-            Ok::<u64, RusmitError>(uploaded)
-        };
+            .body(Body::wrap_stream(body_stream));
 
         let send_fut = async {
             let resp = tokio::select! {
@@ -1309,7 +1307,10 @@ impl StreamingRemoteConnection for SwiftConnection {
             Ok(())
         };
 
-        let (pump_res, send_res) = tokio::join!(pump, send_fut);
+        let (pump_res, send_res) = tokio::join!(
+            pump_swift_stream_chunks(tx, req, source, progress, cancel),
+            send_fut
+        );
         let uploaded = pump_res?;
         send_res?;
 
@@ -1549,7 +1550,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_container_and_object_paths() {
+    fn swift_paths_urls_datetimes_and_error_matrix() {
+        assert!(SwiftConnection::parse_container_and_object(&VfsPath::root()).is_none());
         let p1 = VfsPath::parse("/my-container/folder/item.txt").expect("path");
         let parsed = SwiftConnection::parse_container_and_object(&p1).expect("container+object");
         assert_eq!(parsed.container, "my-container");
@@ -1557,12 +1559,11 @@ mod tests {
 
         let p2 = VfsPath::parse("/my-container").expect("path");
         let root_c = SwiftConnection::parse_container_and_object(&p2).expect("container");
-        assert_eq!(root_c.container, "my-container");
-        assert_eq!(root_c.object_key, None);
-    }
+        assert_eq!(
+            (root_c.container.as_str(), root_c.object_key),
+            ("my-container", None)
+        );
 
-    #[test]
-    fn swift_url_builder_percent_encodes_spaces() {
         let url = build_swift_url(
             "http://127.0.0.1:8085/v1/AUTH_test",
             "/my container/hello world.txt",
@@ -1572,5 +1573,116 @@ mod tests {
             url,
             "http://127.0.0.1:8085/v1/AUTH_test/my%20container/hello%20world.txt?format=json&delimiter=%2F"
         );
+
+        let mut creds = ConnectionCredentials {
+            protocol: ProtocolKind::OpenStackSwift,
+            host: String::new(),
+            port: 0,
+            username: "u".to_string(),
+            password_or_token: Some("k".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        assert_eq!(
+            resolve_swift_auth_url(&creds).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        creds.host = "127.0.0.1".to_string();
+        creds.port = 8085;
+        assert_eq!(
+            resolve_swift_auth_url(&creds).unwrap(),
+            "http://127.0.0.1:8085"
+        );
+
+        assert!(parse_swift_datetime("2026-01-02T12:00:00Z").is_some());
+        assert!(parse_swift_datetime("2026-01-02T12:00:00.123456").is_some());
+        assert!(parse_swift_datetime("Fri, 02 Jan 2026 12:00:00 GMT").is_some());
+        assert!(parse_swift_datetime("invalid").is_none());
+
+        let err_matrix = [
+            (StatusCode::UNAUTHORIZED, ErrorKind::AuthenticationFailed),
+            (StatusCode::FORBIDDEN, ErrorKind::PermissionDenied),
+            (StatusCode::NOT_FOUND, ErrorKind::NotFound),
+            (StatusCode::CONFLICT, ErrorKind::AlreadyExists),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorKind::RateLimited {
+                    retry_after_ms: None,
+                },
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, ErrorKind::NetworkIo),
+            (StatusCode::BAD_REQUEST, ErrorKind::MalformedResponse),
+        ];
+        for (st, expected) in err_matrix {
+            assert_eq!(map_swift_error(st, b"msg").kind, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn swift_tempauth_v1_and_keystone_v3_builders_mock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_c = base.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /auth/v1.0 ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nX-Storage-Url: {base_c}/v1/AUTH_demo\r\nX-Auth-Token: tok_v1\r\nContent-Length: 0\r\n\r\n"
+                    )
+                } else if req.starts_with("POST /v3/auth/tokens ") {
+                    let json = format!(
+                        r#"{{"token":{{"catalog":[{{"type":"object-store","endpoints":[{{"interface":"public","url":"{base_c}/v1/AUTH_ks"}}]}}]}}}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 201 Created\r\nX-Subject-Token: tok_v3\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]".to_string()
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::OpenStackSwift,
+            host: base,
+            port: addr.port(),
+            username: "swift-user".to_string(),
+            password_or_token: Some("swift-secret".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+
+        let mut v1 = SwiftConnection::default()
+            .with_auth_mode(SwiftAuthMode::AuthV1)
+            .with_options(ConnectionOptions::default())
+            .with_transcript(TranscriptSink::new("swift-v1", 16));
+        v1.connect(&creds, &cancel).await.unwrap();
+        v1.keep_alive(&cancel).await.unwrap();
+        assert!(v1.transcript().is_some());
+        v1.disconnect().await.unwrap();
+
+        let mut v3 = SwiftConnection::with_protocol(ProtocolKind::RackspaceCloudFiles)
+            .with_auth_mode(SwiftAuthMode::KeystoneV3)
+            .with_keystone_scope("Default", Some("demo-proj".to_string()));
+        assert_eq!(v3.protocol(), ProtocolKind::RackspaceCloudFiles);
+        v3.connect(&creds, &cancel).await.unwrap();
+        assert!(
+            v3.list_dir(&VfsPath::root(), &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        v3.disconnect().await.unwrap();
+        mock.abort();
     }
 }

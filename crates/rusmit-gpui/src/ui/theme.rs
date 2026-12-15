@@ -115,6 +115,43 @@ impl ThemePalette {
         }
     }
 
+    pub fn high_contrast() -> Self {
+        Self {
+            is_dark: true,
+            window_bg: rgb(0x000000).into(),
+            sidebar_bg: rgb(0x0a0c10).into(),
+            toolbar_bg: rgb(0x0f1218).into(),
+            surface_bg: rgb(0x000000).into(),
+            surface_alt_bg: rgb(0x11151c).into(),
+            card_bg: rgb(0x0d1017).into(),
+            elevated_bg: rgb(0x141923).into(),
+            input_bg: rgb(0x000000).into(),
+            border: rgb(0x9aa4b2).into(),
+            border_subtle: rgb(0x5b6472).into(),
+            focus_ring: rgba(0x60a5facc).into(),
+            text_primary: rgb(0xffffff).into(),
+            text_secondary: rgb(0xe2e8f0).into(),
+            text_muted: rgb(0xcbd5e1).into(),
+            text_on_accent: rgb(0x000000).into(),
+            accent: rgb(0x60a5fa).into(),
+            accent_hover: rgb(0x93c5fd).into(),
+            accent_soft: rgba(0x60a5fa3d).into(),
+            selection_bg: rgba(0x60a5fa55).into(),
+            selection_inactive_bg: rgba(0x94a3b838).into(),
+            success: rgb(0x4ade80).into(),
+            success_soft: rgba(0x4ade8033).into(),
+            warning: rgb(0xfacc15).into(),
+            warning_soft: rgba(0xfacc1533).into(),
+            danger: rgb(0xf87171).into(),
+            danger_soft: rgba(0xf8717133).into(),
+            badge_bg: rgb(0x1e2530).into(),
+            overlay_scrim: rgba(0x000000aa).into(),
+            folder_tint: rgb(0x93c5fd).into(),
+            file_tint: rgb(0xe2e8f0).into(),
+            remote_tint: rgb(0x5eead4).into(),
+        }
+    }
+
     pub fn for_mode(mode: ThemeMode, window: Option<&Window>) -> Self {
         match mode {
             ThemeMode::Light => Self::light(),
@@ -519,5 +556,41 @@ fn paint_icon(kind: IconKind, b: Bounds<Pixels>, color: Hsla, window: &mut Windo
             stroke_line(window, pt(b, 0.70, 0.40), pt(b, 0.50, 0.20), sw, color);
             stroke_line(window, pt(b, 0.20, 0.82), pt(b, 0.80, 0.82), sw, color);
         }
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    #[test]
+    fn theme_palettes_modes_determinism_and_contrast_invariants() {
+        let light = ThemePalette::light();
+        let dark = ThemePalette::dark();
+        let hc = ThemePalette::high_contrast();
+
+        assert!(!light.is_dark && dark.is_dark && hc.is_dark);
+        assert_eq!(ThemePalette::light(), light);
+        assert_eq!(ThemePalette::dark(), dark);
+        assert_eq!(ThemePalette::high_contrast(), hc);
+        assert_ne!(light, dark);
+        assert_ne!(dark, hc);
+
+        assert_eq!(ThemePalette::for_mode(ThemeMode::Light, None), light);
+        assert_eq!(ThemePalette::for_mode(ThemeMode::Dark, None), dark);
+        assert_eq!(ThemePalette::for_mode(ThemeMode::System, None), light);
+
+        assert!((light.surface_bg.l - light.text_primary.l) > 0.75);
+        assert!((light.window_bg.l - light.text_primary.l) > 0.70);
+        assert!((dark.text_primary.l - dark.surface_bg.l) > 0.75);
+        assert!((hc.text_primary.l - hc.surface_bg.l) > 0.95);
+        assert!(hc.border.l > dark.border.l);
+        assert!(light.overlay_scrim.a > 0.0 && light.overlay_scrim.a < 1.0);
+        assert!(dark.overlay_scrim.a > 0.0 && dark.overlay_scrim.a < 1.0);
+
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(50.0)));
+        let mid = pt(bounds, 0.5, 0.25);
+        assert_eq!((f32::from(mid.x), f32::from(mid.y)), (60.0, 32.5));
     }
 }

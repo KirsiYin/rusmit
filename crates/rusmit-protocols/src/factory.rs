@@ -138,6 +138,54 @@ impl ProtocolConnectionFactory {
         aws_dir.join("credentials").exists() || aws_dir.join("config").exists()
     }
 
+    fn apply_api_url_override(
+        eff_creds: &mut ConnectionCredentials,
+        eff_opts: &mut ConnectionOptions,
+        api_url: &str,
+    ) {
+        let Ok(parsed) = url::Url::parse(api_url) else {
+            return;
+        };
+        match eff_creds.protocol {
+            ProtocolKind::B2
+            | ProtocolKind::OpenStackSwift
+            | ProtocolKind::RackspaceCloudFiles
+            | ProtocolKind::S3
+            | ProtocolKind::S3IamRole
+            | ProtocolKind::DreamObjects
+            | ProtocolKind::Azure => {
+                if (eff_creds.host.trim().is_empty() || !eff_creds.host.contains("://"))
+                    && let Some(host) = parsed.host_str()
+                {
+                    eff_creds.host = api_url.to_string();
+                    if let Some(port) = parsed.port() {
+                        eff_creds.port = port;
+                    } else if !host.is_empty() {
+                        eff_creds.port = parsed.port_or_known_default().unwrap_or(eff_creds.port);
+                    }
+                }
+                if parsed.scheme() == "http" {
+                    eff_creds.trust_policy = TlsTrustPolicy::InsecureTestbedOnly;
+                    eff_opts.insecure_testbed = true;
+                }
+            }
+            ProtocolKind::WebDav | ProtocolKind::WebDavHttps => {
+                if let Some(host) = parsed.host_str() {
+                    eff_creds.host = host.to_string();
+                }
+                if let Some(port) = parsed.port_or_known_default() {
+                    eff_creds.port = port;
+                }
+                if parsed.scheme() == "http" {
+                    eff_creds.protocol = ProtocolKind::WebDav;
+                } else if parsed.scheme() == "https" {
+                    eff_creds.protocol = ProtocolKind::WebDavHttps;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn normalize_creds_and_options(
         &self,
         creds: &ConnectionCredentials,
@@ -151,10 +199,10 @@ impl ProtocolConnectionFactory {
             && matches!(eff_creds.trust_policy, TlsTrustPolicy::SystemRootsStrict)
         {
             eff_creds.trust_policy = TlsTrustPolicy::InsecureTestbedOnly;
-        } else if let Some(ref fp) = eff_opts.pinned_fingerprint {
-            if matches!(eff_creds.trust_policy, TlsTrustPolicy::SystemRootsStrict) {
-                eff_creds.trust_policy = TlsTrustPolicy::allow_fingerprint(fp);
-            }
+        } else if let Some(ref fp) = eff_opts.pinned_fingerprint
+            && matches!(eff_creds.trust_policy, TlsTrustPolicy::SystemRootsStrict)
+        {
+            eff_creds.trust_policy = TlsTrustPolicy::allow_fingerprint(fp);
         }
 
         if matches!(eff_creds.trust_policy, TlsTrustPolicy::InsecureTestbedOnly) {
@@ -178,49 +226,7 @@ impl ProtocolConnectionFactory {
         }
 
         if let Some(ref api_url) = overrides.api_base_url {
-            match eff_creds.protocol {
-                ProtocolKind::B2
-                | ProtocolKind::OpenStackSwift
-                | ProtocolKind::RackspaceCloudFiles
-                | ProtocolKind::S3
-                | ProtocolKind::S3IamRole
-                | ProtocolKind::DreamObjects
-                | ProtocolKind::Azure => {
-                    if let Ok(parsed) = url::Url::parse(api_url) {
-                        if eff_creds.host.trim().is_empty() || !eff_creds.host.contains("://") {
-                            if let Some(host) = parsed.host_str() {
-                                eff_creds.host = api_url.clone();
-                                if let Some(port) = parsed.port() {
-                                    eff_creds.port = port;
-                                } else if !host.is_empty() {
-                                    eff_creds.port =
-                                        parsed.port_or_known_default().unwrap_or(eff_creds.port);
-                                }
-                            }
-                        }
-                        if parsed.scheme() == "http" {
-                            eff_creds.trust_policy = TlsTrustPolicy::InsecureTestbedOnly;
-                            eff_opts.insecure_testbed = true;
-                        }
-                    }
-                }
-                ProtocolKind::WebDav | ProtocolKind::WebDavHttps => {
-                    if let Ok(parsed) = url::Url::parse(api_url) {
-                        if let Some(host) = parsed.host_str() {
-                            eff_creds.host = host.to_string();
-                        }
-                        if let Some(port) = parsed.port_or_known_default() {
-                            eff_creds.port = port;
-                        }
-                        if parsed.scheme() == "http" {
-                            eff_creds.protocol = ProtocolKind::WebDav;
-                        } else if parsed.scheme() == "https" {
-                            eff_creds.protocol = ProtocolKind::WebDavHttps;
-                        }
-                    }
-                }
-                _ => {}
-            }
+            Self::apply_api_url_override(&mut eff_creds, &mut eff_opts, api_url);
         }
 
         (eff_creds, eff_opts)
@@ -610,35 +616,123 @@ mod tests {
     use super::*;
     use rusmit_core::ErrorKind;
 
-    #[test]
-    fn builds_all_eighteen_protocol_variants_and_preserves_protocol_kind() {
-        let factory = ProtocolConnectionFactory::new();
-        let options = ConnectionOptions::default();
-        let overrides = RestEndpointOverrides::default();
+    struct StaticTokenProvider;
 
+    #[async_trait]
+    impl OAuthTokenProvider for StaticTokenProvider {
+        async fn current_access_token(&self, _cancel: &CancellationToken) -> RusmitResult<String> {
+            Ok("mock-oauth-token".to_string())
+        }
+        async fn refresh_token(
+            &self,
+            _failed_token: Option<&str>,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<String> {
+            Ok("mock-oauth-refreshed".to_string())
+        }
+    }
+
+    #[test]
+    fn builds_all_eighteen_protocol_variants_and_custom_builders() {
+        let iam_cfg = S3IamConfig::new(
+            "http://127.0.0.1:19999/sts",
+            "arn:aws:iam::123456789012:role/demo-role",
+            "rusmit-sess",
+            "us-east-1",
+        );
+        let factory = ProtocolConnectionFactory::new()
+            .with_options(ConnectionOptions {
+                s3_region: Some("eu-central-1".to_string()),
+                ..ConnectionOptions::default()
+            })
+            .with_rate_limit_policy(RestRateLimitPolicy::default())
+            .with_endpoint_overrides(
+                RestEndpointOverrides::new().with_auth_base_url("http://127.0.0.1:19998/sts"),
+            )
+            .with_oauth_token_provider(Arc::new(StaticTokenProvider))
+            .with_azure_mode(AzureStorageMode::FileShares)
+            .with_swift_auth_mode(SwiftAuthMode::KeystoneV3)
+            .with_s3_iam_config(iam_cfg.clone())
+            .with_ssh_config(SshConfig::default())
+            .with_host_key_verifier(HostKeyVerifier::new(false))
+            .with_ssh_auth_pipeline(SshAuthPipeline::default());
+
+        let dbg = format!("{factory:?}");
+        assert!(dbg.contains("has_oauth_token_provider: true"));
+        assert_eq!(iam_cfg.session_name, "rusmit-sess");
+        assert_eq!(ProtocolKind::all_variants().len(), 18);
+
+        let opts = ConnectionOptions::default();
+        let overrides = RestEndpointOverrides::default();
         for &variant in ProtocolKind::all_variants() {
             let creds = ConnectionCredentials {
                 protocol: variant,
                 host: "127.0.0.1".to_string(),
                 port: variant.default_port(),
                 username: "user".to_string(),
-                password_or_token: Some("secret".to_string()),
+                password_or_token: Some("mock-secret".to_string()),
                 initial_path: None,
                 trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
             };
+            let sink = TranscriptSink::new("f-ut", 8);
             let conn = factory
-                .build_unconnected(&creds, &options, &overrides, None)
+                .build_unconnected(&creds, &opts, &overrides, Some(sink))
                 .expect("builds connection");
             assert_eq!(conn.protocol(), variant);
             assert!(conn.as_streaming().is_some());
         }
+
+        let bad_iam_factory = ProtocolConnectionFactory::new().with_s3_iam_config(
+            S3IamConfig::new("http://127.0.0.1:19999", "not-an-arn", "sess", "us-east-1"),
+        );
+        let iam_creds = ConnectionCredentials {
+            protocol: ProtocolKind::S3IamRole,
+            host: "127.0.0.1".to_string(),
+            port: 9000,
+            username: "u".to_string(),
+            password_or_token: Some("p".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        let err = match bad_iam_factory.build_unconnected(&iam_creds, &opts, &overrides, None) {
+            Ok(_) => panic!("invalid role ARN must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+    }
+
+    async fn spawn_dav_options_propfind_mock() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("OPTIONS ") {
+                    "HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nAllow: OPTIONS, PROPFIND\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    let xml = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                    format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        (port, handle)
     }
 
     #[tokio::test]
-    async fn factory_respects_pre_cancellation_across_all_variants() {
+    async fn factory_open_streaming_and_endpoints_with_cancellation_and_mock_dav() {
         let factory = ProtocolConnectionFactory::new();
         let cancel = CancellationToken::new();
         cancel.cancel();
+        assert!(cancel.is_cancelled());
 
         for &variant in ProtocolKind::all_variants() {
             let creds = ConnectionCredentials {
@@ -646,7 +740,7 @@ mod tests {
                 host: "127.0.0.1".to_string(),
                 port: variant.default_port(),
                 username: "user".to_string(),
-                password_or_token: Some("secret".to_string()),
+                password_or_token: Some("mock-secret".to_string()),
                 initial_path: None,
                 trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
             };
@@ -655,21 +749,85 @@ mod tests {
                 Err(e) => e,
             };
             assert_eq!(err.kind, ErrorKind::Cancelled);
+            let s_err = match factory
+                .open_streaming(&creds, &ConnectionOptions::default(), None, &cancel)
+                .await
+            {
+                Ok(_) => panic!("cancelled open_streaming must fail"),
+                Err(e) => e,
+            };
+            assert_eq!(s_err.kind, ErrorKind::Cancelled);
         }
+
+        let (port, mock) = spawn_dav_options_propfind_mock().await;
+        let live_cancel = CancellationToken::new();
+        let dav_ov =
+            RestEndpointOverrides::new().with_api_base_url(format!("http://127.0.0.1:{port}"));
+        let dav_creds = ConnectionCredentials {
+            protocol: ProtocolKind::WebDavHttps,
+            host: "ignored.example.test".to_string(),
+            port: 443,
+            username: "davuser".to_string(),
+            password_or_token: Some("davpass".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::SystemRootsStrict,
+        };
+        let mut c1 = factory
+            .open_with_endpoints(
+                &dav_creds,
+                &ConnectionOptions::default(),
+                &dav_ov,
+                None,
+                &live_cancel,
+            )
+            .await
+            .expect("open_with_endpoints downgrades WebDavHttps to http override");
+        assert_eq!(c1.protocol(), ProtocolKind::WebDav);
+        c1.disconnect().await.unwrap();
+
+        let mut c2 = factory
+            .open_streaming_with_endpoints(
+                &dav_creds,
+                &ConnectionOptions::default(),
+                &dav_ov,
+                None,
+                &live_cancel,
+            )
+            .await
+            .expect("open_streaming_with_endpoints");
+        assert_eq!(c2.protocol(), ProtocolKind::WebDav);
+        c2.disconnect().await.unwrap();
+        mock.abort();
     }
 
     #[test]
-    fn options_insecure_testbed_and_pinned_fp_normalize_trust_policy() {
+    fn options_normalization_and_azure_file_share_inference() {
         let factory = ProtocolConnectionFactory::new();
         let creds = ConnectionCredentials {
-            protocol: ProtocolKind::WebDavHttps,
+            protocol: ProtocolKind::WebDav,
             host: "127.0.0.1".to_string(),
-            port: 8443,
+            port: 80,
             username: "u".to_string(),
             password_or_token: Some("p".to_string()),
             initial_path: None,
             trust_policy: TlsTrustPolicy::SystemRootsStrict,
         };
+        let https_ov =
+            RestEndpointOverrides::new().with_api_base_url("https://dav.example.test:8443");
+        let (norm_https, _) =
+            factory.normalize_creds_and_options(&creds, &ConnectionOptions::default(), &https_ov);
+        assert_eq!(norm_https.protocol, ProtocolKind::WebDavHttps);
+        assert_eq!(norm_https.port, 8443);
+
+        let az_file_creds = ConnectionCredentials {
+            protocol: ProtocolKind::Azure,
+            host: "acct.file.core.windows.net".to_string(),
+            port: 443,
+            ..creds.clone()
+        };
+        let az_conn = factory.build_azure(&az_file_creds, &ConnectionOptions::default(), None);
+        assert_eq!(az_conn.mode(), AzureStorageMode::FileShares);
+
         let opts_insecure = ConnectionOptions {
             insecure_testbed: true,
             ..ConnectionOptions::default()

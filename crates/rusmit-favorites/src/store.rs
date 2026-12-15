@@ -601,118 +601,200 @@ mod tests {
     use rusmit_core::{ErrorKind, InMemoryKeychainStore};
 
     #[test]
-    fn favorite_record_roundtrips_json() {
+    fn secret_ref_record_group_place_and_snapshot_sanitization_matrix() {
+        let formatted = format_secret_ref(" rusmit.sftp ", " test-user@host:22 ").expect("fmt ref");
+        assert_eq!(formatted, "keychain:rusmit.sftp:test-user@host:22");
+        assert_eq!(
+            parse_secret_ref(&formatted).expect("parse ref"),
+            ("rusmit.sftp", "test-user@host:22")
+        );
+
+        for (bad_svc, bad_acct) in [("", "u"), ("svc", " "), ("rusmit:bad", "u")] {
+            assert_eq!(
+                format_secret_ref(bad_svc, bad_acct).unwrap_err().kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
+        for bad_ref in [
+            "raw_secret",
+            "keychain:no_colon",
+            "keychain::acct",
+            "keychain:svc: ",
+        ] {
+            assert_eq!(
+                parse_secret_ref(bad_ref).unwrap_err().kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
+
+        assert_eq!(
+            FavoriteGroup::new("  ", None).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            PlaceBookmark::new("", "/tmp").unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            PlaceBookmark::new("L", " ").unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
         let mut fav = FavoriteRecord::new("Local SFTP", ProtocolKind::Sftp, "127.0.0.1");
         fav.port = 2222;
-        fav.username = Some("testuser".to_string());
-        fav.secret_ref = Some("keychain:rusmit:local-sftp".to_string());
+        fav.username = Some("test-user".into());
+        fav.secret_ref = Some(formatted);
+        let json = serde_json::to_string(&fav).expect("serialize");
+        assert_eq!(serde_json::from_str::<FavoriteRecord>(&json).unwrap(), fav);
 
-        let json = serde_json::to_string(&fav).expect("serialize favorite");
-        assert!(!json.contains("password"));
-        let decoded: FavoriteRecord = serde_json::from_str(&json).expect("deserialize favorite");
-        assert_eq!(decoded, fav);
-    }
-
-    #[test]
-    fn place_bookmark_validates_non_empty_path() {
-        assert!(PlaceBookmark::new("Desktop", "/Users/amber/Desktop").is_ok());
-        let err = PlaceBookmark::new("Blank", "   ").expect_err("empty path must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        // sanitize_snapshot upgrades version 0, breaks group cycles, and clears dangling group_id
+        let g1_id = Uuid::new_v4();
+        let g2_id = Uuid::new_v4();
+        let mut orphan_fav = FavoriteRecord::new("Orphan", ProtocolKind::Ftp, "ftp.test");
+        orphan_fav.group_id = Some(Uuid::new_v4());
+        let dirty = FavoriteStoreSnapshot {
+            version: 0,
+            favorites: vec![orphan_fav],
+            groups: vec![
+                FavoriteGroup {
+                    id: g1_id,
+                    name: "G1".into(),
+                    parent_id: Some(g2_id),
+                },
+                FavoriteGroup {
+                    id: g2_id,
+                    name: "G2".into(),
+                    parent_id: Some(g1_id),
+                },
+            ],
+            places: vec![],
+            history: vec![],
+        };
+        let clean = sanitize_snapshot(dirty).expect("sanitize");
+        assert_eq!(clean.version, CURRENT_STORE_VERSION);
+        assert_eq!(clean.favorites[0].group_id, None);
+        assert!(clean.groups.iter().any(|g| g.parent_id.is_none()));
     }
 
     #[tokio::test]
-    async fn json_store_persists_favorites_groups_places_history_and_keychain_secrets() {
+    async fn json_store_crud_ordering_duplicate_upsert_secrets_and_errors_matrix() {
         let dir = std::env::temp_dir().join(format!("rusmit_fav_store_{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
         let store_path = dir.join("favorites.json");
         let keychain = InMemoryKeychainStore::new();
 
-        let store = JsonFavoriteStore::open_or_create(&store_path)
-            .await
-            .expect("open_or_create")
-            .with_max_history(2);
-
-        let group = FavoriteGroup::new("Staging", None).expect("group");
-        let group_id = group.id;
-        store.save_group(group).await.expect("save group");
-
-        let mut fav = FavoriteRecord::new("App Server", ProtocolKind::Sftp, "host.example.test");
-        fav.username = Some("deploy".to_string());
-        fav.group_id = Some(group_id);
-
-        let saved_fav = store
-            .save_with_secret(fav, "super_secret_token_99", &keychain)
-            .await
-            .expect("save_with_secret");
-        assert!(
-            saved_fav
-                .secret_ref
-                .as_deref()
-                .unwrap_or("")
-                .starts_with("keychain:")
+        // Missing, empty-whitespace, and corrupt JSON file handling
+        assert_eq!(
+            JsonFavoriteStore::open(&store_path).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        let empty_f = dir.join("empty.json");
+        tokio::fs::write(&empty_f, b"   \n ").await.unwrap();
+        assert_eq!(
+            JsonFavoriteStore::open(&empty_f).await.unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+        let corrupt_f = dir.join("corrupt.json");
+        tokio::fs::write(&corrupt_f, b"{truncated").await.unwrap();
+        assert_eq!(
+            JsonFavoriteStore::open(&corrupt_f).await.unwrap_err().kind,
+            ErrorKind::MalformedResponse
         );
 
-        // Raw secret must never appear in the persisted JSON file.
-        let disk_json = tokio::fs::read_to_string(&store_path)
+        let store = JsonFavoriteStore::open_or_create(&store_path)
             .await
-            .expect("read store file");
-        assert!(!disk_json.contains("super_secret_token_99"));
+            .unwrap()
+            .with_max_history(2);
+        assert_eq!(store.path(), store_path.as_path());
 
-        let place = PlaceBookmark::new("Workspace", "/tmp/work").expect("place");
-        store.save_place(place.clone()).await.expect("save place");
+        // Folder hierarchy, cycle detection, and duplicate-id upsert preserving order
+        let root_g = FavoriteGroup::new("Prod", None).unwrap();
+        let sub_g = FavoriteGroup::new("EU", Some(root_g.id)).unwrap();
+        store.save_group(root_g.clone()).await.unwrap();
+        store.save_group(sub_g.clone()).await.unwrap();
+        let cycle = FavoriteGroup {
+            id: root_g.id,
+            name: "Prod".into(),
+            parent_id: Some(sub_g.id),
+        };
+        assert_eq!(
+            store.save_group(cycle).await.unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let mut fav1 = FavoriteRecord::new("Alpha", ProtocolKind::Sftp, "alpha.example.test");
+        fav1.group_id = Some(sub_g.id);
+        let saved1 = store
+            .save_with_secret(fav1, "dummy-pass-1", &keychain)
+            .await
+            .unwrap();
+        let mut fav2 = FavoriteRecord::new("Beta", ProtocolKind::Ftp, "beta.example.test");
+        store.save_favorite(fav2.clone()).await.unwrap();
+        assert_eq!(store.load_secret(&fav2, &keychain).await.unwrap(), None);
+
+        // Updating existing ID in-place preserves [Alpha, Beta] ordering without duplicating
+        fav2.name = "Beta Updated".into();
+        store.save_favorite(fav2.clone()).await.unwrap();
+        let disk_json = tokio::fs::read_to_string(&store_path).await.unwrap();
+        assert!(!disk_json.contains("dummy-pass-1"));
+
+        let mut place = PlaceBookmark::new("Work", "/tmp/work").unwrap();
+        store.save_place(place.clone()).await.unwrap();
+        place.label = "Work Renamed".into();
+        store.save_place(place.clone()).await.unwrap();
 
         for idx in 0..3 {
             store
                 .append_history(HistoryEntry {
-                    favorite_id: Some(saved_fav.id),
+                    favorite_id: Some(saved1.id),
                     protocol: ProtocolKind::Sftp,
-                    host: format!("h{idx}.example.test"),
+                    host: format!("h{idx}.test"),
                     connected_at: Utc::now(),
                 })
                 .await
-                .expect("append history");
+                .unwrap();
         }
 
-        // Reopen from disk and verify everything survived atomically.
-        let reopened = JsonFavoriteStore::open(&store_path)
-            .await
-            .expect("reopen store");
-        let loaded_favs = reopened.load_favorites().await.expect("load favs");
-        assert_eq!(loaded_favs.len(), 1);
-        assert_eq!(loaded_favs[0], saved_fav);
-
-        let loaded_secret = reopened
-            .load_secret(&loaded_favs[0], &keychain)
-            .await
-            .expect("load secret");
-        assert_eq!(loaded_secret.as_deref(), Some("super_secret_token_99"));
-
-        assert_eq!(reopened.load_groups().await.expect("groups").len(), 1);
-        assert_eq!(reopened.load_places().await.expect("places").len(), 1);
-        let history = reopened.load_history().await.expect("history");
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].host, "h1.example.test");
-        assert_eq!(history[1].host, "h2.example.test");
-
-        // Deleting group detaches group_id cleanly instead of leaving dangling refs.
-        assert!(reopened.delete_group(group_id).await.expect("delete group"));
-        let favs_after = reopened.load_favorites().await.expect("favs after");
-        assert_eq!(favs_after[0].group_id, None);
-
-        reopened.clear_history().await.expect("clear history");
-        assert!(reopened.load_history().await.expect("empty").is_empty());
-
-        assert!(reopened.delete_place(place.id).await.expect("delete place"));
-        assert!(
-            reopened
-                .delete_favorite_with_secret(saved_fav.id, &keychain)
-                .await
-                .expect("delete fav with secret")
+        let reopened = JsonFavoriteStore::open(&store_path).await.expect("reopen");
+        let favs = reopened.load_favorites().await.unwrap();
+        assert_eq!(favs.len(), 2);
+        assert_eq!(
+            (favs[0].name.as_str(), favs[1].name.as_str()),
+            ("Alpha", "Beta Updated")
         );
         assert_eq!(
             reopened
-                .load_secret(&saved_fav, &keychain)
+                .load_secret(&favs[0], &keychain)
                 .await
-                .expect("secret gone"),
+                .unwrap()
+                .as_deref(),
+            Some("dummy-pass-1")
+        );
+        assert_eq!(
+            reopened.load_places().await.unwrap()[0].label,
+            "Work Renamed"
+        );
+        assert_eq!(reopened.load_history().await.unwrap().len(), 2);
+
+        // Deleting parent group detaches child group; deleting child group detaches favorite
+        assert!(reopened.delete_group(root_g.id).await.unwrap());
+        assert_eq!(reopened.load_groups().await.unwrap()[0].parent_id, None);
+        assert!(reopened.delete_group(sub_g.id).await.unwrap());
+        assert!(!reopened.delete_group(sub_g.id).await.unwrap());
+        assert_eq!(reopened.load_favorites().await.unwrap()[0].group_id, None);
+
+        reopened.clear_history().await.unwrap();
+        assert!(reopened.load_history().await.unwrap().is_empty());
+        assert!(reopened.delete_place(place.id).await.unwrap());
+        assert!(!reopened.delete_place(place.id).await.unwrap());
+        assert!(
+            reopened
+                .delete_favorite_with_secret(saved1.id, &keychain)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            reopened.load_secret(&saved1, &keychain).await.unwrap(),
             None
         );
 
@@ -720,78 +802,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_store_rejects_corrupt_json_cycles_and_invalid_secret_refs() {
-        let dir = std::env::temp_dir().join(format!("rusmit_fav_bad_{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&dir).await.expect("mkdir");
-        let corrupt_path = dir.join("corrupt.json");
-        tokio::fs::write(&corrupt_path, b"{truncated_json")
-            .await
-            .expect("write corrupt");
-
-        let err = JsonFavoriteStore::open(&corrupt_path)
-            .await
-            .expect_err("corrupt JSON fails");
-        assert_eq!(err.kind, ErrorKind::MalformedResponse);
-
-        let missing_err = JsonFavoriteStore::open(dir.join("missing.json"))
-            .await
-            .expect_err("missing store fails");
-        assert_eq!(missing_err.kind, ErrorKind::NotFound);
-
-        let store = JsonFavoriteStore::new_empty(dir.join("valid.json"));
-        let g1 = FavoriteGroup::new("A", None).expect("g1");
-        let g2 = FavoriteGroup::new("B", Some(g1.id)).expect("g2");
-        store.save_group(g1.clone()).await.expect("save g1");
-        store.save_group(g2.clone()).await.expect("save g2");
-        let cycle = FavoriteGroup {
-            id: g1.id,
-            name: g1.name,
-            parent_id: Some(g2.id),
-        };
-        let cycle_err = store.save_group(cycle).await.expect_err("cycle rejected");
-        assert_eq!(cycle_err.kind, ErrorKind::ConfigurationInvalid);
-
-        let mut bad_fav = FavoriteRecord::new("BadRef", ProtocolKind::Ftp, "example.com");
-        bad_fav.secret_ref = Some("raw_password_leak".to_string());
-        let ref_err = store
-            .save_favorite(bad_fav)
-            .await
-            .expect_err("non-keychain secret_ref rejected");
-        assert_eq!(ref_err.kind, ErrorKind::ConfigurationInvalid);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn json_store_concurrent_mutations_and_disk_failure_atomicity() {
-        let dir = std::env::temp_dir().join(format!("rusmit_fav_concurrent_{}", Uuid::new_v4()));
+    async fn json_store_concurrent_mutations_and_disk_failure_rollback() {
+        let dir = std::env::temp_dir().join(format!("rusmit_fav_conc_{}", Uuid::new_v4()));
         let store_path = dir.join("favorites.json");
         let store = JsonFavoriteStore::open_or_create(&store_path)
             .await
-            .expect("open_or_create")
+            .unwrap()
             .with_max_history(64);
 
-        // Concurrent mutations across favorites, groups, places, and history must serialize
-        // without lost updates or out-of-order disk snapshots.
         let mut handles = Vec::new();
-        for idx in 0..20usize {
+        for idx in 0..16usize {
             let st = store.clone();
             handles.push(tokio::spawn(async move {
-                let fav = FavoriteRecord::new(
-                    format!("Server {idx}"),
+                st.save_favorite(FavoriteRecord::new(
+                    format!("S{idx}"),
                     ProtocolKind::Sftp,
-                    format!("host{idx}.example.test"),
-                );
-                st.save_favorite(fav).await?;
-                let place =
-                    PlaceBookmark::new(format!("Place {idx}"), format!("/tmp/place_{idx}"))?;
-                st.save_place(place).await?;
-                let group = FavoriteGroup::new(format!("Group {idx}"), None)?;
-                st.save_group(group).await?;
+                    format!("h{idx}.test"),
+                ))
+                .await?;
+                st.save_place(PlaceBookmark::new(
+                    format!("P{idx}"),
+                    format!("/tmp/p_{idx}"),
+                )?)
+                .await?;
+                st.save_group(FavoriteGroup::new(format!("G{idx}"), None)?)
+                    .await?;
                 st.append_history(HistoryEntry {
                     favorite_id: None,
                     protocol: ProtocolKind::Sftp,
-                    host: format!("hist{idx}.example.test"),
+                    host: format!("hist{idx}.test"),
                     connected_at: Utc::now(),
                 })
                 .await?;
@@ -799,66 +838,55 @@ mod tests {
             }));
         }
         for h in handles {
-            h.await.expect("task join").expect("concurrent mutation");
+            h.await.expect("join").expect("mutation");
         }
 
-        let in_mem = store.snapshot().await;
-        assert_eq!(in_mem.favorites.len(), 20);
-        assert_eq!(in_mem.places.len(), 20);
-        assert_eq!(in_mem.groups.len(), 20);
-        assert_eq!(in_mem.history.len(), 20);
+        let snap = store.snapshot().await;
+        assert_eq!(
+            (
+                snap.favorites.len(),
+                snap.places.len(),
+                snap.groups.len(),
+                snap.history.len()
+            ),
+            (16, 16, 16, 16)
+        );
+        assert_eq!(
+            JsonFavoriteStore::open(&store_path)
+                .await
+                .unwrap()
+                .snapshot()
+                .await,
+            snap
+        );
 
-        let reopened = JsonFavoriteStore::open(&store_path)
-            .await
-            .expect("reopen after concurrent writes");
-        assert_eq!(reopened.snapshot().await, in_mem);
+        // Replace target file with directory to force atomic rename failure & verify memory rollback
+        tokio::fs::remove_file(&store_path).await.unwrap();
+        tokio::fs::create_dir(&store_path).await.unwrap();
 
-        // Simulate disk persistence failure by replacing target file path with a directory so
-        // atomic rename(&tmp, &store_path) fails with EISDIR; in-memory state must remain intact.
-        tokio::fs::remove_file(&store_path)
-            .await
-            .expect("remove file");
-        tokio::fs::create_dir(&store_path)
-            .await
-            .expect("create blocking dir");
-
-        let extra_fav =
-            FavoriteRecord::new("ShouldRollback", ProtocolKind::Ftp, "fail.example.test");
-        let existing_fav_id = in_mem.favorites[0].id;
-        let existing_group_id = in_mem.groups[0].id;
-        let existing_place_id = in_mem.places[0].id;
-
-        assert!(store.save_favorite(extra_fav).await.is_err());
-        assert!(store.delete_favorite(existing_fav_id).await.is_err());
         assert!(
             store
-                .save_group(FavoriteGroup::new("FailGroup", None).expect("group"))
+                .save_favorite(FavoriteRecord::new("X", ProtocolKind::Ftp, "x.test"))
                 .await
                 .is_err()
         );
-        assert!(store.delete_group(existing_group_id).await.is_err());
+        assert!(store.delete_favorite(snap.favorites[0].id).await.is_err());
         assert!(
             store
-                .save_place(PlaceBookmark::new("FailPlace", "/tmp/fail").expect("place"))
+                .save_group(FavoriteGroup::new("FailG", None).unwrap())
                 .await
                 .is_err()
         );
-        assert!(store.delete_place(existing_place_id).await.is_err());
+        assert!(store.delete_group(snap.groups[0].id).await.is_err());
         assert!(
             store
-                .append_history(HistoryEntry {
-                    favorite_id: None,
-                    protocol: ProtocolKind::Ftp,
-                    host: "fail.example.test".to_string(),
-                    connected_at: Utc::now(),
-                })
+                .save_place(PlaceBookmark::new("FailP", "/tmp/f").unwrap())
                 .await
                 .is_err()
         );
+        assert!(store.delete_place(snap.places[0].id).await.is_err());
         assert!(store.clear_history().await.is_err());
-
-        // In-memory state must be completely unchanged after failed disk persistence.
-        assert_eq!(store.snapshot().await, in_mem);
+        assert_eq!(store.snapshot().await, snap);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

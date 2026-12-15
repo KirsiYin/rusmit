@@ -6,7 +6,7 @@ use crate::ui::widgets::{
     render_modal_overlay,
 };
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
-use rusmit_vfs::{ChecksumAlgorithm, NodeKind};
+use rusmit_vfs::{ChecksumAlgorithm, NodeKind, VfsNode, VfsPath};
 use std::path::PathBuf;
 
 pub fn render_inspector_drawer(
@@ -463,6 +463,16 @@ fn render_get_info_body(
         .into_any_element()
 }
 
+pub(crate) fn resolve_inspected_node<'a>(
+    nodes: &'a [VfsNode],
+    selected_paths: &[VfsPath],
+) -> Option<&'a VfsNode> {
+    selected_paths
+        .first()
+        .and_then(|p| nodes.iter().find(|n| &n.path == p))
+        .or_else(|| nodes.first())
+}
+
 impl RootWindowView {
     pub fn toggle_get_info_bit(&mut self, bit: u32, cx: &mut Context<Self>) {
         self.state.get_info.toggle_perm_bit(bit);
@@ -480,12 +490,7 @@ impl RootWindowView {
             .dual_pane
             .active_tab()
             .focused_pane();
-        let node = pane
-            .selected_paths
-            .first()
-            .and_then(|p| pane.nodes.iter().find(|n| &n.path == p))
-            .or_else(|| pane.nodes.first())
-            .cloned();
+        let node = resolve_inspected_node(&pane.nodes, &pane.selected_paths).cloned();
         if let Some(n) = node {
             let mime =
                 crate::AppEngineBridge::detect_mime_for_path(std::path::Path::new(n.path.as_str()));
@@ -580,6 +585,37 @@ impl RootWindowView {
                     this.state.get_info.error = Some(e.to_string());
                 }
             },
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_inspected_node_prefers_selection_with_first_fallback() {
+        assert_eq!(resolve_inspected_node(&[], &[]), None);
+
+        let p_a = VfsPath::parse("/a.txt").expect("a");
+        let p_b = VfsPath::parse("/b.rs").expect("b");
+        let p_stale = VfsPath::parse("/stale.md").expect("stale");
+        let nodes = vec![
+            VfsNode::new("a.txt", p_a.clone(), NodeKind::File, 10),
+            VfsNode::new("b.rs", p_b.clone(), NodeKind::File, 20),
+        ];
+
+        assert_eq!(
+            resolve_inspected_node(&nodes, &[p_b]).map(|n| n.name.as_str()),
+            Some("b.rs")
+        );
+        assert_eq!(
+            resolve_inspected_node(&nodes, &[]).map(|n| n.name.as_str()),
+            Some("a.txt")
+        );
+        assert_eq!(
+            resolve_inspected_node(&nodes, &[p_stale]).map(|n| n.name.as_str()),
+            Some("a.txt")
         );
     }
 }

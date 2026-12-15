@@ -1,13 +1,13 @@
-use rusmit_core::{CancellationToken, TlsTrustPolicy, extract_cert_sha256_fingerprint};
+use rusmit_core::{
+    CancellationToken, ErrorKind, RusmitResult, TlsTrustPolicy, extract_cert_sha256_fingerprint,
+};
 use rusmit_protocols::{
     ConnectionCredentials, ConnectionFactory, ConnectionOptions, ProtocolConnectionFactory,
     ProtocolKind, TransferRequest,
 };
 use rusmit_testkit::docker::{
-    DockerTestbedConfig, smoke_azurite_blob_roundtrip as run_azurite_smoke,
-    smoke_ftps_explicit_tls_and_list as run_ftps_smoke,
-    smoke_minio_s3_health_and_sigv4 as run_minio_smoke, smoke_sftp_handshake as run_sftp_smoke,
-    smoke_webdav_propfind_and_roundtrip as run_webdav_smoke,
+    DockerTestbed, smoke_azurite_blob_roundtrip, smoke_ftps_explicit_tls_and_list,
+    smoke_minio_s3_health_and_sigv4, smoke_sftp_handshake, smoke_webdav_propfind_and_roundtrip,
 };
 use rusmit_vfs::VfsPath;
 use std::fs::File;
@@ -29,68 +29,220 @@ fn ftps_pinned_trust_policy(cert_path: &Path) -> TlsTrustPolicy {
     TlsTrustPolicy::InsecureTestbedOnly
 }
 
+struct ProtocolMatrixCase {
+    label: &'static str,
+    creds: ConnectionCredentials,
+    insecure_testbed: bool,
+    container_prefix: &'static str,
+    file_name: &'static str,
+    payload: &'static [u8],
+}
+
+fn build_docker_protocol_matrix(cfg: &DockerTestbed) -> Vec<ProtocolMatrixCase> {
+    vec![
+        ProtocolMatrixCase {
+            label: "sftp",
+            creds: ConnectionCredentials {
+                protocol: ProtocolKind::Sftp,
+                host: cfg.host.clone(),
+                port: cfg.sftp_port,
+                username: cfg.sftp_user.clone(),
+                password_or_token: Some(cfg.sftp_pass.clone()),
+                initial_path: Some(VfsPath::parse("/upload").expect("upload path")),
+                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+            },
+            insecure_testbed: true,
+            container_prefix: "/upload/tk_sftp_",
+            file_name: "hello.bin",
+            payload: b"matrix-sftp-roundtrip",
+        },
+        ProtocolMatrixCase {
+            label: "ftps",
+            creds: ConnectionCredentials {
+                protocol: ProtocolKind::FtpExplicitTls,
+                host: cfg.host.clone(),
+                port: cfg.ftps_port,
+                username: cfg.ftps_user.clone(),
+                password_or_token: Some(cfg.ftps_pass.clone()),
+                initial_path: None,
+                trust_policy: ftps_pinned_trust_policy(&cfg.ftps_cert_path),
+            },
+            insecure_testbed: false,
+            container_prefix: "/tk_ftps_",
+            file_name: "data.txt",
+            payload: b"matrix-ftps-roundtrip",
+        },
+        ProtocolMatrixCase {
+            label: "minio-s3",
+            creds: ConnectionCredentials {
+                protocol: ProtocolKind::S3,
+                host: cfg.host.clone(),
+                port: cfg.minio_port,
+                username: cfg.minio_access_key.clone(),
+                password_or_token: Some(cfg.minio_secret_key.clone()),
+                initial_path: None,
+                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+            },
+            insecure_testbed: true,
+            container_prefix: "/tk-s3-",
+            file_name: "item.txt",
+            payload: b"matrix-s3-roundtrip",
+        },
+        ProtocolMatrixCase {
+            label: "webdav",
+            creds: ConnectionCredentials {
+                protocol: ProtocolKind::WebDav,
+                host: cfg.host.clone(),
+                port: cfg.webdav_port,
+                username: cfg.webdav_user.clone(),
+                password_or_token: Some(cfg.webdav_pass.clone()),
+                initial_path: Some(VfsPath::parse("/dav").expect("dav path")),
+                trust_policy: TlsTrustPolicy::default(),
+            },
+            insecure_testbed: false,
+            container_prefix: "/dav/tk_dav_",
+            file_name: "note.txt",
+            payload: b"matrix-webdav-roundtrip",
+        },
+        ProtocolMatrixCase {
+            label: "azurite",
+            creds: ConnectionCredentials {
+                protocol: ProtocolKind::Azure,
+                host: cfg.host.clone(),
+                port: cfg.azurite_port,
+                username: cfg.azurite_account.clone(),
+                password_or_token: Some(cfg.azurite_key.clone()),
+                initial_path: None,
+                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+            },
+            insecure_testbed: true,
+            container_prefix: "/tkaz",
+            file_name: "blob.txt",
+            payload: b"matrix-azurite-roundtrip",
+        },
+    ]
+}
+
+async fn run_protocol_case_roundtrip(
+    factory: &ProtocolConnectionFactory,
+    case: &ProtocolMatrixCase,
+    cancel: &CancellationToken,
+) -> RusmitResult<ErrorKind> {
+    let opts = ConnectionOptions {
+        insecure_testbed: case.insecure_testbed,
+        ..ConnectionOptions::default()
+    };
+    let mut conn = factory
+        .open_with_options(&case.creds, &opts, None, cancel)
+        .await?;
+
+    let dir_path = VfsPath::parse(&format!(
+        "{}{}",
+        case.container_prefix,
+        Uuid::new_v4().simple()
+    ))?;
+    let file_path = dir_path.join(case.file_name)?;
+    let missing_path = dir_path.join("nonexistent-probe.bin")?;
+
+    let op = async {
+        conn.mkdir(&dir_path, None, cancel).await?;
+        conn.upload(
+            &TransferRequest {
+                remote_path: file_path.clone(),
+                byte_offset: 0,
+                total_size: Some(case.payload.len() as u64),
+                gzipped: false,
+            },
+            case.payload,
+            cancel,
+        )
+        .await?;
+        let entries = conn.list_dir(&dir_path, cancel).await?;
+        assert!(
+            entries.iter().any(|e| e.name == case.file_name),
+            "{} listing missing {}",
+            case.label,
+            case.file_name
+        );
+        let downloaded = conn
+            .download(
+                &TransferRequest {
+                    remote_path: file_path.clone(),
+                    byte_offset: 0,
+                    total_size: None,
+                    gzipped: false,
+                },
+                cancel,
+            )
+            .await?;
+        assert_eq!(downloaded.as_slice(), case.payload);
+
+        let missing_err = conn
+            .download(
+                &TransferRequest {
+                    remote_path: missing_path,
+                    byte_offset: 0,
+                    total_size: None,
+                    gzipped: false,
+                },
+                cancel,
+            )
+            .await
+            .expect_err("downloading missing path must return error");
+        Ok::<ErrorKind, rusmit_core::RusmitError>(missing_err.kind)
+    }
+    .await;
+
+    let _ = conn.delete(&file_path, cancel).await;
+    let _ = conn.delete(&dir_path, cancel).await;
+    let _ = conn.disconnect().await;
+    op
+}
+
 #[tokio::test]
-async fn smoke_sftp_handshake() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    let banner = run_sftp_smoke(&cfg)
-        .await
-        .expect("SFTP banner and KEXINIT handshake must succeed");
-    assert!(
-        banner.starts_with("SSH-2.0-"),
-        "unexpected SSH banner: {banner}"
+async fn docker_testbed_wire_smoke_matrix_all_five_protocols() {
+    let cfg = DockerTestbed::from_env_or_default();
+
+    let (sftp_res, ftps_res, minio_res, webdav_res, azurite_res) = tokio::join!(
+        smoke_sftp_handshake(&cfg),
+        smoke_ftps_explicit_tls_and_list(&cfg),
+        smoke_minio_s3_health_and_sigv4(&cfg),
+        smoke_webdav_propfind_and_roundtrip(&cfg),
+        smoke_azurite_blob_roundtrip(&cfg),
     );
+
+    let banner = sftp_res.expect("SFTP banner and KEXINIT handshake must succeed");
+    assert!(banner.starts_with("SSH-2.0-"));
+    assert!(ftps_res.is_ok(), "FTPS smoke failed: {ftps_res:?}");
+    assert!(minio_res.is_ok(), "MinIO smoke failed: {minio_res:?}");
+    assert!(webdav_res.is_ok(), "WebDAV smoke failed: {webdav_res:?}");
+    assert!(azurite_res.is_ok(), "Azurite smoke failed: {azurite_res:?}");
 }
 
 #[tokio::test]
-async fn smoke_ftps_explicit_tls_and_list() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    run_ftps_smoke(&cfg)
-        .await
-        .expect("FTPS AUTH TLS + USER/PASS + FEAT/PASV + QUIT must succeed");
-}
-
-#[tokio::test]
-async fn smoke_minio_s3_health_and_sigv4() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    run_minio_smoke(&cfg)
-        .await
-        .expect("MinIO /minio/health/live and SigV4 PUT/GET/DELETE roundtrip must succeed");
-}
-
-#[tokio::test]
-async fn smoke_webdav_propfind_and_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    run_webdav_smoke(&cfg)
-        .await
-        .expect("WebDAV OPTIONS/PROPFIND/PUT/GET/DELETE roundtrip must succeed");
-}
-
-#[tokio::test]
-async fn smoke_azurite_blob_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    run_azurite_smoke(&cfg)
-        .await
-        .expect("Azurite SharedKey container + blob PUT/GET/DELETE roundtrip must succeed");
-}
-
-#[tokio::test]
-async fn factory_sftp_docker_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
+async fn docker_testbed_factory_roundtrip_and_negative_error_matrix() {
+    let cfg = DockerTestbed::from_env_or_default();
     let factory = ProtocolConnectionFactory::new();
     let cancel = CancellationToken::new();
-    let creds = ConnectionCredentials {
-        protocol: ProtocolKind::Sftp,
-        host: cfg.host,
-        port: cfg.sftp_port,
-        username: cfg.sftp_user,
-        password_or_token: Some(cfg.sftp_pass),
-        initial_path: Some(VfsPath::parse("/upload").expect("upload path")),
-        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-    };
+    let matrix = build_docker_protocol_matrix(&cfg);
+    assert_eq!(matrix.len(), 5);
 
-    let mut conn = factory
+    let mut missing_kinds = Vec::new();
+    for case in &matrix {
+        let missing_kind = run_protocol_case_roundtrip(&factory, case, &cancel)
+            .await
+            .unwrap_or_else(|e| panic!("{} factory roundtrip failed: {e}", case.label));
+        missing_kinds.push(missing_kind);
+    }
+    assert_eq!(missing_kinds.len(), 5);
+    assert!(missing_kinds.iter().all(|k| *k == ErrorKind::NotFound));
+
+    // Negative 1: Wrong SFTP password returns AuthenticationFailed
+    let mut bad_sftp = matrix[0].creds.clone();
+    bad_sftp.password_or_token = Some("definitely-wrong-password".to_string());
+    let sftp_auth_err = match factory
         .open_with_options(
-            &creds,
+            &bad_sftp,
             &ConnectionOptions {
                 insecure_testbed: true,
                 ..ConnectionOptions::default()
@@ -99,305 +251,27 @@ async fn factory_sftp_docker_roundtrip() {
             &cancel,
         )
         .await
-        .expect("factory SFTP open succeeds");
-
-    let run_dir = VfsPath::parse(&format!("/upload/tk_sftp_{}", Uuid::new_v4().simple())).unwrap();
-    let file_path = run_dir.join("hello.bin").unwrap();
-    let payload = b"testkit-factory-sftp-roundtrip";
-
-    let op = async {
-        conn.mkdir(&run_dir, None, &cancel).await?;
-        conn.upload(
-            &TransferRequest {
-                remote_path: file_path.clone(),
-                byte_offset: 0,
-                total_size: Some(payload.len() as u64),
-                gzipped: false,
-            },
-            payload,
-            &cancel,
-        )
-        .await?;
-        let entries = conn.list_dir(&run_dir, &cancel).await?;
-        assert!(entries.iter().any(|e| e.name == "hello.bin"));
-        let downloaded = conn
-            .download(
-                &TransferRequest {
-                    remote_path: file_path.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await?;
-        assert_eq!(downloaded, payload);
-        Ok::<(), rusmit_core::RusmitError>(())
-    }
-    .await;
-
-    let _ = conn.delete(&file_path, &cancel).await;
-    let _ = conn.delete(&run_dir, &cancel).await;
-    let _ = conn.disconnect().await;
-    op.expect("factory SFTP roundtrip succeeds");
-}
-
-#[tokio::test]
-async fn factory_ftps_docker_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    let factory = ProtocolConnectionFactory::new();
-    let cancel = CancellationToken::new();
-    let creds = ConnectionCredentials {
-        protocol: ProtocolKind::FtpExplicitTls,
-        host: cfg.host,
-        port: cfg.ftps_port,
-        username: cfg.ftps_user,
-        password_or_token: Some(cfg.ftps_pass),
-        initial_path: None,
-        trust_policy: ftps_pinned_trust_policy(&cfg.ftps_cert_path),
+    {
+        Ok(_) => panic!("wrong SFTP password must fail"),
+        Err(e) => e,
     };
+    assert_eq!(sftp_auth_err.kind, ErrorKind::AuthenticationFailed);
 
-    let mut conn = factory
-        .open(&creds, None, &cancel)
-        .await
-        .expect("factory FTPS open succeeds");
-
-    let run_dir = VfsPath::parse(&format!("/tk_ftps_{}", Uuid::new_v4().simple())).unwrap();
-    let file_path = run_dir.join("data.txt").unwrap();
-    let payload = b"testkit-factory-ftps-roundtrip";
-
-    let op = async {
-        conn.mkdir(&run_dir, None, &cancel).await?;
-        conn.upload(
-            &TransferRequest {
-                remote_path: file_path.clone(),
-                byte_offset: 0,
-                total_size: Some(payload.len() as u64),
-                gzipped: false,
-            },
-            payload,
-            &cancel,
-        )
-        .await?;
-        let entries = conn.list_dir(&run_dir, &cancel).await?;
-        assert!(entries.iter().any(|e| e.name == "data.txt"));
-        let downloaded = conn
-            .download(
-                &TransferRequest {
-                    remote_path: file_path.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await?;
-        assert_eq!(downloaded, payload);
-        Ok::<(), rusmit_core::RusmitError>(())
-    }
-    .await;
-
-    let _ = conn.delete(&file_path, &cancel).await;
-    let _ = conn.delete(&run_dir, &cancel).await;
-    let _ = conn.disconnect().await;
-    op.expect("factory FTPS roundtrip succeeds");
-}
-
-#[tokio::test]
-async fn factory_minio_s3_docker_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    let factory = ProtocolConnectionFactory::new();
-    let cancel = CancellationToken::new();
-    let creds = ConnectionCredentials {
-        protocol: ProtocolKind::S3,
-        host: cfg.host,
-        port: cfg.minio_port,
-        username: cfg.minio_access_key,
-        password_or_token: Some(cfg.minio_secret_key),
-        initial_path: None,
-        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+    // Negative 2: Mismatched FTPS certificate fingerprint pin returns TlsUntrusted
+    let mut bad_ftps = matrix[1].creds.clone();
+    bad_ftps.trust_policy = TlsTrustPolicy::allow_fingerprint("00".repeat(32));
+    let ftps_tls_err = match factory.open(&bad_ftps, None, &cancel).await {
+        Ok(_) => panic!("mismatched FTPS cert pin must fail"),
+        Err(e) => e,
     };
+    assert_eq!(ftps_tls_err.kind, ErrorKind::TlsUntrusted);
 
-    let mut conn = factory
-        .open_with_options(
-            &creds,
-            &ConnectionOptions {
-                insecure_testbed: true,
-                ..ConnectionOptions::default()
-            },
-            None,
-            &cancel,
-        )
-        .await
-        .expect("factory S3 open succeeds");
-
-    let bucket = VfsPath::parse(&format!("/tk-s3-{}", Uuid::new_v4().simple())).unwrap();
-    let obj = bucket.join("item.txt").unwrap();
-    let payload = b"testkit-factory-s3-roundtrip";
-
-    let op = async {
-        conn.mkdir(&bucket, None, &cancel).await?;
-        conn.upload(
-            &TransferRequest {
-                remote_path: obj.clone(),
-                byte_offset: 0,
-                total_size: Some(payload.len() as u64),
-                gzipped: false,
-            },
-            payload,
-            &cancel,
-        )
-        .await?;
-        let entries = conn.list_dir(&bucket, &cancel).await?;
-        assert!(entries.iter().any(|e| e.name == "item.txt"));
-        let downloaded = conn
-            .download(
-                &TransferRequest {
-                    remote_path: obj.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await?;
-        assert_eq!(downloaded, payload);
-        Ok::<(), rusmit_core::RusmitError>(())
-    }
-    .await;
-
-    let _ = conn.delete(&obj, &cancel).await;
-    let _ = conn.delete(&bucket, &cancel).await;
-    let _ = conn.disconnect().await;
-    op.expect("factory S3 roundtrip succeeds");
-}
-
-#[tokio::test]
-async fn factory_webdav_docker_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    let factory = ProtocolConnectionFactory::new();
-    let cancel = CancellationToken::new();
-    let creds = ConnectionCredentials {
-        protocol: ProtocolKind::WebDav,
-        host: cfg.host,
-        port: cfg.webdav_port,
-        username: cfg.webdav_user,
-        password_or_token: Some(cfg.webdav_pass),
-        initial_path: Some(VfsPath::parse("/dav").unwrap()),
-        trust_policy: TlsTrustPolicy::default(),
+    // Negative 3: Pre-cancelled token aborts connection immediately
+    let pre_cancelled = CancellationToken::new();
+    pre_cancelled.cancel();
+    let cancel_err = match factory.open(&matrix[3].creds, None, &pre_cancelled).await {
+        Ok(_) => panic!("pre-cancelled WebDAV open must fail"),
+        Err(e) => e,
     };
-
-    let mut conn = factory
-        .open(&creds, None, &cancel)
-        .await
-        .expect("factory WebDAV open succeeds");
-
-    let run_dir = VfsPath::parse(&format!("/dav/tk_dav_{}", Uuid::new_v4().simple())).unwrap();
-    let file_path = run_dir.join("note.txt").unwrap();
-    let payload = b"testkit-factory-webdav-roundtrip";
-
-    let op = async {
-        conn.mkdir(&run_dir, None, &cancel).await?;
-        conn.upload(
-            &TransferRequest {
-                remote_path: file_path.clone(),
-                byte_offset: 0,
-                total_size: Some(payload.len() as u64),
-                gzipped: false,
-            },
-            payload,
-            &cancel,
-        )
-        .await?;
-        let entries = conn.list_dir(&run_dir, &cancel).await?;
-        assert!(entries.iter().any(|e| e.name == "note.txt"));
-        let downloaded = conn
-            .download(
-                &TransferRequest {
-                    remote_path: file_path.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await?;
-        assert_eq!(downloaded, payload);
-        Ok::<(), rusmit_core::RusmitError>(())
-    }
-    .await;
-
-    let _ = conn.delete(&file_path, &cancel).await;
-    let _ = conn.delete(&run_dir, &cancel).await;
-    let _ = conn.disconnect().await;
-    op.expect("factory WebDAV roundtrip succeeds");
-}
-
-#[tokio::test]
-async fn factory_azurite_docker_roundtrip() {
-    let cfg = DockerTestbedConfig::from_env_or_default();
-    let factory = ProtocolConnectionFactory::new();
-    let cancel = CancellationToken::new();
-    let creds = ConnectionCredentials {
-        protocol: ProtocolKind::Azure,
-        host: cfg.host,
-        port: cfg.azurite_port,
-        username: cfg.azurite_account,
-        password_or_token: Some(cfg.azurite_key),
-        initial_path: None,
-        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-    };
-
-    let mut conn = factory
-        .open_with_options(
-            &creds,
-            &ConnectionOptions {
-                insecure_testbed: true,
-                ..ConnectionOptions::default()
-            },
-            None,
-            &cancel,
-        )
-        .await
-        .expect("factory Azurite open succeeds");
-
-    let container = VfsPath::parse(&format!("/tkaz{}", Uuid::new_v4().simple())).unwrap();
-    let blob = container.join("blob.txt").unwrap();
-    let payload = b"testkit-factory-azurite-roundtrip";
-
-    let op = async {
-        conn.mkdir(&container, None, &cancel).await?;
-        conn.upload(
-            &TransferRequest {
-                remote_path: blob.clone(),
-                byte_offset: 0,
-                total_size: Some(payload.len() as u64),
-                gzipped: false,
-            },
-            payload,
-            &cancel,
-        )
-        .await?;
-        let entries = conn.list_dir(&container, &cancel).await?;
-        assert!(entries.iter().any(|e| e.name == "blob.txt"));
-        let downloaded = conn
-            .download(
-                &TransferRequest {
-                    remote_path: blob.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await?;
-        assert_eq!(downloaded, payload);
-        Ok::<(), rusmit_core::RusmitError>(())
-    }
-    .await;
-
-    let _ = conn.delete(&blob, &cancel).await;
-    let _ = conn.delete(&container, &cancel).await;
-    let _ = conn.disconnect().await;
-    op.expect("factory Azurite roundtrip succeeds");
+    assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
 }

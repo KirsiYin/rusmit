@@ -2,7 +2,7 @@ use crate::connection::{
     ConnectionCredentials, ConnectionOptions, FxpCapable, ProgressCallback, RemoteConnection,
     StreamingRemoteConnection, TransferRequest, escape_public_url_path,
 };
-use crate::ftp_parsers::{FtpDialect, FtpDialectParser, FtpListingParserRegistry, MlsxParser};
+use crate::ftp_parsers::{FtpDialect, FtpListingParserRegistry, MlsxParser};
 use crate::protocol::{ProtocolFamily, ProtocolKind};
 use async_trait::async_trait;
 use rusmit_core::{
@@ -480,6 +480,49 @@ impl FtpSession {
         .await;
     }
 
+    async fn open_listing_data_stream(
+        &mut self,
+        dialect_override: Option<FtpDialect>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(FtpStream, Option<FtpDialect>)> {
+        let list_cmd =
+            if self.caps.mlsd && matches!(dialect_override, None | Some(FtpDialect::Mlsx)) {
+                "MLSD"
+            } else {
+                "LIST -a"
+            };
+
+        match self
+            .start_data_command_with_code(list_cmd, None, cancel)
+            .await
+        {
+            Ok(s) => {
+                let eff = if list_cmd == "MLSD" {
+                    Some(FtpDialect::Mlsx)
+                } else {
+                    dialect_override
+                };
+                Ok((s, eff))
+            }
+            Err((Some(code), _))
+                if list_cmd == "LIST -a" && matches!(code, 500 | 501 | 502 | 550) =>
+            {
+                match self
+                    .start_data_command_with_code("LIST", None, cancel)
+                    .await
+                {
+                    Ok(s) => Ok((s, dialect_override)),
+                    Err((Some(500 | 502), _)) => {
+                        let s = self.start_data_command("NLST", None, cancel).await?;
+                        Ok((s, Some(FtpDialect::Nlst)))
+                    }
+                    Err((_, e2)) => Err(e2),
+                }
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
     async fn list_dir_inner(
         &mut self,
         path: &VfsPath,
@@ -497,36 +540,9 @@ impl FtpSession {
         }
 
         let res = async {
-            let mut used_nlst = false;
-            let list_cmd =
-                if self.caps.mlsd && matches!(dialect_override, None | Some(FtpDialect::Mlsx)) {
-                    "MLSD"
-                } else {
-                    "LIST -a"
-                };
-
-            let mut data_stream = match self
-                .start_data_command_with_code(list_cmd, None, cancel)
-                .await
-            {
-                Ok(s) => s,
-                Err((Some(code), _err))
-                    if list_cmd == "LIST -a" && matches!(code, 500 | 501 | 502 | 550) =>
-                {
-                    match self
-                        .start_data_command_with_code("LIST", None, cancel)
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err((Some(500 | 502), _e2)) => {
-                            used_nlst = true;
-                            self.start_data_command("NLST", None, cancel).await?
-                        }
-                        Err((_, e2)) => return Err(e2),
-                    }
-                }
-                Err((_, err)) => return Err(err),
-            };
+            let (mut data_stream, effective_dialect) = self
+                .open_listing_data_stream(dialect_override, cancel)
+                .await?;
 
             let raw_bytes = match self.read_all_data_stream(&mut data_stream, cancel).await {
                 Ok(b) => b,
@@ -557,13 +573,6 @@ impl FtpSession {
                 ));
             }
 
-            let effective_dialect = if used_nlst {
-                Some(FtpDialect::Nlst)
-            } else if list_cmd == "MLSD" {
-                Some(FtpDialect::Mlsx)
-            } else {
-                dialect_override
-            };
             let hint_charset = if self.caps.utf8 { Some("UTF-8") } else { None };
             let encoding = EncodingDetector::new(false);
             FtpListingParserRegistry::parse_listing_bytes(
@@ -586,7 +595,6 @@ impl FtpSession {
                 )
                 .await;
         }
-
         res
     }
 
@@ -624,6 +632,43 @@ impl FtpSession {
         Ok(out)
     }
 
+    async fn try_mlst_stat(
+        &mut self,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Option<VfsNode>> {
+        let (code, reply) = self
+            .command(&format!("MLST {}", path.as_str()), cancel)
+            .await?;
+        if code == 550 {
+            return Err(Self::map_reply_error(code, &reply, "MLST failed"));
+        }
+        if code != 250 {
+            return Ok(None);
+        }
+        let parent = path.parent().unwrap_or_else(VfsPath::root);
+        for line in reply.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.starts_with("250 ") || trimmed.is_empty() || !line.starts_with(' ') {
+                continue;
+            }
+            let Some((facts, _)) = trimmed.split_once(' ') else {
+                continue;
+            };
+            if !facts.contains(';') || !facts.contains('=') {
+                continue;
+            }
+            let file_name = path.file_name().unwrap_or(trimmed);
+            let synthetic = format!("{facts} {file_name}");
+            if let Ok(Some(mut node)) = MlsxParser.parse_mlst_fact_line(&synthetic, &parent) {
+                node.path = path.clone();
+                node.name = file_name.to_string();
+                return Ok(Some(node));
+            }
+        }
+        Ok(None)
+    }
+
     async fn stat_inner(
         &mut self,
         path: &VfsPath,
@@ -636,33 +681,10 @@ impl FtpSession {
             return Ok(root);
         }
 
-        if self.caps.mlsd {
-            let (code, reply) = self
-                .command(&format!("MLST {}", path.as_str()), cancel)
-                .await?;
-            if code == 250 {
-                for line in reply.lines().skip(1) {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("250 ") || trimmed.is_empty() {
-                        continue;
-                    }
-                    if line.starts_with(' ') && trimmed.contains(';') && trimmed.contains('=') {
-                        // Extract facts up to the space before filename
-                        if let Some((facts, _)) = trimmed.split_once(' ') {
-                            let file_name = path.file_name().unwrap_or(trimmed);
-                            let synthetic = format!("{facts} {file_name}");
-                            let parent = path.parent().unwrap_or_else(VfsPath::root);
-                            if let Ok(Some(mut node)) = MlsxParser.parse_line(&synthetic, &parent) {
-                                node.path = path.clone();
-                                node.name = file_name.to_string();
-                                return Ok(node);
-                            }
-                        }
-                    }
-                }
-            } else if code == 550 {
-                return Err(Self::map_reply_error(code, &reply, "MLST failed"));
-            }
+        if self.caps.mlsd
+            && let Some(node) = self.try_mlst_stat(path, cancel).await?
+        {
+            return Ok(node);
         }
 
         let parent = path.parent().unwrap_or_else(VfsPath::root);
@@ -856,6 +878,31 @@ impl FtpConnection {
         Ok(())
     }
 
+    async fn execute_fxp_command_pair(
+        sess: &mut FtpSession,
+        cmd: &str,
+        label: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let (c1, r1) = sess.command(cmd, cancel).await?;
+        if c1 != 150 && c1 != 125 {
+            return Err(FtpSession::map_reply_error(
+                c1,
+                &r1,
+                &format!("{label} failed"),
+            ));
+        }
+        let (c2, r2) = sess.read_reply_raw(cancel).await?;
+        if c2 != 226 && c2 != 250 {
+            return Err(FtpSession::map_reply_error(
+                c2,
+                &r2,
+                &format!("{label} completion failed"),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn fxp_transfer_between(
         src: &mut FtpConnection,
         src_path: &VfsPath,
@@ -897,45 +944,14 @@ impl FtpConnection {
             .deadline_policy
             .io_timeout
             .max(dest_sess.deadline_policy.io_timeout);
+        let retr_cmd = format!("RETR {}", src_path.as_str());
+        let stor_cmd = format!("STOR {}", dest_path.as_str());
 
         run_with_cancel_and_timeout(cancel, timeout, async {
-            let retr_fut = async {
-                let (c1, r1) = src_sess
-                    .command(&format!("RETR {}", src_path.as_str()), cancel)
-                    .await?;
-                if c1 != 150 && c1 != 125 {
-                    return Err(FtpSession::map_reply_error(c1, &r1, "FXP RETR failed"));
-                }
-                let (c2, r2) = src_sess.read_reply_raw(cancel).await?;
-                if c2 != 226 && c2 != 250 {
-                    return Err(FtpSession::map_reply_error(
-                        c2,
-                        &r2,
-                        "FXP RETR completion failed",
-                    ));
-                }
-                Ok(())
-            };
-
-            let stor_fut = async {
-                let (c1, r1) = dest_sess
-                    .command(&format!("STOR {}", dest_path.as_str()), cancel)
-                    .await?;
-                if c1 != 150 && c1 != 125 {
-                    return Err(FtpSession::map_reply_error(c1, &r1, "FXP STOR failed"));
-                }
-                let (c2, r2) = dest_sess.read_reply_raw(cancel).await?;
-                if c2 != 226 && c2 != 250 {
-                    return Err(FtpSession::map_reply_error(
-                        c2,
-                        &r2,
-                        "FXP STOR completion failed",
-                    ));
-                }
-                Ok(())
-            };
-
-            tokio::try_join!(retr_fut, stor_fut)?;
+            tokio::try_join!(
+                Self::execute_fxp_command_pair(src_sess, &retr_cmd, "FXP RETR", cancel),
+                Self::execute_fxp_command_pair(dest_sess, &stor_cmd, "FXP STOR", cancel),
+            )?;
             Ok(())
         })
         .await?;
@@ -943,14 +959,180 @@ impl FtpConnection {
         if let Ok((213, size_reply)) = dest_sess
             .command(&format!("SIZE {}", dest_path.as_str()), cancel)
             .await
+            && let Some(sz) = size_reply
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
         {
-            if let Some(bytes_str) = size_reply.split_whitespace().nth(1) {
-                if let Ok(sz) = bytes_str.parse::<u64>() {
-                    return Ok(sz);
-                }
-            }
+            return Ok(sz);
         }
         Ok(0)
+    }
+
+    async fn establish_control_stream(
+        &self,
+        protocol: ProtocolKind,
+        tcp: TcpStream,
+        server_name: &ServerName<'static>,
+        tls_config: &Option<Arc<ClientConfig>>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<FtpStream> {
+        let connect_timeout = self.options.deadline_policy.connect_timeout;
+        let io_timeout = self.options.deadline_policy.io_timeout;
+        match protocol {
+            ProtocolKind::Ftp => {
+                let mut reader = BufReader::new(tcp);
+                let (code, greeting) =
+                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
+                if code != 220 {
+                    return Err(FtpSession::map_reply_error(code, &greeting, "FTP greeting"));
+                }
+                Ok(FtpStream::Plain(reader.into_inner()))
+            }
+            ProtocolKind::FtpImplicitTls => {
+                let connector = TlsConnector::from(tls_config.clone().expect("tls config built"));
+                let sn = server_name.clone();
+                let tls = run_with_cancel_and_timeout(cancel, connect_timeout, async {
+                    connector.connect(sn, tcp).await.map_err(|e| {
+                        RusmitError::tls_untrusted(format!("FTPS implicit TLS failed: {e}"))
+                    })
+                })
+                .await?;
+                Ok(FtpStream::Tls(Box::new(tls)))
+            }
+            ProtocolKind::FtpExplicitTls => {
+                let mut reader = BufReader::new(tcp);
+                let (code, greeting) =
+                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
+                if code != 220 {
+                    return Err(FtpSession::map_reply_error(code, &greeting, "FTP greeting"));
+                }
+                let mut raw_tcp = reader.into_inner();
+                if let Some(sink) = &self.transcript {
+                    sink.append(TranscriptDirection::Outgoing, "AUTH TLS");
+                }
+                run_with_cancel_and_timeout(cancel, io_timeout, async {
+                    raw_tcp.write_all(b"AUTH TLS\r\n").await?;
+                    raw_tcp.flush().await?;
+                    Ok(())
+                })
+                .await?;
+                let mut reader = BufReader::new(raw_tcp);
+                let (auth_code, auth_reply) =
+                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
+                if auth_code != 234 {
+                    return Err(RusmitError::tls_untrusted(format!(
+                        "AUTH TLS rejected ({auth_code}): {auth_reply}"
+                    )));
+                }
+                let raw_tcp = reader.into_inner();
+                let connector = TlsConnector::from(tls_config.clone().expect("tls config built"));
+                let sn = server_name.clone();
+                let tls = run_with_cancel_and_timeout(cancel, connect_timeout, async {
+                    connector.connect(sn, raw_tcp).await.map_err(|e| {
+                        RusmitError::tls_untrusted(format!("FTPS explicit TLS failed: {e}"))
+                    })
+                })
+                .await?;
+                Ok(FtpStream::Tls(Box::new(tls)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn authenticate_and_negotiate(
+        &self,
+        sess: &mut FtpSession,
+        creds: &ConnectionCredentials,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if creds.protocol == ProtocolKind::FtpImplicitTls {
+            let (code, greeting) = sess.read_reply_raw(cancel).await?;
+            if code != 220 {
+                return Err(FtpSession::map_reply_error(
+                    code,
+                    &greeting,
+                    "FTPS greeting",
+                ));
+            }
+        }
+
+        let user = if creds.username.is_empty() {
+            "anonymous"
+        } else {
+            creds.username.as_str()
+        };
+        let (ucode, ureply) = sess.command(&format!("USER {user}"), cancel).await?;
+        match ucode {
+            230 => {}
+            331 => {
+                let pass = creds.password_or_token.as_deref().unwrap_or("");
+                let (pcode, preply) = sess.command(&format!("PASS {pass}"), cancel).await?;
+                if pcode != 230 {
+                    return Err(FtpSession::map_reply_error(pcode, &preply, "PASS failed"));
+                }
+            }
+            _ => return Err(FtpSession::map_reply_error(ucode, &ureply, "USER failed")),
+        }
+
+        if creds.protocol.uses_tls() {
+            let (pb_code, pb_reply) = sess.command("PBSZ 0", cancel).await?;
+            if pb_code != 200 {
+                return Err(RusmitError::tls_untrusted(format!(
+                    "PBSZ 0 failed ({pb_code}): {pb_reply}"
+                )));
+            }
+            let (pr_code, pr_reply) = sess.command("PROT P", cancel).await?;
+            if pr_code != 200 {
+                return Err(RusmitError::tls_untrusted(format!(
+                    "PROT P failed ({pr_code}): {pr_reply}"
+                )));
+            }
+            sess.prot_p = true;
+        }
+
+        if let Ok((211, feat_reply)) = sess.command("FEAT", cancel).await {
+            sess.caps = parse_feat_reply(&feat_reply);
+        }
+        if sess.caps.utf8 {
+            let _ = sess.command("OPTS UTF8 ON", cancel).await;
+        }
+        if let Ok((215, syst_reply)) = sess.command("SYST", cancel).await {
+            sess.syst = Some(syst_reply);
+        }
+        sess.dialect = self.dialect_override.unwrap_or_else(|| {
+            FtpListingParserRegistry::detect_dialect_from_syst(sess.syst.as_deref(), sess.caps.mlsd)
+        });
+        if let Ok(mut guard) = self.negotiated_dialect.write() {
+            *guard = Some(sess.dialect);
+        }
+
+        let (tcode, treply) = sess.command("TYPE I", cancel).await?;
+        if tcode != 200 {
+            return Err(FtpSession::map_reply_error(tcode, &treply, "TYPE I failed"));
+        }
+        if let Ok((257, pwd_reply)) = sess.command("PWD", cancel).await
+            && let Some(dir_str) = parse_pwd_response(&pwd_reply)
+            && let Ok(parsed) = VfsPath::parse(&dir_str)
+        {
+            sess.current_dir = parsed;
+        }
+        if let Some(init_path) = &creds.initial_path
+            && !init_path.is_root()
+        {
+            let (ccode, creply) = sess
+                .command(&format!("CWD {}", init_path.as_str()), cancel)
+                .await?;
+            if ccode != 250 {
+                return Err(FtpSession::map_reply_error(
+                    ccode,
+                    &creply,
+                    "initial CWD failed",
+                ));
+            }
+            sess.current_dir = init_path.clone();
+        }
+        Ok(())
     }
 
     async fn read_preliminary_and_final_on_self(
@@ -1078,7 +1260,6 @@ impl RemoteConnection for FtpConnection {
         };
         let addr = format!("{}:{}", creds.host, port);
         let connect_timeout = self.options.deadline_policy.connect_timeout;
-        let io_timeout = self.options.deadline_policy.io_timeout;
 
         let tcp = run_with_cancel_and_timeout(cancel, connect_timeout, async {
             TcpStream::connect(&addr)
@@ -1100,71 +1281,9 @@ impl RemoteConnection for FtpConnection {
             None
         };
 
-        let stream = match creds.protocol {
-            ProtocolKind::Ftp => {
-                let mut reader = BufReader::new(tcp);
-                let (code, greeting) =
-                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
-                if code != 220 {
-                    return Err(FtpSession::map_reply_error(code, &greeting, "FTP greeting"));
-                }
-                FtpStream::Plain(reader.into_inner())
-            }
-            ProtocolKind::FtpImplicitTls => {
-                let cfg = tls_config.clone().expect("tls config built");
-                let connector = TlsConnector::from(cfg);
-                let tls = run_with_cancel_and_timeout(cancel, connect_timeout, async {
-                    connector
-                        .connect(server_name.clone(), tcp)
-                        .await
-                        .map_err(|e| {
-                            RusmitError::tls_untrusted(format!("FTPS implicit TLS failed: {e}"))
-                        })
-                })
-                .await?;
-                FtpStream::Tls(Box::new(tls))
-            }
-            ProtocolKind::FtpExplicitTls => {
-                let mut reader = BufReader::new(tcp);
-                let (code, greeting) =
-                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
-                if code != 220 {
-                    return Err(FtpSession::map_reply_error(code, &greeting, "FTP greeting"));
-                }
-                let mut raw_tcp = reader.into_inner();
-                if let Some(sink) = &self.transcript {
-                    sink.append(TranscriptDirection::Outgoing, "AUTH TLS");
-                }
-                run_with_cancel_and_timeout(cancel, io_timeout, async {
-                    raw_tcp.write_all(b"AUTH TLS\r\n").await?;
-                    raw_tcp.flush().await?;
-                    Ok(())
-                })
-                .await?;
-                let mut reader = BufReader::new(raw_tcp);
-                let (auth_code, auth_reply) =
-                    read_ftp_greeting(&mut reader, io_timeout, &self.transcript, cancel).await?;
-                if auth_code != 234 {
-                    return Err(RusmitError::tls_untrusted(format!(
-                        "AUTH TLS rejected ({auth_code}): {auth_reply}"
-                    )));
-                }
-                let raw_tcp = reader.into_inner();
-                let cfg = tls_config.clone().expect("tls config built");
-                let connector = TlsConnector::from(cfg);
-                let tls = run_with_cancel_and_timeout(cancel, connect_timeout, async {
-                    connector
-                        .connect(server_name.clone(), raw_tcp)
-                        .await
-                        .map_err(|e| {
-                            RusmitError::tls_untrusted(format!("FTPS explicit TLS failed: {e}"))
-                        })
-                })
-                .await?;
-                FtpStream::Tls(Box::new(tls))
-            }
-            _ => unreachable!(),
-        };
+        let stream = self
+            .establish_control_stream(creds.protocol, tcp, &server_name, &tls_config, cancel)
+            .await?;
 
         let mut sess = FtpSession {
             reader: BufReader::new(stream),
@@ -1180,101 +1299,8 @@ impl RemoteConnection for FtpConnection {
             transcript: self.transcript.clone(),
         };
 
-        // Implicit TLS greeting arrives inside the TLS stream
-        if creds.protocol == ProtocolKind::FtpImplicitTls {
-            let (code, greeting) = sess.read_reply_raw(cancel).await?;
-            if code != 220 {
-                return Err(FtpSession::map_reply_error(
-                    code,
-                    &greeting,
-                    "FTPS greeting",
-                ));
-            }
-        }
-
-        // Authenticate
-        let user = if creds.username.is_empty() {
-            "anonymous"
-        } else {
-            creds.username.as_str()
-        };
-        let (ucode, ureply) = sess.command(&format!("USER {user}"), cancel).await?;
-        match ucode {
-            230 => {}
-            331 => {
-                let pass = creds.password_or_token.as_deref().unwrap_or("");
-                let (pcode, preply) = sess.command(&format!("PASS {pass}"), cancel).await?;
-                if pcode != 230 {
-                    return Err(FtpSession::map_reply_error(pcode, &preply, "PASS failed"));
-                }
-            }
-            _ => return Err(FtpSession::map_reply_error(ucode, &ureply, "USER failed")),
-        }
-
-        if creds.protocol.uses_tls() {
-            let (pb_code, pb_reply) = sess.command("PBSZ 0", cancel).await?;
-            if pb_code != 200 {
-                return Err(RusmitError::tls_untrusted(format!(
-                    "PBSZ 0 failed ({pb_code}): {pb_reply}"
-                )));
-            }
-            let (pr_code, pr_reply) = sess.command("PROT P", cancel).await?;
-            if pr_code != 200 {
-                return Err(RusmitError::tls_untrusted(format!(
-                    "PROT P failed ({pr_code}): {pr_reply}"
-                )));
-            }
-            sess.prot_p = true;
-        }
-
-        if let Ok((211, feat_reply)) = sess.command("FEAT", cancel).await {
-            sess.caps = parse_feat_reply(&feat_reply);
-        }
-
-        if sess.caps.utf8 {
-            let _ = sess.command("OPTS UTF8 ON", cancel).await;
-        }
-
-        if let Ok((215, syst_reply)) = sess.command("SYST", cancel).await {
-            sess.syst = Some(syst_reply);
-        }
-
-        sess.dialect = self.dialect_override.unwrap_or_else(|| {
-            FtpListingParserRegistry::detect_dialect_from_syst(sess.syst.as_deref(), sess.caps.mlsd)
-        });
-        if let Ok(mut guard) = self.negotiated_dialect.write() {
-            *guard = Some(sess.dialect);
-        }
-
-        let (tcode, treply) = sess.command("TYPE I", cancel).await?;
-        if tcode != 200 {
-            return Err(FtpSession::map_reply_error(tcode, &treply, "TYPE I failed"));
-        }
-
-        if let Ok((257, pwd_reply)) = sess.command("PWD", cancel).await {
-            if let Some(dir_str) = parse_pwd_response(&pwd_reply) {
-                if let Ok(parsed) = VfsPath::parse(&dir_str) {
-                    sess.current_dir = parsed;
-                }
-            }
-        }
-
-        if let Some(init_path) = &creds.initial_path {
-            if !init_path.is_root() {
-                let (ccode, creply) = sess
-                    .command(&format!("CWD {}", init_path.as_str()), cancel)
-                    .await?;
-                if ccode != 250 {
-                    return Err(FtpSession::map_reply_error(
-                        ccode,
-                        &creply,
-                        "initial CWD failed",
-                    ));
-                }
-                sess.current_dir = init_path.clone();
-            }
-        }
-
+        self.authenticate_and_negotiate(&mut sess, creds, cancel)
+            .await?;
         *self.session.lock().await = Some(sess);
         Ok(())
     }
@@ -1577,6 +1603,187 @@ impl RemoteConnection for FtpConnection {
     }
 }
 
+async fn copy_ftp_data_to_sink(
+    sess: &mut FtpSession,
+    mut data_stream: FtpStream,
+    req: &TransferRequest,
+    sink: &mut (dyn AsyncWrite + Send + Unpin),
+    progress: Option<&ProgressCallback>,
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    let mut total_read = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    let timeout = sess.deadline_policy.io_timeout;
+
+    loop {
+        let read_res = run_with_cancel_and_timeout(cancel, timeout, async {
+            match data_stream.read(&mut buf).await {
+                Ok(n) => Ok(n),
+                Err(e)
+                    if matches!(data_stream, FtpStream::Tls(_))
+                        && e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    Ok(0)
+                }
+                Err(e) => Err(RusmitError::from(e)),
+            }
+        })
+        .await;
+
+        let n = match read_res {
+            Ok(n) => n,
+            Err(e) => {
+                drop(data_stream);
+                if e.kind == ErrorKind::Cancelled {
+                    sess.abort_transfer_and_drain().await;
+                }
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        sink.write_all(&buf[..n]).await?;
+        total_read += n as u64;
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: total_read,
+                total_bytes: req.total_size,
+                items_completed: 0,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+    }
+    sink.flush().await?;
+    Ok(total_read)
+}
+
+async fn copy_source_to_ftp_data(
+    sess: &mut FtpSession,
+    mut data_stream: FtpStream,
+    req: &TransferRequest,
+    source: &mut (dyn AsyncRead + Send + Unpin),
+    progress: Option<&ProgressCallback>,
+    cancel: &CancellationToken,
+) -> RusmitResult<(FtpStream, u64)> {
+    let mut total_written = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    let timeout = sess.deadline_policy.io_timeout;
+
+    loop {
+        if cancel.is_cancelled() {
+            drop(data_stream);
+            sess.abort_transfer_and_drain().await;
+            return Err(RusmitError::cancelled("FTP upload cancelled"));
+        }
+        let n = match run_with_cancel_and_timeout(cancel, timeout, async {
+            source.read(&mut buf).await.map_err(RusmitError::from)
+        })
+        .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                drop(data_stream);
+                if e.kind == ErrorKind::Cancelled {
+                    sess.abort_transfer_and_drain().await;
+                }
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = run_with_cancel_and_timeout(cancel, timeout, async {
+            data_stream
+                .write_all(&buf[..n])
+                .await
+                .map_err(RusmitError::from)
+        })
+        .await
+        {
+            drop(data_stream);
+            if e.kind == ErrorKind::Cancelled {
+                sess.abort_transfer_and_drain().await;
+            }
+            return Err(e);
+        }
+        total_written += n as u64;
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: total_written,
+                total_bytes: req.total_size,
+                items_completed: 0,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+    }
+
+    if let Err(e) = run_with_cancel_and_timeout(cancel, timeout, async {
+        data_stream.flush().await?;
+        data_stream.shutdown().await?;
+        Ok(())
+    })
+    .await
+    {
+        drop(data_stream);
+        if e.kind == ErrorKind::Cancelled {
+            sess.abort_transfer_and_drain().await;
+        }
+        return Err(e);
+    }
+    Ok((data_stream, total_written))
+}
+
+async fn finish_ftp_stor_reply(
+    sess: &mut FtpSession,
+    mut data_stream: FtpStream,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    let drain_fut = async {
+        if matches!(data_stream, FtpStream::Tls(_)) {
+            let mut drain = [0u8; 256];
+            let drain_tok = CancellationToken::new();
+            let _ = run_with_cancel_and_timeout(&drain_tok, Duration::from_millis(500), async {
+                loop {
+                    match data_stream.read(&mut drain).await {
+                        Ok(0) => break,
+                        Ok(_) => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(RusmitError::from(e)),
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        }
+    };
+
+    let (_, fin_res) = tokio::join!(drain_fut, sess.read_reply_raw(cancel));
+    drop(data_stream);
+
+    let (fin_code, fin_reply) = match fin_res {
+        Ok(r) => r,
+        Err(e) => {
+            if e.kind == ErrorKind::Cancelled {
+                sess.abort_transfer_and_drain().await;
+            }
+            return Err(e);
+        }
+    };
+    if fin_code != 226 && fin_code != 250 {
+        return Err(FtpSession::map_reply_error(
+            fin_code,
+            &fin_reply,
+            "STOR completion failed",
+        ));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl StreamingRemoteConnection for FtpConnection {
     async fn download_stream(
@@ -1598,12 +1805,8 @@ impl StreamingRemoteConnection for FtpConnection {
         if tc != 200 {
             return Err(FtpSession::map_reply_error(tc, &tr, "TYPE I failed"));
         }
-        let rest_opt = if req.byte_offset > 0 {
-            Some(req.byte_offset)
-        } else {
-            None
-        };
-        let mut data_stream = sess
+        let rest_opt = (req.byte_offset > 0).then_some(req.byte_offset);
+        let data_stream = sess
             .start_data_command(
                 &format!("RETR {}", req.remote_path.as_str()),
                 rest_opt,
@@ -1611,54 +1814,8 @@ impl StreamingRemoteConnection for FtpConnection {
             )
             .await?;
 
-        let mut total_read = 0u64;
-        let mut buf = [0u8; 64 * 1024];
-        let timeout = sess.deadline_policy.io_timeout;
-
-        loop {
-            let read_res = run_with_cancel_and_timeout(cancel, timeout, async {
-                match data_stream.read(&mut buf).await {
-                    Ok(n) => Ok(n),
-                    Err(e)
-                        if matches!(data_stream, FtpStream::Tls(_))
-                            && e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        Ok(0)
-                    }
-                    Err(e) => Err(RusmitError::from(e)),
-                }
-            })
-            .await;
-
-            let n = match read_res {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(data_stream);
-                    if e.kind == ErrorKind::Cancelled {
-                        sess.abort_transfer_and_drain().await;
-                    }
-                    return Err(e);
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            sink.write_all(&buf[..n]).await?;
-            total_read += n as u64;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: total_read,
-                    total_bytes: req.total_size,
-                    items_completed: 0,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-        }
-
-        sink.flush().await?;
-        drop(data_stream);
+        let total_read =
+            copy_ftp_data_to_sink(sess, data_stream, req, sink, progress, cancel).await?;
 
         let (fin_code, fin_reply) = match sess.read_reply_raw(cancel).await {
             Ok(r) => r,
@@ -1708,129 +1865,19 @@ impl StreamingRemoteConnection for FtpConnection {
         if tc != 200 {
             return Err(FtpSession::map_reply_error(tc, &tr, "TYPE I failed"));
         }
-        let (cmd, rest_opt) = if req.byte_offset > 0 {
-            if sess.caps.rest_stream {
-                (
-                    format!("STOR {}", req.remote_path.as_str()),
-                    Some(req.byte_offset),
-                )
-            } else {
-                (format!("APPE {}", req.remote_path.as_str()), None)
-            }
+        let (cmd, rest_opt) = if req.byte_offset > 0 && !sess.caps.rest_stream {
+            (format!("APPE {}", req.remote_path.as_str()), None)
         } else {
-            (format!("STOR {}", req.remote_path.as_str()), None)
+            (
+                format!("STOR {}", req.remote_path.as_str()),
+                (req.byte_offset > 0).then_some(req.byte_offset),
+            )
         };
-        let mut data_stream = sess.start_data_command(&cmd, rest_opt, cancel).await?;
+        let data_stream = sess.start_data_command(&cmd, rest_opt, cancel).await?;
+        let (data_stream, total_written) =
+            copy_source_to_ftp_data(sess, data_stream, req, source, progress, cancel).await?;
+        finish_ftp_stor_reply(sess, data_stream, cancel).await?;
 
-        let mut total_written = 0u64;
-        let mut buf = [0u8; 64 * 1024];
-        let timeout = sess.deadline_policy.io_timeout;
-
-        loop {
-            if cancel.is_cancelled() {
-                drop(data_stream);
-                sess.abort_transfer_and_drain().await;
-                return Err(RusmitError::cancelled("FTP upload cancelled"));
-            }
-            let n = match run_with_cancel_and_timeout(cancel, timeout, async {
-                source.read(&mut buf).await.map_err(RusmitError::from)
-            })
-            .await
-            {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(data_stream);
-                    if e.kind == ErrorKind::Cancelled {
-                        sess.abort_transfer_and_drain().await;
-                    }
-                    return Err(e);
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            if let Err(e) = run_with_cancel_and_timeout(cancel, timeout, async {
-                data_stream
-                    .write_all(&buf[..n])
-                    .await
-                    .map_err(RusmitError::from)
-            })
-            .await
-            {
-                drop(data_stream);
-                if e.kind == ErrorKind::Cancelled {
-                    sess.abort_transfer_and_drain().await;
-                }
-                return Err(e);
-            }
-            total_written += n as u64;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: total_written,
-                    total_bytes: req.total_size,
-                    items_completed: 0,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-        }
-
-        if let Err(e) = run_with_cancel_and_timeout(cancel, timeout, async {
-            data_stream.flush().await?;
-            data_stream.shutdown().await?;
-            Ok(())
-        })
-        .await
-        {
-            drop(data_stream);
-            if e.kind == ErrorKind::Cancelled {
-                sess.abort_transfer_and_drain().await;
-            }
-            return Err(e);
-        }
-
-        // Drain TLS post-handshake records (e.g. TLS 1.3 NewSessionTicket + close_notify)
-        // concurrently with reading the 226 completion reply so session tickets are replenished.
-        let drain_fut = async {
-            if matches!(data_stream, FtpStream::Tls(_)) {
-                let mut drain = [0u8; 256];
-                let drain_tok = CancellationToken::new();
-                let _ =
-                    run_with_cancel_and_timeout(&drain_tok, Duration::from_millis(500), async {
-                        loop {
-                            match data_stream.read(&mut drain).await {
-                                Ok(0) => break,
-                                Ok(_) => continue,
-                                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                                Err(e) => return Err(RusmitError::from(e)),
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await;
-            }
-        };
-
-        let (_, fin_res) = tokio::join!(drain_fut, sess.read_reply_raw(cancel));
-        drop(data_stream);
-
-        let (fin_code, fin_reply) = match fin_res {
-            Ok(r) => r,
-            Err(e) => {
-                if e.kind == ErrorKind::Cancelled {
-                    sess.abort_transfer_and_drain().await;
-                }
-                return Err(e);
-            }
-        };
-        if fin_code != 226 && fin_code != 250 {
-            return Err(FtpSession::map_reply_error(
-                fin_code,
-                &fin_reply,
-                "STOR completion failed",
-            ));
-        }
         if let Some(cb) = progress {
             cb(ProgressSnapshot {
                 bytes_transferred: total_written,
@@ -1914,19 +1961,132 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn parses_pasv_and_epsv_endpoints() {
-        let pasv = parse_pasv_response("227 Entering Passive Mode (127,0,0,1,82,108).")
-            .expect("valid PASV");
-        assert_eq!(pasv.host, "127.0.0.1");
-        assert_eq!(pasv.port, 21100);
+    fn pasv_epsv_port_command_and_reply_error_matrix() {
+        let pasv = parse_pasv_response("227 Entering Passive Mode (127,0,0,1,82,108).").unwrap();
+        assert_eq!((pasv.host.as_str(), pasv.port), ("127.0.0.1", 21100));
+        for bad_pasv in [
+            "227 none",
+            "227 (1,2,3,4,5)",
+            "227 (1,2,3,4,5,999)",
+            "227 (1,2",
+        ] {
+            assert_eq!(
+                parse_pasv_response(bad_pasv).unwrap_err().kind,
+                ErrorKind::MalformedResponse
+            );
+        }
 
         let epsv = parse_epsv_response(
             "229 Entering Extended Passive Mode (|||21105|)",
             "127.0.0.1",
         )
-        .expect("valid EPSV");
-        assert_eq!(epsv.host, "127.0.0.1");
-        assert_eq!(epsv.port, 21105);
+        .unwrap();
+        assert_eq!((epsv.host.as_str(), epsv.port), ("127.0.0.1", 21105));
+        for bad_epsv in ["229 none", "229 (||80|)", "229 (|||abc|)", "229 (|||1"] {
+            assert_eq!(
+                parse_epsv_response(bad_epsv, "h").unwrap_err().kind,
+                ErrorKind::MalformedResponse
+            );
+        }
+
+        assert_eq!(
+            format_port_command("192.0.2.10", 21100).unwrap(),
+            "PORT 192,0,2,10,82,108"
+        );
+        assert_eq!(
+            format_port_command("localhost", 258).unwrap(),
+            "PORT 127,0,0,1,1,2"
+        );
+        assert_eq!(
+            format_port_command("::1", 21).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let reply_matrix = [
+            (530, "Login incorrect", ErrorKind::AuthenticationFailed),
+            (534, "Policy requires SSL", ErrorKind::TlsUntrusted),
+            (552, "Exceeded storage allocation", ErrorKind::QuotaExceeded),
+            (553, "File name not allowed", ErrorKind::InvalidPath),
+            (425, "Can't open data connection", ErrorKind::NetworkIo),
+            (550, "Permission denied", ErrorKind::PermissionDenied),
+            (550, "File already exists", ErrorKind::AlreadyExists),
+            (550, "No such file", ErrorKind::NotFound),
+            (
+                502,
+                "Command not implemented",
+                ErrorKind::UnsupportedOperation,
+            ),
+        ];
+        for (code, msg, expected) in reply_matrix {
+            assert_eq!(FtpSession::map_reply_error(code, msg, "ctx").kind, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn ftp_builders_set_transcript_and_negotiated_dialect_on_mock_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut reader = BufReader::new(sock);
+            let _ = reader
+                .get_mut()
+                .write_all(b"220-Welcome\r\n220 Ready\r\n")
+                .await;
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let cmd = line.trim();
+                let resp = if cmd.starts_with("USER") {
+                    "331 Password required\r\n"
+                } else if cmd.starts_with("PASS") {
+                    "230 Logged in\r\n"
+                } else if cmd == "FEAT" {
+                    "211-Features:\r\n UTF8\r\n SIZE\r\n MDTM\r\n211 End\r\n"
+                } else if cmd == "OPTS UTF8 ON" || cmd == "TYPE I" || cmd == "NOOP" {
+                    "200 OK\r\n"
+                } else if cmd == "SYST" {
+                    "215 Windows_NT\r\n"
+                } else if cmd == "PWD" {
+                    "257 \"/data\" is current\r\n"
+                } else if cmd == "QUIT" {
+                    let _ = reader.get_mut().write_all(b"221 Bye\r\n").await;
+                    break;
+                } else {
+                    "250 OK\r\n"
+                };
+                let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                line.clear();
+            }
+        });
+
+        let mut conn = FtpConnection::default().with_dialect_override(None);
+        assert_eq!(conn.negotiated_dialect(), None);
+        let sink = TranscriptSink::new("ftp-ut", 32);
+        conn.set_transcript(Some(sink.clone()));
+        assert!(conn.transcript().is_some());
+        assert!(format!("{conn:?}").contains("FtpConnection"));
+
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::Ftp,
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "ftpuser".to_string(),
+            password_or_token: Some("ftppass".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::default(),
+        };
+        conn.connect(&creds, &cancel)
+            .await
+            .expect("mock ftp connect");
+        assert_eq!(conn.negotiated_dialect(), Some(FtpDialect::Nt));
+        assert_eq!(conn.pwd(&cancel).await.unwrap().as_str(), "/data");
+        conn.keep_alive(&cancel).await.unwrap();
+        assert!(!sink.snapshot().is_empty());
+        conn.disconnect().await.unwrap();
+        srv.abort();
     }
 
     #[test]

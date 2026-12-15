@@ -141,8 +141,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ChecksumWriter<W> {
     ) -> Poll<std::io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = res {
-            if n > 0 {
-                self.stream.update(&buf[..n]);
+            let slice = &buf[..n];
+            if !slice.is_empty() {
+                self.stream.update(slice);
             }
         }
         res
@@ -180,51 +181,88 @@ pub async fn hash_async_reader<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusmit_core::ErrorKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn streaming_sha256_matches_known_vector() {
-        let mut stream = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-        stream.update(b"abc");
-        assert_eq!(stream.bytes_hashed(), 3);
-        assert_eq!(
-            stream.finalize_hex(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn streaming_md5_matches_known_vector() {
-        let mut stream = ChecksumStream::new(ChecksumAlgorithm::Md5);
-        stream.update(b"abc");
-        assert_eq!(stream.bytes_hashed(), 3);
-        assert_eq!(stream.finalize_hex(), "900150983cd24fb0d6963f7d28e17f72");
-    }
-
     #[tokio::test]
-    async fn checksum_reader_and_writer_proxy_streams() {
-        let payload = b"rusmit streaming checksum verification";
-        let mut reader = ChecksumReader::new(&payload[..], ChecksumAlgorithm::Sha256);
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).await.expect("read succeeds");
-        assert_eq!(out, payload);
-        assert_eq!(reader.bytes_hashed(), payload.len() as u64);
-        let (_, read_sha) = reader.into_inner();
+    async fn checksum_stream_reader_writer_and_async_hash_matrix() {
+        let empty_md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let abc_md5 = "900150983cd24fb0d6963f7d28e17f72";
+        let abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-        let sink = Vec::<u8>::new();
-        let mut writer = ChecksumWriter::new(sink, ChecksumAlgorithm::Sha256);
-        writer.write_all(payload).await.expect("write succeeds");
-        writer.flush().await.expect("flush succeeds");
-        let (written, write_sha) = writer.into_inner();
-        assert_eq!(written, payload);
-        assert_eq!(read_sha, write_sha);
+        let boundary = vec![0x5Au8; 64 * 1024];
+        let over_boundary = vec![0xA5u8; 64 * 1024 + 19];
 
-        let mut md5_reader = ChecksumReader::new(&payload[..], ChecksumAlgorithm::Md5);
-        let mut discard = Vec::new();
-        md5_reader
-            .read_to_end(&mut discard)
+        let payloads: Vec<(&[u8], Option<&str>, Option<&str>)> = vec![
+            (b"", Some(empty_md5), Some(empty_sha)),
+            (b"abc", Some(abc_md5), Some(abc_sha)),
+            (&boundary, None, None),
+            (&over_boundary, None, None),
+        ];
+
+        let cancel = CancellationToken::new();
+        let mut checked = 0usize;
+        for (data, known_md5, known_sha) in &payloads {
+            for alg in [ChecksumAlgorithm::Md5, ChecksumAlgorithm::Sha256] {
+                let mut stream = ChecksumStream::new(alg);
+                assert_eq!(stream.algorithm(), alg);
+                for chunk in data.chunks(4097) {
+                    stream.update(chunk);
+                }
+                assert_eq!(stream.bytes_hashed(), data.len() as u64);
+                let direct_hex = stream.finalize_hex();
+
+                let mut rdr = ChecksumReader::new(*data, alg);
+                assert_eq!(rdr.algorithm(), alg);
+                let mut read_out = Vec::new();
+                rdr.read_to_end(&mut read_out).await.expect("reader");
+                assert_eq!(read_out, *data);
+                assert_eq!(rdr.bytes_hashed(), data.len() as u64);
+                let (_, rdr_hex) = rdr.into_inner();
+                assert_eq!(rdr_hex, direct_hex);
+
+                let mut rdr2 = ChecksumReader::new(*data, alg);
+                let mut sink_tmp = Vec::new();
+                rdr2.read_to_end(&mut sink_tmp).await.expect("reader2");
+                assert_eq!(rdr2.finalize_hex(), direct_hex);
+
+                let mut wr = ChecksumWriter::new(Vec::<u8>::new(), alg);
+                assert_eq!(wr.algorithm(), alg);
+                wr.write_all(data).await.expect("write");
+                wr.flush().await.expect("flush");
+                wr.shutdown().await.expect("shutdown");
+                assert_eq!(wr.bytes_hashed(), data.len() as u64);
+                let (written, wr_hex) = wr.into_inner();
+                assert_eq!(written, *data);
+                assert_eq!(wr_hex, direct_hex);
+
+                let mut wr2 = ChecksumWriter::new(Vec::<u8>::new(), alg);
+                wr2.write_all(data).await.expect("write2");
+                assert_eq!(wr2.finalize_hex(), direct_hex);
+
+                let mut cursor = *data;
+                let async_hex = hash_async_reader(&mut cursor, alg, &cancel)
+                    .await
+                    .expect("hash");
+                assert_eq!(async_hex, direct_hex);
+
+                match (alg, known_md5, known_sha) {
+                    (ChecksumAlgorithm::Md5, Some(exp), _) => assert_eq!(direct_hex, *exp),
+                    (ChecksumAlgorithm::Sha256, _, Some(exp)) => assert_eq!(direct_hex, *exp),
+                    _ => {}
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, payloads.len());
+
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let mut slice = &b"cancelled payload"[..];
+        let err = hash_async_reader(&mut slice, ChecksumAlgorithm::Sha256, &pre_cancel)
             .await
-            .expect("md5 read succeeds");
-        assert_ne!(md5_reader.finalize_hex(), write_sha);
+            .expect_err("cancelled hash_async_reader must fail");
+        assert_eq!(err.kind, ErrorKind::Cancelled);
     }
 }

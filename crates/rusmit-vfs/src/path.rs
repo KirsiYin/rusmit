@@ -98,25 +98,111 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn normalizes_and_rejects_traversal_and_nul() {
-        let p = VfsPath::parse("/a//b/./c/../d/").expect("valid path");
-        assert_eq!(p.as_str(), "/a/b/d");
-        assert_eq!(p.file_name(), Some("d"));
-        assert_eq!(
-            p.parent().map(|x| x.as_str().to_string()),
-            Some("/a/b".to_string())
-        );
+    fn vfs_path_parse_segments_parent_join_and_invalid_matrix() {
+        let root = VfsPath::root();
+        assert!(root.is_root());
+        assert_eq!(root.as_str(), "/");
+        assert_eq!(root.to_string(), "/");
+        assert!(root.segments().is_empty());
+        assert_eq!(root.file_name(), None);
+        assert_eq!(root.parent(), None);
 
-        // Parent traversal never escapes root
-        let clamped = VfsPath::parse("/../../../etc/passwd").expect("clamps at root");
-        assert_eq!(clamped.as_str(), "/etc/passwd");
-        let root_clamped = VfsPath::parse("/../../..").expect("clamps to root");
-        assert_eq!(root_clamped, VfsPath::root());
+        struct PathCase<'a> {
+            raw: &'a str,
+            exp_str: &'a str,
+            exp_segs: &'a [&'a str],
+            exp_name: Option<&'a str>,
+            exp_parent: Option<&'a str>,
+        }
+        let valid_cases = [
+            PathCase {
+                raw: "",
+                exp_str: "/",
+                exp_segs: &[],
+                exp_name: None,
+                exp_parent: None,
+            },
+            PathCase {
+                raw: "///./../../",
+                exp_str: "/",
+                exp_segs: &[],
+                exp_name: None,
+                exp_parent: None,
+            },
+            PathCase {
+                raw: "relative/file.txt",
+                exp_str: "/relative/file.txt",
+                exp_segs: &["relative", "file.txt"],
+                exp_name: Some("file.txt"),
+                exp_parent: Some("/relative"),
+            },
+            PathCase {
+                raw: "/a//b/./c/../d/",
+                exp_str: "/a/b/d",
+                exp_segs: &["a", "b", "d"],
+                exp_name: Some("d"),
+                exp_parent: Some("/a/b"),
+            },
+            PathCase {
+                raw: "win\\dir\\item.bin",
+                exp_str: "/win/dir/item.bin",
+                exp_segs: &["win", "dir", "item.bin"],
+                exp_name: Some("item.bin"),
+                exp_parent: Some("/win/dir"),
+            },
+            PathCase {
+                raw: "/../../../etc/hosts",
+                exp_str: "/etc/hosts",
+                exp_segs: &["etc", "hosts"],
+                exp_name: Some("hosts"),
+                exp_parent: Some("/etc"),
+            },
+            PathCase {
+                raw: "/single",
+                exp_str: "/single",
+                exp_segs: &["single"],
+                exp_name: Some("single"),
+                exp_parent: Some("/"),
+            },
+        ];
 
-        // NUL and control characters fail closed
-        let nul_err = VfsPath::parse("/a\0b").expect_err("NUL must be rejected");
-        assert_eq!(nul_err.kind, ErrorKind::InvalidPath);
-        let ctrl_err = VfsPath::parse("/a\nb").expect_err("control char must be rejected");
-        assert_eq!(ctrl_err.kind, ErrorKind::InvalidPath);
+        let mut checked = 0usize;
+        for c in &valid_cases {
+            let p = VfsPath::parse(c.raw).expect("valid vfs path");
+            assert_eq!(p.as_str(), c.exp_str);
+            assert_eq!(p.to_string(), c.exp_str);
+            assert_eq!(p.is_root(), c.exp_str == "/");
+            assert_eq!(p.segments(), c.exp_segs);
+            assert_eq!(p.file_name(), c.exp_name);
+            assert_eq!(p.parent().as_ref().map(VfsPath::as_str), c.exp_parent);
+            checked += 1;
+        }
+        assert_eq!(checked, valid_cases.len());
+
+        // Join from root and non-root including traversal normalization
+        let from_root = root.join("var/log/app.log").expect("join root");
+        assert_eq!(from_root.as_str(), "/var/log/app.log");
+        assert_eq!(from_root.segments(), vec!["var", "log", "app.log"]);
+
+        let sibling = from_root
+            .parent()
+            .unwrap()
+            .join("../tmp/run.pid")
+            .expect("join rel");
+        assert_eq!(sibling.as_str(), "/var/tmp/run.pid");
+
+        // Invalid NUL and control characters rejected in both parse() and join()
+        for bad in ["/a\0b", "/a\nb", "/a\rb", "/a\x07b"] {
+            assert_eq!(
+                VfsPath::parse(bad)
+                    .expect_err("parse rejects ctrl/nul")
+                    .kind,
+                ErrorKind::InvalidPath
+            );
+            assert_eq!(
+                from_root.join(bad).expect_err("join rejects ctrl/nul").kind,
+                ErrorKind::InvalidPath
+            );
+        }
     }
 }

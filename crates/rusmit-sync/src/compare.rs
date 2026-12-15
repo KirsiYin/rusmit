@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use rand::RngCore;
 use rusmit_core::{
     CancellationToken, ErrorKind, RusmitError, RusmitResult, SkipDecision, SkipPredicate, SkipRule,
 };
@@ -427,11 +426,9 @@ impl FolderSyncEngine {
             return Err(RusmitError::cancelled("folder sync cancelled"));
         }
 
-        let mut effective_options = options.clone();
         let mut src_nodes = collect_endpoint_tree(source, options.follow_symlinks, cancel).await?;
         let mut dst_nodes =
             collect_endpoint_tree(destination, options.follow_symlinks, cancel).await?;
-
         let src_root = source.root_vfs_path()?;
         let dst_root = destination.root_vfs_path()?;
 
@@ -440,48 +437,26 @@ impl FolderSyncEngine {
             populate_missing_checksums(destination, &mut dst_nodes, cancel).await?;
         }
 
-        if options.auto_detect_offset
-            && options.criterion == ComparisonCriterion::ModTime
-            && detect_common_file_time_offset(
-                &src_nodes,
-                &dst_nodes,
-                Some(&src_root),
-                Some(&dst_root),
-            )
-            .is_none()
-        {
-            if let Some(probe_offset) =
-                detect_offset_from_endpoints(source, destination, cancel).await?
-            {
-                effective_options.time_offset_secs = probe_offset;
-                effective_options.auto_detect_offset = false;
-            }
-        }
+        let effective_options = resolve_effective_sync_options(
+            options,
+            &src_nodes,
+            &dst_nodes,
+            (&src_root, &dst_root),
+            (source, destination),
+            cancel,
+        )
+        .await?;
 
         if effective_options.direction == SyncDirection::Bidirectional {
-            let bi_opts = BidirectionalSyncOptions {
-                base: effective_options.clone(),
-                conflict_policy: self.effective_bidirectional_conflict_policy(),
-                baseline: None,
-                delete_propagates: effective_options.delete_orphaned,
-                modtime_tolerance_secs: self.modtime_tolerance_secs,
-            };
-            let bi_plan = self
-                .plan_bidirectional_with_roots(
-                    &src_nodes,
-                    &dst_nodes,
-                    Some(&src_root),
-                    Some(&dst_root),
-                    &bi_opts,
+            return self
+                .sync_bidirectional_endpoints(
+                    (&src_nodes, &dst_nodes),
+                    (&src_root, &dst_root),
+                    (source, destination),
+                    &effective_options,
                     cancel,
                 )
-                .await?;
-            let bi_report = self
-                .execute_bidirectional(&bi_plan, &bi_opts, source, destination, cancel)
-                .await?;
-            let plan = bidirectional_plan_to_sync_plan(&bi_plan, Some(&src_root));
-            let report = bidirectional_report_to_sync_report(bi_report);
-            return Ok((plan, report));
+                .await;
         }
 
         let plan = self
@@ -494,11 +469,42 @@ impl FolderSyncEngine {
                 cancel,
             )
             .await?;
-
         let report = self
             .execute_with_endpoints(&plan, &effective_options, source, destination, cancel)
             .await?;
+        Ok((plan, report))
+    }
 
+    async fn sync_bidirectional_endpoints(
+        &self,
+        trees: (&[VfsNode], &[VfsNode]),
+        roots: (&VfsPath, &VfsPath),
+        endpoints: (&SyncEndpoint, &SyncEndpoint),
+        effective_options: &SyncOptions,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(SyncPlan, SyncReport)> {
+        let bi_opts = BidirectionalSyncOptions {
+            base: effective_options.clone(),
+            conflict_policy: self.effective_bidirectional_conflict_policy(),
+            baseline: None,
+            delete_propagates: effective_options.delete_orphaned,
+            modtime_tolerance_secs: self.modtime_tolerance_secs,
+        };
+        let bi_plan = self
+            .plan_bidirectional_with_roots(
+                trees.0,
+                trees.1,
+                Some(roots.0),
+                Some(roots.1),
+                &bi_opts,
+                cancel,
+            )
+            .await?;
+        let bi_report = self
+            .execute_bidirectional(&bi_plan, &bi_opts, endpoints.0, endpoints.1, cancel)
+            .await?;
+        let plan = bidirectional_plan_to_sync_plan(&bi_plan, Some(roots.0));
+        let report = bidirectional_report_to_sync_report(bi_report);
         Ok((plan, report))
     }
 
@@ -537,10 +543,8 @@ impl FolderSyncEngine {
 
         let predicate = SkipPredicate::compile(&options.skip_rules)?;
         let effective_dst_root = dest_root.cloned().unwrap_or_else(VfsPath::root);
-
         let src_index = build_relative_index(source_nodes, source_root)?;
         let dst_index = build_relative_index(dest_nodes, dest_root)?;
-
         let effective_offset = if options.auto_detect_offset {
             detect_common_file_time_offset(source_nodes, dest_nodes, source_root, dest_root)
                 .unwrap_or(options.time_offset_secs)
@@ -549,104 +553,94 @@ impl FolderSyncEngine {
         };
 
         let mut actions = Vec::new();
-        let mut skipped_folder_prefixes: Vec<String> = Vec::new();
-
+        let mut skipped_prefixes: Vec<String> = Vec::new();
         for (rel, src_node) in &src_index {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("sync plan cancelled"));
             }
-
-            if is_under_any_prefix(rel, &skipped_folder_prefixes) {
-                actions.push(SyncAction::Skip {
-                    path: src_node.path.clone(),
-                    reason: "parent directory matched skip rule".to_string(),
-                });
-                continue;
-            }
-
-            if predicate.matches(&src_node.name, rel, src_node.size_bytes) == SkipDecision::Skip {
-                if src_node.kind.is_folder_like() {
-                    skipped_folder_prefixes.push(format!("{rel}/"));
-                }
-                actions.push(SyncAction::Skip {
-                    path: src_node.path.clone(),
-                    reason: "matched skip rule".to_string(),
-                });
-                continue;
-            }
-
-            if src_node.kind.is_folder_like() {
-                continue;
-            }
-
-            if src_node.kind == NodeKind::Alias && !options.follow_symlinks {
-                actions.push(SyncAction::Skip {
-                    path: src_node.path.clone(),
-                    reason: "symlink skipped (follow_symlinks=false)".to_string(),
-                });
-                continue;
-            }
-
-            if let Some(cutoff) = options.modified_since {
-                if src_node.modified_at.is_some_and(|m| m < cutoff) {
-                    actions.push(SyncAction::Skip {
-                        path: src_node.path.clone(),
-                        reason: "older than modified_since cutoff".to_string(),
-                    });
-                    continue;
-                }
-            }
-
-            let dst_opt = dst_index.get(rel);
-            let should_transfer = match dst_opt {
-                None => true,
-                Some(dst_node) => nodes_require_transfer(
-                    src_node,
-                    dst_node,
-                    options.criterion,
-                    effective_offset,
-                    self.modtime_tolerance_secs,
-                ),
-            };
-
-            if should_transfer {
-                let dest_path = effective_dst_root.join(rel)?;
-                actions.push(SyncAction::Transfer {
-                    source: src_node.path.clone(),
-                    destination: dest_path,
-                    size_bytes: src_node.size_bytes,
-                });
+            if let Some(act) = self.plan_unidirectional_source_item(
+                rel,
+                src_node,
+                dst_index.get(rel).copied(),
+                (&effective_dst_root, options, &predicate, effective_offset),
+                &mut skipped_prefixes,
+            )? {
+                actions.push(act);
             }
         }
 
         if options.delete_orphaned {
-            let mut orphan_targets: Vec<(String, VfsPath)> = Vec::new();
-            for (rel, dst_node) in &dst_index {
-                if cancel.is_cancelled() {
-                    return Err(RusmitError::cancelled("sync plan cancelled"));
-                }
-                if src_index.contains_key(rel) {
-                    continue;
-                }
-                if predicate.matches(&dst_node.name, rel, dst_node.size_bytes) == SkipDecision::Skip
-                    || is_under_any_prefix(rel, &skipped_folder_prefixes)
-                {
-                    continue;
-                }
-                orphan_targets.push((rel.clone(), dst_node.path.clone()));
-            }
-            // Delete deepest paths first so child files precede parent folders.
-            orphan_targets.sort_by(|a, b| {
-                let da = a.0.matches('/').count();
-                let db = b.0.matches('/').count();
-                db.cmp(&da).then_with(|| b.0.cmp(&a.0))
-            });
-            for (_, target) in orphan_targets {
-                actions.push(SyncAction::DeleteOrphan { target });
-            }
+            collect_sorted_orphan_actions(
+                &src_index,
+                &dst_index,
+                &predicate,
+                &skipped_prefixes,
+                &mut actions,
+                cancel,
+            )?;
         }
-
         Ok(SyncPlan { actions })
+    }
+
+    fn plan_unidirectional_source_item(
+        &self,
+        rel: &str,
+        src_node: &VfsNode,
+        dst_opt: Option<&VfsNode>,
+        ctx: (&VfsPath, &SyncOptions, &SkipPredicate, i64),
+        skipped_prefixes: &mut Vec<String>,
+    ) -> RusmitResult<Option<SyncAction>> {
+        let (effective_dst_root, options, predicate, effective_offset) = ctx;
+        if is_under_any_prefix(rel, skipped_prefixes) {
+            return Ok(Some(SyncAction::Skip {
+                path: src_node.path.clone(),
+                reason: "parent directory matched skip rule".to_string(),
+            }));
+        }
+        if predicate.matches(&src_node.name, rel, src_node.size_bytes) == SkipDecision::Skip {
+            if src_node.kind.is_folder_like() {
+                skipped_prefixes.push(format!("{rel}/"));
+            }
+            return Ok(Some(SyncAction::Skip {
+                path: src_node.path.clone(),
+                reason: "matched skip rule".to_string(),
+            }));
+        }
+        if src_node.kind.is_folder_like() {
+            return Ok(None);
+        }
+        if src_node.kind == NodeKind::Alias && !options.follow_symlinks {
+            return Ok(Some(SyncAction::Skip {
+                path: src_node.path.clone(),
+                reason: "symlink skipped (follow_symlinks=false)".to_string(),
+            }));
+        }
+        if options
+            .modified_since
+            .is_some_and(|cutoff| src_node.modified_at.is_some_and(|m| m < cutoff))
+        {
+            return Ok(Some(SyncAction::Skip {
+                path: src_node.path.clone(),
+                reason: "older than modified_since cutoff".to_string(),
+            }));
+        }
+        let should_transfer = dst_opt.is_none_or(|dst_node| {
+            nodes_require_transfer(
+                src_node,
+                dst_node,
+                options.criterion,
+                effective_offset,
+                self.modtime_tolerance_secs,
+            )
+        });
+        if !should_transfer {
+            return Ok(None);
+        }
+        Ok(Some(SyncAction::Transfer {
+            source: src_node.path.clone(),
+            destination: effective_dst_root.join(rel)?,
+            size_bytes: src_node.size_bytes,
+        }))
     }
 
     pub async fn execute_with_endpoints(
@@ -672,7 +666,6 @@ impl FolderSyncEngine {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("sync execute cancelled"));
         }
-
         if options.dry_run {
             return Ok(dry_run_report(plan));
         }
@@ -686,70 +679,72 @@ impl FolderSyncEngine {
                 return Err(RusmitError::cancelled("sync execute cancelled"));
             }
             match action {
-                SyncAction::Skip { .. } => {
-                    report.skipped_count += 1;
-                }
+                SyncAction::Skip { .. } => report.skipped_count += 1,
                 SyncAction::Transfer {
                     source: src_path,
                     destination: dst_path,
                     ..
                 } => {
-                    let is_reversed = options.direction == SyncDirection::Bidirectional
-                        && path_has_root_prefix(src_path, &dst_root)
-                        && path_has_root_prefix(dst_path, &src_root);
-                    let (eff_src_ep, eff_src_root, eff_dst_ep, eff_dst_root) = if is_reversed {
-                        (destination, &dst_root, source, &src_root)
-                    } else {
-                        (source, &src_root, destination, &dst_root)
-                    };
-                    let resolved_src = resolve_endpoint_path(src_path, eff_src_root)?;
-                    let resolved_dst = resolve_endpoint_path(dst_path, eff_dst_root)?;
-                    match self
-                        .transfer_one(eff_src_ep, &resolved_src, eff_dst_ep, &resolved_dst, cancel)
-                        .await
-                    {
-                        Ok(TransferOutcome::Transferred(bytes)) => {
-                            report.transferred_count += 1;
-                            report.bytes_transferred += bytes;
-                        }
-                        Ok(TransferOutcome::Skipped) => {
-                            report.skipped_count += 1;
-                        }
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => {
-                            report.errors.push(format!(
-                                "transfer {} -> {}: {err}",
-                                resolved_src, resolved_dst
-                            ));
-                        }
-                    }
+                    self.execute_sync_transfer_action(
+                        (src_path, dst_path),
+                        options.direction,
+                        (source, &src_root),
+                        (destination, &dst_root),
+                        &mut report,
+                        cancel,
+                    )
+                    .await?;
                 }
                 SyncAction::DeleteOrphan { target } => {
-                    let delete_on_source = options.direction == SyncDirection::Bidirectional
-                        && path_has_root_prefix(target, &src_root)
-                        && !path_has_root_prefix(target, &dst_root);
-                    let (del_ep, del_root) = if delete_on_source {
-                        (source, &src_root)
-                    } else {
-                        (destination, &dst_root)
-                    };
-                    let resolved_target = resolve_endpoint_path(target, del_root)?;
-                    match delete_endpoint_path(del_ep, &resolved_target, cancel).await {
-                        Ok(()) => {
-                            report.deleted_count += 1;
-                        }
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => {
-                            report
-                                .errors
-                                .push(format!("delete orphan {}: {err}", resolved_target));
-                        }
-                    }
+                    execute_sync_delete_action(
+                        target,
+                        options.direction,
+                        (source, &src_root),
+                        (destination, &dst_root),
+                        &mut report,
+                        cancel,
+                    )
+                    .await?;
                 }
             }
         }
-
         Ok(report)
+    }
+
+    async fn execute_sync_transfer_action(
+        &self,
+        paths: (&VfsPath, &VfsPath),
+        direction: SyncDirection,
+        src_ep: (&SyncEndpoint, &VfsPath),
+        dst_ep: (&SyncEndpoint, &VfsPath),
+        report: &mut SyncReport,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let is_reversed = direction == SyncDirection::Bidirectional
+            && path_has_root_prefix(paths.0, dst_ep.1)
+            && path_has_root_prefix(paths.1, src_ep.1);
+        let (eff_src, eff_dst) = if is_reversed {
+            (dst_ep, src_ep)
+        } else {
+            (src_ep, dst_ep)
+        };
+        let resolved_src = resolve_endpoint_path(paths.0, eff_src.1)?;
+        let resolved_dst = resolve_endpoint_path(paths.1, eff_dst.1)?;
+        match self
+            .transfer_one(eff_src.0, &resolved_src, eff_dst.0, &resolved_dst, cancel)
+            .await
+        {
+            Ok(TransferOutcome::Transferred(bytes)) => {
+                report.transferred_count += 1;
+                report.bytes_transferred += bytes;
+            }
+            Ok(TransferOutcome::Skipped) => report.skipped_count += 1,
+            Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
+            Err(err) => report
+                .errors
+                .push(format!("transfer {resolved_src} -> {resolved_dst}: {err}")),
+        }
+        Ok(())
     }
 
     pub async fn plan_bidirectional(
@@ -775,14 +770,11 @@ impl FolderSyncEngine {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("bidirectional plan cancelled"));
         }
-
         let predicate = SkipPredicate::compile(&options.base.skip_rules)?;
         let eff_left_root = left_root.cloned().unwrap_or_else(VfsPath::root);
         let eff_right_root = right_root.cloned().unwrap_or_else(VfsPath::root);
-
         let left_index = build_relative_index(left_nodes, left_root)?;
         let right_index = build_relative_index(right_nodes, right_root)?;
-
         let effective_offset = if options.base.auto_detect_offset {
             detect_common_file_time_offset(left_nodes, right_nodes, left_root, right_root)
                 .unwrap_or(options.base.time_offset_secs)
@@ -790,347 +782,35 @@ impl FolderSyncEngine {
             options.base.time_offset_secs
         };
 
-        let mut all_rels = BTreeSet::new();
-        for k in left_index.keys() {
-            all_rels.insert(k.clone());
-        }
-        for k in right_index.keys() {
-            all_rels.insert(k.clone());
-        }
+        let mut all_rels: BTreeSet<String> = left_index.keys().cloned().collect();
+        all_rels.extend(right_index.keys().cloned());
 
-        let mut existing_left_names_by_dir: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-        let mut existing_right_names_by_dir: BTreeMap<String, HashSet<String>> = BTreeMap::new();
-        for (rel, node) in &left_index {
-            let parent = parent_rel(rel);
-            existing_left_names_by_dir
-                .entry(parent)
-                .or_default()
-                .insert(node.name.clone());
-        }
-        for (rel, node) in &right_index {
-            let parent = parent_rel(rel);
-            existing_right_names_by_dir
-                .entry(parent)
-                .or_default()
-                .insert(node.name.clone());
-        }
+        let mut state = BiPlanMutableState {
+            left_names_by_dir: build_names_by_dir(&left_index),
+            right_names_by_dir: build_names_by_dir(&right_index),
+            skipped_prefixes: Vec::new(),
+        };
+        let ctx = BiPlanCtx {
+            left_root: &eff_left_root,
+            right_root: &eff_right_root,
+            options,
+            predicate: &predicate,
+            effective_offset,
+        };
 
         let mut actions = Vec::new();
-        let mut skipped_prefixes: Vec<String> = Vec::new();
-
         for rel in all_rels {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("bidirectional plan cancelled"));
             }
-
             let left_opt = left_index.get(&rel).copied();
             let right_opt = right_index.get(&rel).copied();
-            let sample = left_opt
-                .or(right_opt)
-                .expect("present in at least one side");
-
-            if is_under_any_prefix(&rel, &skipped_prefixes) {
-                actions.push(BidirectionalAction::Skip {
-                    path: sample.path.clone(),
-                    reason: "parent directory matched skip rule".to_string(),
-                });
-                continue;
-            }
-
-            if predicate.matches(&sample.name, &rel, sample.size_bytes) == SkipDecision::Skip {
-                if sample.kind.is_folder_like() {
-                    skipped_prefixes.push(format!("{rel}/"));
-                }
-                actions.push(BidirectionalAction::Skip {
-                    path: sample.path.clone(),
-                    reason: "matched skip rule".to_string(),
-                });
-                continue;
-            }
-
-            if sample.kind.is_folder_like() {
-                continue;
-            }
-
-            if sample.kind == NodeKind::Alias && !options.base.follow_symlinks {
-                actions.push(BidirectionalAction::Skip {
-                    path: sample.path.clone(),
-                    reason: "symlink skipped (follow_symlinks=false)".to_string(),
-                });
-                continue;
-            }
-
-            if let Some(cutoff) = options.base.modified_since {
-                let left_old = left_opt.is_some_and(|n| n.modified_at.is_some_and(|m| m < cutoff));
-                let right_old =
-                    right_opt.is_some_and(|n| n.modified_at.is_some_and(|m| m < cutoff));
-                if (left_opt.is_some() && right_opt.is_none() && left_old)
-                    || (right_opt.is_some() && left_opt.is_none() && right_old)
-                {
-                    actions.push(BidirectionalAction::Skip {
-                        path: sample.path.clone(),
-                        reason: "older than modified_since cutoff".to_string(),
-                    });
-                    continue;
-                }
-            }
-
-            let base_entry = options
-                .baseline
-                .as_ref()
-                .and_then(|snap| snap.entries.get(&rel));
-
-            match (left_opt, right_opt) {
-                (Some(l), None) => {
-                    if let Some(base) = base_entry {
-                        let l_changed = node_changed_from_snapshot(
-                            l,
-                            base,
-                            options.base.criterion,
-                            0,
-                            options.modtime_tolerance_secs,
-                        );
-                        if l_changed {
-                            // Modified on left, deleted on right -> conflict.
-                            match options.conflict_policy {
-                                SyncConflictPolicy::PreferLeft | SyncConflictPolicy::NewerWins => {
-                                    actions.push(BidirectionalAction::LeftToRight {
-                                        source: l.path.clone(),
-                                        destination: eff_right_root.join(&rel)?,
-                                        size_bytes: l.size_bytes,
-                                    });
-                                }
-                                SyncConflictPolicy::PreferRight => {
-                                    actions.push(BidirectionalAction::DeleteLeft {
-                                        target: l.path.clone(),
-                                    });
-                                }
-                                SyncConflictPolicy::Skip => {
-                                    actions.push(BidirectionalAction::Skip {
-                                        path: l.path.clone(),
-                                        reason: "modify/delete conflict skipped".to_string(),
-                                    });
-                                }
-                                SyncConflictPolicy::KeepBoth => {
-                                    actions.push(BidirectionalAction::LeftToRight {
-                                        source: l.path.clone(),
-                                        destination: eff_right_root.join(&rel)?,
-                                        size_bytes: l.size_bytes,
-                                    });
-                                }
-                                SyncConflictPolicy::FailOnConflict => {
-                                    actions.push(BidirectionalAction::Conflict {
-                                        relative_path: rel,
-                                        reason: "modified on left but deleted on right".to_string(),
-                                    });
-                                }
-                            }
-                        } else if options.delete_propagates {
-                            actions.push(BidirectionalAction::DeleteLeft {
-                                target: l.path.clone(),
-                            });
-                        }
-                    } else {
-                        actions.push(BidirectionalAction::LeftToRight {
-                            source: l.path.clone(),
-                            destination: eff_right_root.join(&rel)?,
-                            size_bytes: l.size_bytes,
-                        });
-                    }
-                }
-                (None, Some(r)) => {
-                    if let Some(base) = base_entry {
-                        let r_changed = node_changed_from_snapshot(
-                            r,
-                            base,
-                            options.base.criterion,
-                            -effective_offset,
-                            options.modtime_tolerance_secs,
-                        );
-                        if r_changed {
-                            match options.conflict_policy {
-                                SyncConflictPolicy::PreferRight | SyncConflictPolicy::NewerWins => {
-                                    actions.push(BidirectionalAction::RightToLeft {
-                                        source: r.path.clone(),
-                                        destination: eff_left_root.join(&rel)?,
-                                        size_bytes: r.size_bytes,
-                                    });
-                                }
-                                SyncConflictPolicy::PreferLeft => {
-                                    actions.push(BidirectionalAction::DeleteRight {
-                                        target: r.path.clone(),
-                                    });
-                                }
-                                SyncConflictPolicy::Skip => {
-                                    actions.push(BidirectionalAction::Skip {
-                                        path: r.path.clone(),
-                                        reason: "delete/modify conflict skipped".to_string(),
-                                    });
-                                }
-                                SyncConflictPolicy::KeepBoth => {
-                                    actions.push(BidirectionalAction::RightToLeft {
-                                        source: r.path.clone(),
-                                        destination: eff_left_root.join(&rel)?,
-                                        size_bytes: r.size_bytes,
-                                    });
-                                }
-                                SyncConflictPolicy::FailOnConflict => {
-                                    actions.push(BidirectionalAction::Conflict {
-                                        relative_path: rel,
-                                        reason: "deleted on left but modified on right".to_string(),
-                                    });
-                                }
-                            }
-                        } else if options.delete_propagates {
-                            actions.push(BidirectionalAction::DeleteRight {
-                                target: r.path.clone(),
-                            });
-                        }
-                    } else {
-                        actions.push(BidirectionalAction::RightToLeft {
-                            source: r.path.clone(),
-                            destination: eff_left_root.join(&rel)?,
-                            size_bytes: r.size_bytes,
-                        });
-                    }
-                }
-                (Some(l), Some(r)) => {
-                    if nodes_equivalent(
-                        l,
-                        r,
-                        options.base.criterion,
-                        effective_offset,
-                        options.modtime_tolerance_secs,
-                    ) {
-                        continue;
-                    }
-
-                    if let Some(base) = base_entry {
-                        let l_changed = node_changed_from_snapshot(
-                            l,
-                            base,
-                            options.base.criterion,
-                            0,
-                            options.modtime_tolerance_secs,
-                        );
-                        let r_changed = node_changed_from_snapshot(
-                            r,
-                            base,
-                            options.base.criterion,
-                            -effective_offset,
-                            options.modtime_tolerance_secs,
-                        );
-                        if l_changed && !r_changed {
-                            actions.push(BidirectionalAction::LeftToRight {
-                                source: l.path.clone(),
-                                destination: eff_right_root.join(&rel)?,
-                                size_bytes: l.size_bytes,
-                            });
-                            continue;
-                        }
-                        if r_changed && !l_changed {
-                            actions.push(BidirectionalAction::RightToLeft {
-                                source: r.path.clone(),
-                                destination: eff_left_root.join(&rel)?,
-                                size_bytes: r.size_bytes,
-                            });
-                            continue;
-                        }
-                    }
-
-                    // Both modified (or both added without baseline with differing content): resolve via policy.
-                    match options.conflict_policy {
-                        SyncConflictPolicy::PreferLeft => {
-                            actions.push(BidirectionalAction::LeftToRight {
-                                source: l.path.clone(),
-                                destination: eff_right_root.join(&rel)?,
-                                size_bytes: l.size_bytes,
-                            });
-                        }
-                        SyncConflictPolicy::PreferRight => {
-                            actions.push(BidirectionalAction::RightToLeft {
-                                source: r.path.clone(),
-                                destination: eff_left_root.join(&rel)?,
-                                size_bytes: r.size_bytes,
-                            });
-                        }
-                        SyncConflictPolicy::NewerWins => {
-                            match compare_timestamps_with_offset(
-                                l.modified_at,
-                                r.modified_at,
-                                effective_offset,
-                                options.modtime_tolerance_secs,
-                            ) {
-                                Some(std::cmp::Ordering::Greater) => {
-                                    actions.push(BidirectionalAction::LeftToRight {
-                                        source: l.path.clone(),
-                                        destination: eff_right_root.join(&rel)?,
-                                        size_bytes: l.size_bytes,
-                                    });
-                                }
-                                Some(std::cmp::Ordering::Less) => {
-                                    actions.push(BidirectionalAction::RightToLeft {
-                                        source: r.path.clone(),
-                                        destination: eff_left_root.join(&rel)?,
-                                        size_bytes: r.size_bytes,
-                                    });
-                                }
-                                _ => {
-                                    actions.push(BidirectionalAction::Conflict {
-                                        relative_path: rel,
-                                        reason:
-                                            "both sides modified with indistinguishable timestamps"
-                                                .to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        SyncConflictPolicy::KeepBoth => {
-                            let parent = parent_rel(&rel);
-                            let left_existing = existing_left_names_by_dir
-                                .entry(parent.clone())
-                                .or_default();
-                            let right_copy_name = unique_keep_both_name(&r.name, left_existing);
-                            left_existing.insert(right_copy_name.clone());
-
-                            let right_existing = existing_right_names_by_dir
-                                .entry(parent.clone())
-                                .or_default();
-                            let left_copy_name = unique_keep_both_name(&l.name, right_existing);
-                            right_existing.insert(left_copy_name.clone());
-
-                            let left_copy_on_right =
-                                join_rel_sibling(&eff_right_root, &parent, &left_copy_name)?;
-                            let right_copy_on_left =
-                                join_rel_sibling(&eff_left_root, &parent, &right_copy_name)?;
-
-                            actions.push(BidirectionalAction::KeepBoth {
-                                left_path: l.path.clone(),
-                                right_path: r.path.clone(),
-                                left_copy_on_right,
-                                right_copy_on_left,
-                                left_size: l.size_bytes,
-                                right_size: r.size_bytes,
-                            });
-                        }
-                        SyncConflictPolicy::Skip => {
-                            actions.push(BidirectionalAction::Skip {
-                                path: l.path.clone(),
-                                reason: "bidirectional conflict skipped".to_string(),
-                            });
-                        }
-                        SyncConflictPolicy::FailOnConflict => {
-                            actions.push(BidirectionalAction::Conflict {
-                                relative_path: rel,
-                                reason: "both sides modified since baseline".to_string(),
-                            });
-                        }
-                    }
-                }
-                (None, None) => {}
+            if let Some(act) =
+                plan_single_bidirectional_rel(&rel, left_opt, right_opt, &ctx, &mut state)?
+            {
+                actions.push(act);
             }
         }
-
         Ok(BidirectionalSyncPlan { actions })
     }
 
@@ -1156,201 +836,150 @@ impl FolderSyncEngine {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("bidirectional execute cancelled"));
         }
-
-        let mut report = BidirectionalSyncReport::default();
-
         if options.base.dry_run {
-            for action in &plan.actions {
-                match action {
-                    BidirectionalAction::LeftToRight { size_bytes, .. } => {
-                        report.left_to_right_count += 1;
-                        report.bytes_transferred += *size_bytes;
-                    }
-                    BidirectionalAction::RightToLeft { size_bytes, .. } => {
-                        report.right_to_left_count += 1;
-                        report.bytes_transferred += *size_bytes;
-                    }
-                    BidirectionalAction::DeleteLeft { .. } => {
-                        report.deleted_left_count += 1;
-                    }
-                    BidirectionalAction::DeleteRight { .. } => {
-                        report.deleted_right_count += 1;
-                    }
-                    BidirectionalAction::KeepBoth {
-                        left_size,
-                        right_size,
-                        ..
-                    } => {
-                        report.left_to_right_count += 1;
-                        report.right_to_left_count += 1;
-                        report.bytes_transferred += *left_size + *right_size;
-                    }
-                    BidirectionalAction::Conflict { .. } => {
-                        report.conflict_count += 1;
-                    }
-                    BidirectionalAction::Skip { .. } => {
-                        report.skipped_count += 1;
-                    }
-                }
-            }
-            return Ok(report);
+            return Ok(bidirectional_dry_run_report(plan));
         }
-
-        if options.conflict_policy == SyncConflictPolicy::FailOnConflict {
-            if let Some(BidirectionalAction::Conflict {
-                relative_path,
-                reason,
-            }) = plan
-                .actions
-                .iter()
-                .find(|a| matches!(a, BidirectionalAction::Conflict { .. }))
-            {
-                return Err(RusmitError::already_exists(format!(
-                    "bidirectional sync conflict on '{relative_path}': {reason}"
-                )));
-            }
-        }
+        check_fail_on_conflict(plan, options.conflict_policy)?;
 
         let left_root = left.root_vfs_path()?;
         let right_root = right.root_vfs_path()?;
+        let mut report = BidirectionalSyncReport::default();
 
         for action in &plan.actions {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("bidirectional execute cancelled"));
             }
-            match action {
-                BidirectionalAction::Skip { .. } => {
-                    report.skipped_count += 1;
-                }
-                BidirectionalAction::Conflict {
-                    relative_path,
-                    reason,
-                } => {
-                    report.conflict_count += 1;
-                    report
-                        .errors
-                        .push(format!("conflict on '{relative_path}': {reason}"));
-                }
-                BidirectionalAction::LeftToRight {
-                    source,
-                    destination,
-                    ..
-                } => {
-                    let resolved_src = resolve_endpoint_path(source, &left_root)?;
-                    let resolved_dst = resolve_endpoint_path(destination, &right_root)?;
-                    match self
-                        .transfer_one(left, &resolved_src, right, &resolved_dst, cancel)
-                        .await
-                    {
-                        Ok(TransferOutcome::Transferred(bytes)) => {
-                            report.left_to_right_count += 1;
-                            report.bytes_transferred += bytes;
-                        }
-                        Ok(TransferOutcome::Skipped) => {
-                            report.skipped_count += 1;
-                        }
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => {
-                            report
-                                .errors
-                                .push(format!("L->R {} -> {}: {err}", resolved_src, resolved_dst));
-                        }
-                    }
-                }
-                BidirectionalAction::RightToLeft {
-                    source,
-                    destination,
-                    ..
-                } => {
-                    let resolved_src = resolve_endpoint_path(source, &right_root)?;
-                    let resolved_dst = resolve_endpoint_path(destination, &left_root)?;
-                    match self
-                        .transfer_one(right, &resolved_src, left, &resolved_dst, cancel)
-                        .await
-                    {
-                        Ok(TransferOutcome::Transferred(bytes)) => {
-                            report.right_to_left_count += 1;
-                            report.bytes_transferred += bytes;
-                        }
-                        Ok(TransferOutcome::Skipped) => {
-                            report.skipped_count += 1;
-                        }
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => {
-                            report
-                                .errors
-                                .push(format!("R->L {} -> {}: {err}", resolved_src, resolved_dst));
-                        }
-                    }
-                }
-                BidirectionalAction::DeleteLeft { target } => {
-                    let resolved = resolve_endpoint_path(target, &left_root)?;
-                    match delete_endpoint_path(left, &resolved, cancel).await {
-                        Ok(()) => report.deleted_left_count += 1,
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => report.errors.push(format!("delete left {resolved}: {err}")),
-                    }
-                }
-                BidirectionalAction::DeleteRight { target } => {
-                    let resolved = resolve_endpoint_path(target, &right_root)?;
-                    match delete_endpoint_path(right, &resolved, cancel).await {
-                        Ok(()) => report.deleted_right_count += 1,
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => report
-                            .errors
-                            .push(format!("delete right {resolved}: {err}")),
-                    }
-                }
-                BidirectionalAction::KeepBoth {
-                    left_path,
-                    right_path,
-                    left_copy_on_right,
-                    right_copy_on_left,
-                    ..
-                } => {
-                    let l_src = resolve_endpoint_path(left_path, &left_root)?;
-                    let l_dst = resolve_endpoint_path(left_copy_on_right, &right_root)?;
-                    match self.transfer_one(left, &l_src, right, &l_dst, cancel).await {
-                        Ok(TransferOutcome::Transferred(bytes)) => {
-                            report.left_to_right_count += 1;
-                            report.bytes_transferred += bytes;
-                        }
-                        Ok(TransferOutcome::Skipped) => report.skipped_count += 1,
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => report.errors.push(format!("keep_both L->R: {err}")),
-                    }
-
-                    let r_src = resolve_endpoint_path(right_path, &right_root)?;
-                    let r_dst = resolve_endpoint_path(right_copy_on_left, &left_root)?;
-                    match self.transfer_one(right, &r_src, left, &r_dst, cancel).await {
-                        Ok(TransferOutcome::Transferred(bytes)) => {
-                            report.right_to_left_count += 1;
-                            report.bytes_transferred += bytes;
-                        }
-                        Ok(TransferOutcome::Skipped) => report.skipped_count += 1,
-                        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                        Err(err) => report.errors.push(format!("keep_both R->L: {err}")),
-                    }
-                }
-            }
+            self.execute_single_bi_action(
+                action,
+                (left, &left_root),
+                (right, &right_root),
+                &mut report,
+                cancel,
+            )
+            .await?;
         }
 
-        if let Ok(mut left_nodes) =
-            collect_endpoint_tree(left, options.base.follow_symlinks, cancel).await
-        {
-            if options.base.criterion == ComparisonCriterion::Checksum {
-                let _ = populate_missing_checksums(left, &mut left_nodes, cancel).await;
-            }
-            if let Ok(snap) = SyncSnapshot::from_nodes(
-                &left_nodes,
-                Some(&left_root),
-                options.base.follow_symlinks,
-            ) {
-                report.updated_snapshot = Some(snap);
-            }
-        }
-
+        report.updated_snapshot =
+            capture_updated_left_snapshot(left, &left_root, &options.base, cancel).await;
         Ok(report)
+    }
+
+    async fn execute_single_bi_action(
+        &self,
+        action: &BidirectionalAction,
+        left: (&SyncEndpoint, &VfsPath),
+        right: (&SyncEndpoint, &VfsPath),
+        report: &mut BidirectionalSyncReport,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        match action {
+            BidirectionalAction::Skip { .. } => report.skipped_count += 1,
+            BidirectionalAction::Conflict {
+                relative_path,
+                reason,
+            } => {
+                report.conflict_count += 1;
+                report
+                    .errors
+                    .push(format!("conflict on '{relative_path}': {reason}"));
+            }
+            BidirectionalAction::LeftToRight {
+                source,
+                destination,
+                ..
+            } => {
+                self.apply_bi_transfer(
+                    left,
+                    right,
+                    (source, destination),
+                    (true, "L->R"),
+                    report,
+                    cancel,
+                )
+                .await?;
+            }
+            BidirectionalAction::RightToLeft {
+                source,
+                destination,
+                ..
+            } => {
+                self.apply_bi_transfer(
+                    right,
+                    left,
+                    (source, destination),
+                    (false, "R->L"),
+                    report,
+                    cancel,
+                )
+                .await?;
+            }
+            BidirectionalAction::DeleteLeft { target } => {
+                apply_bi_delete(left, target, true, report, cancel).await?;
+            }
+            BidirectionalAction::DeleteRight { target } => {
+                apply_bi_delete(right, target, false, report, cancel).await?;
+            }
+            BidirectionalAction::KeepBoth {
+                left_path,
+                right_path,
+                left_copy_on_right,
+                right_copy_on_left,
+                ..
+            } => {
+                self.apply_bi_transfer(
+                    left,
+                    right,
+                    (left_path, left_copy_on_right),
+                    (true, "keep_both L->R"),
+                    report,
+                    cancel,
+                )
+                .await?;
+                self.apply_bi_transfer(
+                    right,
+                    left,
+                    (right_path, right_copy_on_left),
+                    (false, "keep_both R->L"),
+                    report,
+                    cancel,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_bi_transfer(
+        &self,
+        src_ep: (&SyncEndpoint, &VfsPath),
+        dst_ep: (&SyncEndpoint, &VfsPath),
+        paths: (&VfsPath, &VfsPath),
+        dir_meta: (bool, &str),
+        report: &mut BidirectionalSyncReport,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let (is_left_to_right, tag) = dir_meta;
+        let resolved_src = resolve_endpoint_path(paths.0, src_ep.1)?;
+        let resolved_dst = resolve_endpoint_path(paths.1, dst_ep.1)?;
+        match self
+            .transfer_one(src_ep.0, &resolved_src, dst_ep.0, &resolved_dst, cancel)
+            .await
+        {
+            Ok(TransferOutcome::Transferred(bytes)) => {
+                if is_left_to_right {
+                    report.left_to_right_count += 1;
+                } else {
+                    report.right_to_left_count += 1;
+                }
+                report.bytes_transferred += bytes;
+            }
+            Ok(TransferOutcome::Skipped) => report.skipped_count += 1,
+            Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
+            Err(err) => report
+                .errors
+                .push(format!("{tag} {resolved_src} -> {resolved_dst}: {err}")),
+        }
+        Ok(())
     }
 
     async fn transfer_one(
@@ -1364,6 +993,52 @@ impl FolderSyncEngine {
         Box::pin(self.transfer_one_inner(source, src_path, destination, dst_path, cancel)).await
     }
 
+    async fn resolve_transfer_target(
+        &self,
+        source: &SyncEndpoint,
+        src_path: &VfsPath,
+        destination: &SyncEndpoint,
+        dst_path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Option<(VfsPath, u64)>> {
+        let Some(existing) = stat_endpoint_optional(destination, dst_path, cancel).await? else {
+            return Ok(Some((dst_path.clone(), 0)));
+        };
+        let mut effective_mode = self.conflict_mode;
+        if effective_mode == ConflictMode::Ask {
+            let Some(ref resolver) = self.conflict_resolver else {
+                return Err(RusmitError::already_exists(format!(
+                    "destination '{dst_path}' exists and conflict mode is Ask"
+                )));
+            };
+            effective_mode = resolver.resolve(dst_path);
+        }
+        match effective_mode {
+            ConflictMode::Skip => Ok(None),
+            ConflictMode::Overwrite => Ok(Some((dst_path.clone(), 0))),
+            ConflictMode::KeepBoth => {
+                let parent = dst_path.parent().unwrap_or_else(VfsPath::root);
+                let existing_names = list_names_at(destination, &parent, cancel).await?;
+                let desired = dst_path.file_name().unwrap_or("file");
+                let chosen = unique_keep_both_name(desired, &existing_names);
+                Ok(Some((parent.join(&chosen)?, 0)))
+            }
+            ConflictMode::Resume => {
+                let src_meta = stat_endpoint_required(source, src_path, cancel).await?;
+                let offset = if existing.size_bytes > 0 && existing.size_bytes < src_meta.size_bytes
+                {
+                    existing.size_bytes
+                } else {
+                    0
+                };
+                Ok(Some((dst_path.clone(), offset)))
+            }
+            ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+                "destination '{dst_path}' exists and conflict mode resolved to Ask"
+            ))),
+        }
+    }
+
     async fn transfer_one_inner(
         &self,
         source: &SyncEndpoint,
@@ -1375,55 +1050,15 @@ impl FolderSyncEngine {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("transfer cancelled"));
         }
-
-        let dst_existing = stat_endpoint_optional(destination, dst_path, cancel).await?;
-        let mut effective_mode = self.conflict_mode;
-        if dst_existing.is_some() && effective_mode == ConflictMode::Ask {
-            if let Some(ref resolver) = self.conflict_resolver {
-                effective_mode = resolver.resolve(dst_path);
-            } else {
-                return Err(RusmitError::already_exists(format!(
-                    "destination '{}' exists and conflict mode is Ask",
-                    dst_path
-                )));
-            }
-        }
-
-        let mut target_dst = dst_path.clone();
-        let mut resume_offset = 0u64;
-
-        if let Some(existing) = dst_existing {
-            match effective_mode {
-                ConflictMode::Skip => return Ok(TransferOutcome::Skipped),
-                ConflictMode::Overwrite => {}
-                ConflictMode::KeepBoth => {
-                    let parent = dst_path.parent().unwrap_or_else(VfsPath::root);
-                    let existing_names = list_names_at(destination, &parent, cancel).await?;
-                    let desired = dst_path.file_name().unwrap_or("file");
-                    let chosen = unique_keep_both_name(desired, &existing_names);
-                    target_dst = parent.join(&chosen)?;
-                }
-                ConflictMode::Resume => {
-                    let src_meta = stat_endpoint_required(source, src_path, cancel).await?;
-                    if existing.size_bytes > 0 && existing.size_bytes < src_meta.size_bytes {
-                        resume_offset = existing.size_bytes;
-                    } else if existing.size_bytes == src_meta.size_bytes {
-                        // Already same size; overwrite cleanly from 0 if plan requested transfer.
-                        resume_offset = 0;
-                    }
-                }
-                ConflictMode::Ask => {
-                    return Err(RusmitError::already_exists(format!(
-                        "destination '{}' exists and conflict mode resolved to Ask",
-                        dst_path
-                    )));
-                }
-            }
-        }
-
+        let Some((target_dst, resume_offset)) = self
+            .resolve_transfer_target(source, src_path, destination, dst_path, cancel)
+            .await?
+        else {
+            return Ok(TransferOutcome::Skipped);
+        };
         ensure_parent_dirs(destination, &target_dst, cancel).await?;
 
-        match (source, destination) {
+        let bytes = match (source, destination) {
             (SyncEndpoint::Local { .. }, SyncEndpoint::Local { .. }) => {
                 transfer_local_to_local(
                     Path::new(src_path.as_str()),
@@ -1431,7 +1066,7 @@ impl FolderSyncEngine {
                     resume_offset,
                     cancel,
                 )
-                .await
+                .await?
             }
             (SyncEndpoint::Local { .. }, SyncEndpoint::Remote { connection, .. }) => {
                 transfer_local_to_remote(
@@ -1441,7 +1076,7 @@ impl FolderSyncEngine {
                     resume_offset,
                     cancel,
                 )
-                .await
+                .await?
             }
             (SyncEndpoint::Remote { connection, .. }, SyncEndpoint::Local { .. }) => {
                 transfer_remote_to_local(
@@ -1451,7 +1086,7 @@ impl FolderSyncEngine {
                     resume_offset,
                     cancel,
                 )
-                .await
+                .await?
             }
             (
                 SyncEndpoint::Remote {
@@ -1471,11 +1106,508 @@ impl FolderSyncEngine {
                     resume_offset,
                     cancel,
                 )
-                .await
+                .await?
+            }
+        };
+        Ok(TransferOutcome::Transferred(bytes))
+    }
+}
+
+async fn resolve_effective_sync_options(
+    options: &SyncOptions,
+    src_nodes: &[VfsNode],
+    dst_nodes: &[VfsNode],
+    roots: (&VfsPath, &VfsPath),
+    endpoints: (&SyncEndpoint, &SyncEndpoint),
+    cancel: &CancellationToken,
+) -> RusmitResult<SyncOptions> {
+    let mut effective_options = options.clone();
+    if options.auto_detect_offset
+        && options.criterion == ComparisonCriterion::ModTime
+        && detect_common_file_time_offset(src_nodes, dst_nodes, Some(roots.0), Some(roots.1))
+            .is_none()
+        && let Some(probe_offset) =
+            detect_offset_from_endpoints(endpoints.0, endpoints.1, cancel).await?
+    {
+        effective_options.time_offset_secs = probe_offset;
+        effective_options.auto_detect_offset = false;
+    }
+    Ok(effective_options)
+}
+
+fn collect_sorted_orphan_actions(
+    src_index: &BTreeMap<String, &VfsNode>,
+    dst_index: &BTreeMap<String, &VfsNode>,
+    predicate: &SkipPredicate,
+    skipped_prefixes: &[String],
+    actions: &mut Vec<SyncAction>,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    let mut orphan_targets: Vec<(String, VfsPath)> = Vec::new();
+    for (rel, dst_node) in dst_index {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("sync plan cancelled"));
+        }
+        if src_index.contains_key(rel) {
+            continue;
+        }
+        if predicate.matches(&dst_node.name, rel, dst_node.size_bytes) == SkipDecision::Skip
+            || is_under_any_prefix(rel, skipped_prefixes)
+        {
+            continue;
+        }
+        orphan_targets.push((rel.clone(), dst_node.path.clone()));
+    }
+    orphan_targets.sort_by(|a, b| {
+        let da = a.0.matches('/').count();
+        let db = b.0.matches('/').count();
+        db.cmp(&da).then_with(|| b.0.cmp(&a.0))
+    });
+    for (_, target) in orphan_targets {
+        actions.push(SyncAction::DeleteOrphan { target });
+    }
+    Ok(())
+}
+
+async fn execute_sync_delete_action(
+    target: &VfsPath,
+    direction: SyncDirection,
+    src_ep: (&SyncEndpoint, &VfsPath),
+    dst_ep: (&SyncEndpoint, &VfsPath),
+    report: &mut SyncReport,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    let delete_on_source = direction == SyncDirection::Bidirectional
+        && path_has_root_prefix(target, src_ep.1)
+        && !path_has_root_prefix(target, dst_ep.1);
+    let (del_ep, del_root) = if delete_on_source { src_ep } else { dst_ep };
+    let resolved_target = resolve_endpoint_path(target, del_root)?;
+    match delete_endpoint_path(del_ep, &resolved_target, cancel).await {
+        Ok(()) => report.deleted_count += 1,
+        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
+        Err(err) => report
+            .errors
+            .push(format!("delete orphan {resolved_target}: {err}")),
+    }
+    Ok(())
+}
+
+struct BiPlanCtx<'a> {
+    left_root: &'a VfsPath,
+    right_root: &'a VfsPath,
+    options: &'a BidirectionalSyncOptions,
+    predicate: &'a SkipPredicate,
+    effective_offset: i64,
+}
+
+struct BiPlanMutableState {
+    left_names_by_dir: BTreeMap<String, HashSet<String>>,
+    right_names_by_dir: BTreeMap<String, HashSet<String>>,
+    skipped_prefixes: Vec<String>,
+}
+
+fn build_names_by_dir(index: &BTreeMap<String, &VfsNode>) -> BTreeMap<String, HashSet<String>> {
+    let mut by_dir: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    for (rel, node) in index {
+        by_dir
+            .entry(parent_rel(rel))
+            .or_default()
+            .insert(node.name.clone());
+    }
+    by_dir
+}
+
+fn plan_single_bidirectional_rel(
+    rel: &str,
+    left_opt: Option<&VfsNode>,
+    right_opt: Option<&VfsNode>,
+    ctx: &BiPlanCtx<'_>,
+    state: &mut BiPlanMutableState,
+) -> RusmitResult<Option<BidirectionalAction>> {
+    let sample = left_opt
+        .or(right_opt)
+        .expect("present in at least one side");
+    if is_under_any_prefix(rel, &state.skipped_prefixes) {
+        return Ok(Some(BidirectionalAction::Skip {
+            path: sample.path.clone(),
+            reason: "parent directory matched skip rule".to_string(),
+        }));
+    }
+    if ctx.predicate.matches(&sample.name, rel, sample.size_bytes) == SkipDecision::Skip {
+        if sample.kind.is_folder_like() {
+            state.skipped_prefixes.push(format!("{rel}/"));
+        }
+        return Ok(Some(BidirectionalAction::Skip {
+            path: sample.path.clone(),
+            reason: "matched skip rule".to_string(),
+        }));
+    }
+    if sample.kind.is_folder_like() {
+        return Ok(None);
+    }
+    if sample.kind == NodeKind::Alias && !ctx.options.base.follow_symlinks {
+        return Ok(Some(BidirectionalAction::Skip {
+            path: sample.path.clone(),
+            reason: "symlink skipped (follow_symlinks=false)".to_string(),
+        }));
+    }
+    if is_single_side_older_than_cutoff(left_opt, right_opt, ctx.options.base.modified_since) {
+        return Ok(Some(BidirectionalAction::Skip {
+            path: sample.path.clone(),
+            reason: "older than modified_since cutoff".to_string(),
+        }));
+    }
+
+    let base_entry = ctx
+        .options
+        .baseline
+        .as_ref()
+        .and_then(|snap| snap.entries.get(rel));
+
+    match (left_opt, right_opt) {
+        (Some(l), None) => plan_bi_left_only(rel, l, base_entry, ctx),
+        (None, Some(r)) => plan_bi_right_only(rel, r, base_entry, ctx),
+        (Some(l), Some(r)) => plan_bi_both_present(rel, l, r, base_entry, ctx, state),
+        (None, None) => Ok(None),
+    }
+}
+
+fn is_single_side_older_than_cutoff(
+    left_opt: Option<&VfsNode>,
+    right_opt: Option<&VfsNode>,
+    cutoff_opt: Option<DateTime<Utc>>,
+) -> bool {
+    let Some(cutoff) = cutoff_opt else {
+        return false;
+    };
+    let left_old = left_opt.is_some_and(|n| n.modified_at.is_some_and(|m| m < cutoff));
+    let right_old = right_opt.is_some_and(|n| n.modified_at.is_some_and(|m| m < cutoff));
+    (left_opt.is_some() && right_opt.is_none() && left_old)
+        || (right_opt.is_some() && left_opt.is_none() && right_old)
+}
+
+fn plan_bi_left_only(
+    rel: &str,
+    l: &VfsNode,
+    base_entry: Option<&SyncSnapshotEntry>,
+    ctx: &BiPlanCtx<'_>,
+) -> RusmitResult<Option<BidirectionalAction>> {
+    let Some(base) = base_entry else {
+        return Ok(Some(BidirectionalAction::LeftToRight {
+            source: l.path.clone(),
+            destination: ctx.right_root.join(rel)?,
+            size_bytes: l.size_bytes,
+        }));
+    };
+    let l_changed = node_changed_from_snapshot(
+        l,
+        base,
+        ctx.options.base.criterion,
+        0,
+        ctx.options.modtime_tolerance_secs,
+    );
+    if !l_changed {
+        return Ok(ctx
+            .options
+            .delete_propagates
+            .then(|| BidirectionalAction::DeleteLeft {
+                target: l.path.clone(),
+            }));
+    }
+    let act = match ctx.options.conflict_policy {
+        SyncConflictPolicy::PreferLeft
+        | SyncConflictPolicy::NewerWins
+        | SyncConflictPolicy::KeepBoth => BidirectionalAction::LeftToRight {
+            source: l.path.clone(),
+            destination: ctx.right_root.join(rel)?,
+            size_bytes: l.size_bytes,
+        },
+        SyncConflictPolicy::PreferRight => BidirectionalAction::DeleteLeft {
+            target: l.path.clone(),
+        },
+        SyncConflictPolicy::Skip => BidirectionalAction::Skip {
+            path: l.path.clone(),
+            reason: "modify/delete conflict skipped".to_string(),
+        },
+        SyncConflictPolicy::FailOnConflict => BidirectionalAction::Conflict {
+            relative_path: rel.to_string(),
+            reason: "modified on left but deleted on right".to_string(),
+        },
+    };
+    Ok(Some(act))
+}
+
+fn plan_bi_right_only(
+    rel: &str,
+    r: &VfsNode,
+    base_entry: Option<&SyncSnapshotEntry>,
+    ctx: &BiPlanCtx<'_>,
+) -> RusmitResult<Option<BidirectionalAction>> {
+    let Some(base) = base_entry else {
+        return Ok(Some(BidirectionalAction::RightToLeft {
+            source: r.path.clone(),
+            destination: ctx.left_root.join(rel)?,
+            size_bytes: r.size_bytes,
+        }));
+    };
+    let r_changed = node_changed_from_snapshot(
+        r,
+        base,
+        ctx.options.base.criterion,
+        -ctx.effective_offset,
+        ctx.options.modtime_tolerance_secs,
+    );
+    if !r_changed {
+        return Ok(ctx
+            .options
+            .delete_propagates
+            .then(|| BidirectionalAction::DeleteRight {
+                target: r.path.clone(),
+            }));
+    }
+    let act = match ctx.options.conflict_policy {
+        SyncConflictPolicy::PreferRight
+        | SyncConflictPolicy::NewerWins
+        | SyncConflictPolicy::KeepBoth => BidirectionalAction::RightToLeft {
+            source: r.path.clone(),
+            destination: ctx.left_root.join(rel)?,
+            size_bytes: r.size_bytes,
+        },
+        SyncConflictPolicy::PreferLeft => BidirectionalAction::DeleteRight {
+            target: r.path.clone(),
+        },
+        SyncConflictPolicy::Skip => BidirectionalAction::Skip {
+            path: r.path.clone(),
+            reason: "delete/modify conflict skipped".to_string(),
+        },
+        SyncConflictPolicy::FailOnConflict => BidirectionalAction::Conflict {
+            relative_path: rel.to_string(),
+            reason: "deleted on left but modified on right".to_string(),
+        },
+    };
+    Ok(Some(act))
+}
+
+fn plan_bi_both_present(
+    rel: &str,
+    l: &VfsNode,
+    r: &VfsNode,
+    base_entry: Option<&SyncSnapshotEntry>,
+    ctx: &BiPlanCtx<'_>,
+    state: &mut BiPlanMutableState,
+) -> RusmitResult<Option<BidirectionalAction>> {
+    if nodes_equivalent(
+        l,
+        r,
+        ctx.options.base.criterion,
+        ctx.effective_offset,
+        ctx.options.modtime_tolerance_secs,
+    ) {
+        return Ok(None);
+    }
+    if let Some(base) = base_entry {
+        let l_changed = node_changed_from_snapshot(
+            l,
+            base,
+            ctx.options.base.criterion,
+            0,
+            ctx.options.modtime_tolerance_secs,
+        );
+        let r_changed = node_changed_from_snapshot(
+            r,
+            base,
+            ctx.options.base.criterion,
+            -ctx.effective_offset,
+            ctx.options.modtime_tolerance_secs,
+        );
+        if l_changed && !r_changed {
+            return Ok(Some(BidirectionalAction::LeftToRight {
+                source: l.path.clone(),
+                destination: ctx.right_root.join(rel)?,
+                size_bytes: l.size_bytes,
+            }));
+        }
+        if r_changed && !l_changed {
+            return Ok(Some(BidirectionalAction::RightToLeft {
+                source: r.path.clone(),
+                destination: ctx.left_root.join(rel)?,
+                size_bytes: r.size_bytes,
+            }));
+        }
+    }
+
+    let act = match ctx.options.conflict_policy {
+        SyncConflictPolicy::PreferLeft => BidirectionalAction::LeftToRight {
+            source: l.path.clone(),
+            destination: ctx.right_root.join(rel)?,
+            size_bytes: l.size_bytes,
+        },
+        SyncConflictPolicy::PreferRight => BidirectionalAction::RightToLeft {
+            source: r.path.clone(),
+            destination: ctx.left_root.join(rel)?,
+            size_bytes: r.size_bytes,
+        },
+        SyncConflictPolicy::NewerWins => resolve_bi_newer_wins(rel, l, r, ctx)?,
+        SyncConflictPolicy::KeepBoth => resolve_bi_keep_both(rel, l, r, ctx, state)?,
+        SyncConflictPolicy::Skip => BidirectionalAction::Skip {
+            path: l.path.clone(),
+            reason: "bidirectional conflict skipped".to_string(),
+        },
+        SyncConflictPolicy::FailOnConflict => BidirectionalAction::Conflict {
+            relative_path: rel.to_string(),
+            reason: "both sides modified since baseline".to_string(),
+        },
+    };
+    Ok(Some(act))
+}
+
+fn resolve_bi_newer_wins(
+    rel: &str,
+    l: &VfsNode,
+    r: &VfsNode,
+    ctx: &BiPlanCtx<'_>,
+) -> RusmitResult<BidirectionalAction> {
+    match compare_timestamps_with_offset(
+        l.modified_at,
+        r.modified_at,
+        ctx.effective_offset,
+        ctx.options.modtime_tolerance_secs,
+    ) {
+        Some(std::cmp::Ordering::Greater) => Ok(BidirectionalAction::LeftToRight {
+            source: l.path.clone(),
+            destination: ctx.right_root.join(rel)?,
+            size_bytes: l.size_bytes,
+        }),
+        Some(std::cmp::Ordering::Less) => Ok(BidirectionalAction::RightToLeft {
+            source: r.path.clone(),
+            destination: ctx.left_root.join(rel)?,
+            size_bytes: r.size_bytes,
+        }),
+        _ => Ok(BidirectionalAction::Conflict {
+            relative_path: rel.to_string(),
+            reason: "both sides modified with indistinguishable timestamps".to_string(),
+        }),
+    }
+}
+
+fn resolve_bi_keep_both(
+    rel: &str,
+    l: &VfsNode,
+    r: &VfsNode,
+    ctx: &BiPlanCtx<'_>,
+    state: &mut BiPlanMutableState,
+) -> RusmitResult<BidirectionalAction> {
+    let parent = parent_rel(rel);
+    let left_existing = state.left_names_by_dir.entry(parent.clone()).or_default();
+    let right_copy_name = unique_keep_both_name(&r.name, left_existing);
+    left_existing.insert(right_copy_name.clone());
+
+    let right_existing = state.right_names_by_dir.entry(parent.clone()).or_default();
+    let left_copy_name = unique_keep_both_name(&l.name, right_existing);
+    right_existing.insert(left_copy_name.clone());
+
+    Ok(BidirectionalAction::KeepBoth {
+        left_path: l.path.clone(),
+        right_path: r.path.clone(),
+        left_copy_on_right: join_rel_sibling(ctx.right_root, &parent, &left_copy_name)?,
+        right_copy_on_left: join_rel_sibling(ctx.left_root, &parent, &right_copy_name)?,
+        left_size: l.size_bytes,
+        right_size: r.size_bytes,
+    })
+}
+
+fn bidirectional_dry_run_report(plan: &BidirectionalSyncPlan) -> BidirectionalSyncReport {
+    let mut report = BidirectionalSyncReport::default();
+    for action in &plan.actions {
+        match action {
+            BidirectionalAction::LeftToRight { size_bytes, .. } => {
+                report.left_to_right_count += 1;
+                report.bytes_transferred += *size_bytes;
+            }
+            BidirectionalAction::RightToLeft { size_bytes, .. } => {
+                report.right_to_left_count += 1;
+                report.bytes_transferred += *size_bytes;
+            }
+            BidirectionalAction::DeleteLeft { .. } => report.deleted_left_count += 1,
+            BidirectionalAction::DeleteRight { .. } => report.deleted_right_count += 1,
+            BidirectionalAction::KeepBoth {
+                left_size,
+                right_size,
+                ..
+            } => {
+                report.left_to_right_count += 1;
+                report.right_to_left_count += 1;
+                report.bytes_transferred += *left_size + *right_size;
+            }
+            BidirectionalAction::Conflict { .. } => report.conflict_count += 1,
+            BidirectionalAction::Skip { .. } => report.skipped_count += 1,
+        }
+    }
+    report
+}
+
+fn check_fail_on_conflict(
+    plan: &BidirectionalSyncPlan,
+    policy: SyncConflictPolicy,
+) -> RusmitResult<()> {
+    if policy != SyncConflictPolicy::FailOnConflict {
+        return Ok(());
+    }
+    if let Some(BidirectionalAction::Conflict {
+        relative_path,
+        reason,
+    }) = plan
+        .actions
+        .iter()
+        .find(|a| matches!(a, BidirectionalAction::Conflict { .. }))
+    {
+        return Err(RusmitError::already_exists(format!(
+            "bidirectional sync conflict on '{relative_path}': {reason}"
+        )));
+    }
+    Ok(())
+}
+
+async fn apply_bi_delete(
+    ep: (&SyncEndpoint, &VfsPath),
+    target: &VfsPath,
+    is_left: bool,
+    report: &mut BidirectionalSyncReport,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    let resolved = resolve_endpoint_path(target, ep.1)?;
+    match delete_endpoint_path(ep.0, &resolved, cancel).await {
+        Ok(()) => {
+            if is_left {
+                report.deleted_left_count += 1;
+            } else {
+                report.deleted_right_count += 1;
             }
         }
-        .map(TransferOutcome::Transferred)
+        Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
+        Err(err) => {
+            let side = if is_left { "left" } else { "right" };
+            report
+                .errors
+                .push(format!("delete {side} {resolved}: {err}"));
+        }
     }
+    Ok(())
+}
+
+async fn capture_updated_left_snapshot(
+    left: &SyncEndpoint,
+    left_root: &VfsPath,
+    base_opts: &SyncOptions,
+    cancel: &CancellationToken,
+) -> Option<SyncSnapshot> {
+    let mut left_nodes = collect_endpoint_tree(left, base_opts.follow_symlinks, cancel)
+        .await
+        .ok()?;
+    if base_opts.criterion == ComparisonCriterion::Checksum {
+        let _ = populate_missing_checksums(left, &mut left_nodes, cancel).await;
+    }
+    SyncSnapshot::from_nodes(&left_nodes, Some(left_root), base_opts.follow_symlinks).ok()
 }
 
 #[async_trait]
@@ -1671,17 +1803,16 @@ pub fn normalize_relative_path(
     root: Option<&VfsPath>,
 ) -> RusmitResult<String> {
     let path_str = node_path.as_str();
-    if let Some(r) = root {
+    if let Some(r) = root.filter(|r| !r.is_root()) {
         let r_str = r.as_str();
-        if !r.is_root() {
-            if path_str == r_str {
-                return Ok(String::new());
-            }
-            if let Some(rest) = path_str.strip_prefix(r_str) {
-                if let Some(stripped) = rest.strip_prefix('/') {
-                    return Ok(stripped.to_string());
-                }
-            }
+        if path_str == r_str {
+            return Ok(String::new());
+        }
+        if let Some(stripped) = path_str
+            .strip_prefix(r_str)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return Ok(stripped.to_string());
         }
     }
     Ok(path_str.trim_start_matches('/').to_string())
@@ -1759,20 +1890,18 @@ fn detect_common_file_time_offset(
     let mut exact_size_diffs = Vec::new();
     let mut any_diffs = Vec::new();
     for (rel, src) in &src_map {
-        if src.kind != NodeKind::File {
+        let Some(dst) = dst_map.get(rel) else {
+            continue;
+        };
+        if src.kind != NodeKind::File || dst.kind != NodeKind::File {
             continue;
         }
-        if let Some(dst) = dst_map.get(rel) {
-            if dst.kind != NodeKind::File {
-                continue;
+        if let (Some(st), Some(dt)) = (src.modified_at, dst.modified_at) {
+            let diff = (dt - st).num_seconds();
+            if src.size_bytes == dst.size_bytes {
+                exact_size_diffs.push(diff);
             }
-            if let (Some(st), Some(dt)) = (src.modified_at, dst.modified_at) {
-                let diff = (dt - st).num_seconds();
-                if src.size_bytes == dst.size_bytes {
-                    exact_size_diffs.push(diff);
-                }
-                any_diffs.push(diff);
-            }
+            any_diffs.push(diff);
         }
     }
 
@@ -2002,6 +2131,72 @@ pub async fn collect_endpoint_tree(
     }
 }
 
+async fn dereference_local_alias(node: &mut VfsNode) {
+    let entry_os = PathBuf::from(node.path.as_str());
+    let Ok(meta) = tokio::fs::metadata(&entry_os).await else {
+        return;
+    };
+    if meta.is_dir() {
+        node.kind = NodeKind::Folder;
+    } else {
+        node.kind = NodeKind::File;
+        node.size_bytes = meta.len();
+        node.modified_at = meta.modified().ok().map(Into::into);
+    }
+}
+
+async fn dereference_remote_alias(
+    conn: &dyn RemoteConnection,
+    dir: &VfsPath,
+    node: &mut VfsNode,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    let Ok(target) = conn.resolve_symlink(&node.path, cancel).await else {
+        return Ok(());
+    };
+    let resolved_path = if target.as_str().starts_with('/') {
+        target
+    } else {
+        dir.join(target.as_str())?
+    };
+    if let Ok(stat_node) = conn.stat(&resolved_path, cancel).await {
+        node.kind = stat_node.kind;
+        node.size_bytes = stat_node.size_bytes;
+        node.modified_at = stat_node.modified_at;
+    }
+    Ok(())
+}
+
+async fn download_stream_any(
+    conn: &dyn RemoteConnection,
+    req: &TransferRequest,
+    writer: &mut (dyn tokio::io::AsyncWrite + Send + Unpin),
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    if let Some(streaming) = conn.as_streaming() {
+        streaming.download_stream(req, writer, None, cancel).await
+    } else {
+        DefaultStreamingAdapter(conn)
+            .download_stream(req, writer, None, cancel)
+            .await
+    }
+}
+
+async fn upload_stream_any(
+    conn: &dyn RemoteConnection,
+    req: &TransferRequest,
+    reader: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    if let Some(streaming) = conn.as_streaming() {
+        streaming.upload_stream(req, reader, None, cancel).await
+    } else {
+        DefaultStreamingAdapter(conn)
+            .upload_stream(req, reader, None, cancel)
+            .await
+    }
+}
+
 fn collect_local_tree<'a>(
     root: &'a Path,
     follow_symlinks: bool,
@@ -2014,31 +2209,20 @@ fn collect_local_tree<'a>(
         if !tokio::fs::try_exists(root).await.unwrap_or(false) {
             return Ok(Vec::new());
         }
-        let client = LocalFsClient;
-        let entries = client.list_dir(root, cancel).await?;
+        let entries = LocalFsClient.list_dir(root, cancel).await?;
         let mut out = Vec::new();
         for mut node in entries {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("local tree scan cancelled"));
             }
             if node.kind == NodeKind::Alias && follow_symlinks {
-                let entry_os = PathBuf::from(node.path.as_str());
-                if let Ok(meta) = tokio::fs::metadata(&entry_os).await {
-                    if meta.is_dir() {
-                        node.kind = NodeKind::Folder;
-                    } else {
-                        node.kind = NodeKind::File;
-                        node.size_bytes = meta.len();
-                        node.modified_at = meta.modified().ok().map(Into::into);
-                    }
-                }
+                dereference_local_alias(&mut node).await;
             }
             let is_folder = node.kind.is_folder_like();
             let child_path = PathBuf::from(node.path.as_str());
             out.push(node);
             if is_folder {
-                let mut sub = collect_local_tree(&child_path, follow_symlinks, cancel).await?;
-                out.append(&mut sub);
+                out.append(&mut collect_local_tree(&child_path, follow_symlinks, cancel).await?);
             }
         }
         Ok(out)
@@ -2069,25 +2253,15 @@ fn collect_remote_tree<'a>(
                 continue;
             }
             if node.kind == NodeKind::Alias && follow_symlinks {
-                if let Ok(target) = conn.resolve_symlink(&node.path, cancel).await {
-                    let resolved_path = if target.as_str().starts_with('/') {
-                        target
-                    } else {
-                        dir.join(target.as_str())?
-                    };
-                    if let Ok(stat_node) = conn.stat(&resolved_path, cancel).await {
-                        node.kind = stat_node.kind;
-                        node.size_bytes = stat_node.size_bytes;
-                        node.modified_at = stat_node.modified_at;
-                    }
-                }
+                dereference_remote_alias(conn, dir, &mut node, cancel).await?;
             }
             let is_folder = node.kind.is_folder_like();
             let sub_path = node.path.clone();
             out.push(node);
             if is_folder {
-                let mut sub = collect_remote_tree(conn, &sub_path, follow_symlinks, cancel).await?;
-                out.append(&mut sub);
+                out.append(
+                    &mut collect_remote_tree(conn, &sub_path, follow_symlinks, cancel).await?,
+                );
             }
         }
         Ok(out)
@@ -2120,15 +2294,7 @@ async fn populate_missing_checksums(
                 };
                 let mut hasher =
                     rusmit_vfs::ChecksumWriter::new(tokio::io::sink(), ChecksumAlgorithm::Sha256);
-                if let Some(streaming) = connection.as_streaming() {
-                    streaming
-                        .download_stream(&req, &mut hasher, None, cancel)
-                        .await?;
-                } else {
-                    DefaultStreamingAdapter(connection.as_ref())
-                        .download_stream(&req, &mut hasher, None, cancel)
-                        .await?;
-                }
+                download_stream_any(connection.as_ref(), &req, &mut hasher, cancel).await?;
                 hasher.finalize_hex()
             }
         };
@@ -2200,17 +2366,30 @@ async fn list_names_at(
     Ok(nodes.into_iter().map(|n| n.name).collect())
 }
 
+async fn ensure_remote_dir_exists(
+    conn: &dyn RemoteConnection,
+    dir: &VfsPath,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    match conn.stat(dir, cancel).await {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind == ErrorKind::NotFound => match conn.mkdir(dir, None, cancel).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(err) => Err(err),
+    }
+}
+
 async fn ensure_parent_dirs(
     endpoint: &SyncEndpoint,
     target_path: &VfsPath,
     cancel: &CancellationToken,
 ) -> RusmitResult<()> {
-    let Some(parent) = target_path.parent() else {
+    let Some(parent) = target_path.parent().filter(|p| !p.is_root()) else {
         return Ok(());
     };
-    if parent.is_root() {
-        return Ok(());
-    }
     match endpoint {
         SyncEndpoint::Local { .. } => {
             tokio::fs::create_dir_all(Path::new(parent.as_str())).await?;
@@ -2229,17 +2408,7 @@ async fn ensure_parent_dirs(
                 {
                     continue;
                 }
-                match connection.stat(&cur, cancel).await {
-                    Ok(_) => {}
-                    Err(err) if err.kind == ErrorKind::NotFound => {
-                        match connection.mkdir(&cur, None, cancel).await {
-                            Ok(()) => {}
-                            Err(e) if e.kind == ErrorKind::AlreadyExists => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
+                ensure_remote_dir_exists(connection.as_ref(), &cur, cancel).await?;
             }
             Ok(())
         }
@@ -2345,13 +2514,7 @@ async fn transfer_local_to_remote(
         total_size: Some(total_size),
         gzipped: false,
     };
-    if let Some(streaming) = conn.as_streaming() {
-        streaming.upload_stream(&req, &mut file, None, cancel).await
-    } else {
-        DefaultStreamingAdapter(conn)
-            .upload_stream(&req, &mut file, None, cancel)
-            .await
-    }
+    upload_stream_any(conn, &req, &mut file, cancel).await
 }
 
 async fn transfer_remote_to_local(
@@ -2379,15 +2542,7 @@ async fn transfer_remote_to_local(
             .open(dst)
             .await?;
         writer.seek(std::io::SeekFrom::Start(resume_offset)).await?;
-        let written = if let Some(streaming) = conn.as_streaming() {
-            streaming
-                .download_stream(&req, &mut writer, None, cancel)
-                .await?
-        } else {
-            DefaultStreamingAdapter(conn)
-                .download_stream(&req, &mut writer, None, cancel)
-                .await?
-        };
+        let written = download_stream_any(conn, &req, &mut writer, cancel).await?;
         writer.flush().await?;
         return Ok(written);
     }
@@ -2403,15 +2558,7 @@ async fn transfer_remote_to_local(
     let temp_path = parent.join(temp_name);
     let res = async {
         let mut writer = tokio::fs::File::create(&temp_path).await?;
-        let written = if let Some(streaming) = conn.as_streaming() {
-            streaming
-                .download_stream(&req, &mut writer, None, cancel)
-                .await?
-        } else {
-            DefaultStreamingAdapter(conn)
-                .download_stream(&req, &mut writer, None, cancel)
-                .await?
-        };
+        let written = download_stream_any(conn, &req, &mut writer, cancel).await?;
         writer.flush().await?;
         drop(writer);
         tokio::fs::rename(&temp_path, dst).await?;
@@ -2455,31 +2602,13 @@ async fn transfer_remote_to_remote(
 
     let dl_fut = Box::pin(async {
         let mut writer = ChecksumWriter::new(duplex_tx, ChecksumAlgorithm::Sha256);
-        let n = if let Some(streaming) = src_conn.as_streaming() {
-            streaming
-                .download_stream(&dl_req, &mut writer, None, cancel)
-                .await?
-        } else {
-            DefaultStreamingAdapter(src_conn)
-                .download_stream(&dl_req, &mut writer, None, cancel)
-                .await?
-        };
+        let n = download_stream_any(src_conn, &dl_req, &mut writer, cancel).await?;
         writer.shutdown().await?;
         let (_inner, _sha256_hex) = writer.into_inner();
         Ok::<u64, RusmitError>(n)
     });
 
-    let ul_fut = Box::pin(async {
-        if let Some(streaming) = dst_conn.as_streaming() {
-            streaming
-                .upload_stream(&ul_req, &mut duplex_rx, None, cancel)
-                .await
-        } else {
-            DefaultStreamingAdapter(dst_conn)
-                .upload_stream(&ul_req, &mut duplex_rx, None, cancel)
-                .await
-        }
-    });
+    let ul_fut = Box::pin(upload_stream_any(dst_conn, &ul_req, &mut duplex_rx, cancel));
 
     let (_, uploaded) = tokio::try_join!(dl_fut, ul_fut)?;
     Ok(uploaded)
@@ -2506,11 +2635,7 @@ async fn copy_stream_chunked<R: tokio::io::AsyncRead + Unpin, W: tokio::io::Asyn
     Ok(total)
 }
 
-fn random_hex_16() -> String {
-    let mut bytes = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
+use crate::random_hex_16;
 
 #[cfg(test)]
 mod tests {
@@ -2526,12 +2651,129 @@ mod tests {
     }
 
     #[test]
-    fn sync_options_defaults_disable_orphan_delete() {
+    fn sync_options_defaults_and_normalize_relative_path_matrix() {
         let opts = SyncOptions::default();
         assert!(!opts.delete_orphaned);
         assert!(!opts.dry_run);
         assert_eq!(opts.direction, SyncDirection::LocalToRemote);
         assert_eq!(opts.criterion, ComparisonCriterion::ModTime);
+
+        let root = VfsPath::parse("/srv/project").expect("root");
+        let vfs_root = VfsPath::root();
+        let nested = VfsPath::parse("/srv/project/sub/file.rs").expect("nested");
+        let outside = VfsPath::parse("/srv/project_extra/file.rs").expect("outside");
+
+        assert_eq!(
+            normalize_relative_path(&root, Some(&root)).expect("self"),
+            ""
+        );
+        assert_eq!(
+            normalize_relative_path(&nested, Some(&root)).expect("child"),
+            "sub/file.rs"
+        );
+        assert_eq!(
+            normalize_relative_path(&nested, Some(&vfs_root)).expect("vfs root"),
+            "srv/project/sub/file.rs"
+        );
+        assert_eq!(
+            normalize_relative_path(&outside, Some(&root)).expect("non-prefix"),
+            "srv/project_extra/file.rs"
+        );
+        assert_eq!(
+            normalize_relative_path(&nested, None).expect("no root"),
+            "srv/project/sub/file.rs"
+        );
+    }
+
+    #[tokio::test]
+    async fn modtime_tolerance_bidirectional_policy_and_execute_with_endpoints() {
+        let cancel = CancellationToken::new();
+        let now = Utc::now();
+        let src_root = VfsPath::parse("/left").expect("l");
+        let dst_root = VfsPath::parse("/right").expect("r");
+
+        // 1. with_modtime_tolerance_secs clamps negative -> 0 and controls ModTime sensitivity
+        let src = vec![file_node(
+            "/left/a.txt",
+            10,
+            Some(now + Duration::seconds(4)),
+        )];
+        let dst = vec![file_node("/right/a.txt", 10, Some(now))];
+
+        let strict_engine = FolderSyncEngine::default().with_modtime_tolerance_secs(-5);
+        assert!(format!("{strict_engine:?}").contains("FolderSyncEngine"));
+        let strict_plan = strict_engine
+            .plan_with_roots(
+                &src,
+                &dst,
+                Some(&src_root),
+                Some(&dst_root),
+                &SyncOptions::default(),
+                &cancel,
+            )
+            .await
+            .expect("strict plan");
+        assert_eq!(strict_plan.actions.len(), 1);
+
+        let tolerant_engine = FolderSyncEngine::new().with_modtime_tolerance_secs(5);
+        let tol_plan = tolerant_engine
+            .plan_with_roots(
+                &src,
+                &dst,
+                Some(&src_root),
+                Some(&dst_root),
+                &SyncOptions::default(),
+                &cancel,
+            )
+            .await
+            .expect("tolerant plan");
+        assert!(tol_plan.actions.is_empty());
+
+        // 2. with_bidirectional_conflict_policy + execute_with_endpoints on real temp dirs
+        let tmp_l = std::env::temp_dir().join(format!("rusmit_cmp_l_{}", uuid::Uuid::new_v4()));
+        let tmp_r = std::env::temp_dir().join(format!("rusmit_cmp_r_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_l).expect("mkdir l");
+        std::fs::create_dir_all(&tmp_r).expect("mkdir r");
+        std::fs::write(tmp_l.join("doc.txt"), b"left-wins").expect("write l");
+        std::fs::write(tmp_r.join("doc.txt"), b"right-loses-longer").expect("write r");
+
+        let ep_l = SyncEndpoint::local(&tmp_l);
+        let ep_r = SyncEndpoint::local(&tmp_r);
+        assert!(format!("{ep_l:?}").contains("Local"));
+        let bi_engine = FolderSyncEngine::new()
+            .with_bidirectional_conflict_policy(SyncConflictPolicy::PreferRight);
+        let bi_opts = SyncOptions {
+            direction: SyncDirection::Bidirectional,
+            criterion: ComparisonCriterion::Size,
+            ..SyncOptions::default()
+        };
+        let l_nodes = collect_endpoint_tree(&ep_l, false, &cancel).await.unwrap();
+        let r_nodes = collect_endpoint_tree(&ep_r, false, &cancel).await.unwrap();
+        let l_vfs = ep_l.root_vfs_path().unwrap();
+        let r_vfs = ep_r.root_vfs_path().unwrap();
+        let bi_plan = bi_engine
+            .plan_with_roots(
+                &l_nodes,
+                &r_nodes,
+                Some(&l_vfs),
+                Some(&r_vfs),
+                &bi_opts,
+                &cancel,
+            )
+            .await
+            .expect("plan_with_roots bi");
+        let rep = bi_engine
+            .execute_with_endpoints(&bi_plan, &bi_opts, &ep_l, &ep_r, &cancel)
+            .await
+            .expect("execute_with_endpoints bi");
+        assert_eq!(rep.transferred_count, 1);
+        assert_eq!(
+            std::fs::read(tmp_l.join("doc.txt")).unwrap(),
+            b"right-loses-longer"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_l);
+        let _ = std::fs::remove_dir_all(&tmp_r);
     }
 
     #[tokio::test]

@@ -678,22 +678,25 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusmit_queue::TransferJob;
+    use rusmit_queue::{JobState, TransferJob};
     use rusmit_vfs::VfsPath;
     use std::collections::HashSet;
+    use std::path::Path;
 
     #[test]
-    fn shortcut_registry_has_close_window_and_zero_duplicates() {
-        let reg = ShortcutRegistry::default_clean_room();
+    fn shortcut_registry_lookups_and_uniqueness_invariants() {
+        let reg = ShortcutRegistry::default();
         let close_win = reg
             .by_command(MenuCommand::CloseWindow)
             .expect("CloseWindow registered");
         assert_eq!(close_win.gpui_keystroke, "shift-cmd-w");
         assert_eq!(close_win.label, "Close Window");
         assert_eq!(
-            reg.by_keystroke("shift-cmd-w").map(|e| e.command),
+            reg.by_keystroke("SHIFT-CMD-W").map(|e| e.command),
             Some(MenuCommand::CloseWindow)
         );
+        assert!(reg.by_keystroke("").is_none());
+        assert!(reg.by_keystroke("cmd-nonexistent").is_none());
 
         let mut cmds = HashSet::new();
         let mut keys = HashSet::new();
@@ -711,27 +714,88 @@ mod tests {
                 );
             }
         }
+        assert_eq!(cmds.len(), reg.entries.len());
     }
 
     #[test]
-    fn app_state_confirm_quit_with_active_transfers() {
-        let mut state = AppState::default();
-        assert!(state.request_quit());
-        assert!(!state.confirm_quit_prompt_open);
+    fn app_state_isolated_windows_lifecycle_and_quit_guards() {
+        let iso_root = Path::new("/tmp/rusmit_isolated_state_test");
+        let mut state = AppState::isolated(iso_root);
+        assert!(state.isolated_mode);
+        assert_eq!(
+            state.preferences.default_local_path,
+            "/tmp/rusmit_isolated_state_test"
+        );
+        assert_eq!(
+            state
+                .active_window()
+                .dual_pane
+                .active_tab()
+                .left_pane
+                .current_path
+                .as_str(),
+            "/tmp/rusmit_isolated_state_test"
+        );
 
-        state.activity_hud.jobs.push(TransferJob::new(
+        let first_win_id = state.active_window().id;
+        let second_idx = state.add_window();
+        assert_eq!(second_idx, 1);
+        assert_ne!(state.active_window().id, first_win_id);
+
+        let win1_tab_token = state
+            .active_window()
+            .dual_pane
+            .active_tab()
+            .cancel_token
+            .clone();
+        assert!(!state.close_window(99));
+        assert!(state.close_window(1));
+        assert!(win1_tab_token.is_cancelled());
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.active_window_index, 0);
+
+        assert!(state.close_window(0));
+        assert_eq!(state.windows.len(), 1);
+        assert_ne!(state.active_window().id, first_win_id);
+
+        assert!(!state.should_confirm_quit());
+        assert!(state.request_quit());
+
+        let mut job = TransferJob::new(
             VfsPath::parse("/a.txt").expect("p"),
             VfsPath::parse("/b.txt").expect("p"),
-        ));
+        );
+        state.activity_hud.jobs.push(job.clone());
         assert!(state.has_active_transfers());
+        assert!(state.should_confirm_quit());
         assert!(!state.request_quit());
         assert!(state.confirm_quit_prompt_open);
 
         state.cancel_quit();
         assert!(!state.confirm_quit_prompt_open);
-
-        assert!(!state.request_quit());
         assert!(state.confirm_quit());
         assert!(!state.confirm_quit_prompt_open);
+
+        state.preferences.confirm_quit_with_active_transfers = false;
+        assert!(!state.should_confirm_quit());
+        state.preferences.confirm_quit_with_active_transfers = true;
+
+        job.transition_to(JobState::Running).expect("run");
+        job.transition_to(JobState::Completed).expect("done");
+        state.activity_hud.jobs = vec![job];
+        assert!(!state.has_active_transfers());
+        assert!(state.request_quit());
+
+        state.remote_editor.open = true;
+        state.remote_editor.edit_content("unsaved buffer");
+        assert_eq!(
+            state.remote_editor.request_close(),
+            CloseEditorGuard::ConfirmSaveDiscardCancel
+        );
+        state.remote_editor.mark_saved();
+        assert_eq!(
+            state.remote_editor.request_close(),
+            CloseEditorGuard::AllowImmediate
+        );
     }
 }

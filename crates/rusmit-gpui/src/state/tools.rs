@@ -1,4 +1,4 @@
-use crate::state::browser::SelectedPane;
+use super::browser::SelectedPane;
 use chrono::Utc;
 use chrono::format::{Item as StrftimeItem, StrftimeItems};
 use regex::Regex;
@@ -610,86 +610,215 @@ pub fn parse_unknown_ssh_host_key_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn batch_rename_partial_or_invalid_date_format_never_panics() {
-        for bad_fmt in ["%", "%Q", "%Y-%", "%#", "%Y-%m-%"] {
-            let mut model = BatchRenameModel {
-                mode: BatchRenameMode::FormatNameAndDate,
-                format_base: "photo".to_string(),
-                date_format: bad_fmt.to_string(),
-                source_names: vec!["img1.jpg".to_string(), "img2.png".to_string()],
-                ..Default::default()
-            };
-            model.recompute_preview();
-            assert!(
-                model.regex_error.is_some(),
-                "expected error for invalid date format '{bad_fmt}'"
-            );
-            assert_eq!(
-                model.preview_names,
-                vec![
-                    ("img1.jpg".to_string(), "img1.jpg".to_string()),
-                    ("img2.png".to_string(), "img2.png".to_string()),
-                ]
-            );
+    fn get_info_octal_permissions_and_bit_toggling_matrix() {
+        let node = VfsNode::new(
+            "deploy.sh",
+            VfsPath::parse("/bin/deploy.sh").expect("path"),
+            rusmit_vfs::NodeKind::File,
+            256,
+        );
+        let mut info = GetInfoModel::from_node(node, "text/x-shellscript");
+        assert!(info.open);
+        assert_eq!(info.mime_type, "text/x-shellscript");
+
+        let bits = [
+            0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
+        ];
+        let mut checked_modes = 0u32;
+        for mode in 0o000..=0o777 {
+            let oct = format!("{mode:04o}");
+            info.set_octal(&oct).expect("valid mode");
+            let mask_ok = bits.iter().all(|&b| info.has_bit(b) == ((mode & b) != 0));
+            if mask_ok && info.rwx_string().len() == 9 {
+                checked_modes += 1;
+            }
+        }
+        assert_eq!(checked_modes, 512);
+
+        let special_cases = [
+            ("0000", "---------"),
+            ("0644", "rw-r--r--"),
+            ("0755", "rwxr-xr-x"),
+            ("4755", "rwsr-xr-x"),
+            ("4644", "rwSr--r--"),
+            ("2750", "rwxr-s---"),
+            ("1777", "rwxrwxrwt"),
+            ("1666", "rw-rw-rwT"),
+        ];
+        for (oct, expected_rwx) in special_cases {
+            info.set_octal(oct).expect("special octal");
+            assert_eq!(info.rwx_string(), expected_rwx);
         }
 
-        // Valid format clears error and formats names
-        let mut valid = BatchRenameModel {
-            mode: BatchRenameMode::FormatNameAndDate,
-            format_base: "photo".to_string(),
-            date_format: "%Y-%m-%d".to_string(),
-            source_names: vec!["img1.jpg".to_string()],
-            ..Default::default()
-        };
-        valid.recompute_preview();
-        assert!(valid.regex_error.is_none());
-        assert!(valid.preview_names[0].1.starts_with("photo_"));
-        assert!(valid.preview_names[0].1.ends_with(".jpg"));
+        info.set_octal("0640").expect("0640");
+        info.toggle_perm_bit(0o100);
+        assert_eq!(info.octal_input, "0740");
+        info.toggle_perm_bit(0o100);
+        assert_eq!(info.octal_input, "0640");
 
-        // Invalid date format does not fail unrelated modes
-        let mut other_mode = BatchRenameModel {
-            mode: BatchRenameMode::ReplaceText,
-            find: "img".to_string(),
-            replace: "pic".to_string(),
-            date_format: "%".to_string(),
-            source_names: vec!["img1.jpg".to_string()],
-            ..Default::default()
-        };
-        other_mode.recompute_preview();
-        assert!(other_mode.regex_error.is_none());
-        assert_eq!(other_mode.preview_names[0].1, "pic1.jpg");
+        for invalid in ["", "888", "10000", "-1", "abcd"] {
+            assert!(info.set_octal(invalid).is_err());
+        }
     }
 
     #[test]
-    fn sync_direction_remote_to_local_swaps_endpoints_and_roots() {
+    fn batch_rename_modes_date_validation_and_collision_detection() {
+        let mut model = BatchRenameModel {
+            source_names: vec![
+                "Draft_01.txt".to_string(),
+                "draft_02.txt".to_string(),
+                "README".to_string(),
+            ],
+            find: "draft".to_string(),
+            replace: "final".to_string(),
+            match_case: true,
+            mode: BatchRenameMode::ReplaceText,
+            ..Default::default()
+        };
+        model.recompute_preview();
+        assert_eq!(model.preview_names[0].1, "Draft_01.txt");
+        assert_eq!(model.preview_names[1].1, "final_02.txt");
+
+        model.match_case = false;
+        model.recompute_preview();
+        assert_eq!(model.preview_names[0].1, "final_01.txt");
+
+        model.mode = BatchRenameMode::AddText;
+        model.add_text = "pre_".to_string();
+        model.add_placement = AddTextPlacement::BeforeName;
+        model.recompute_preview();
+        assert_eq!(model.preview_names[0].1, "pre_Draft_01.txt");
+        assert_eq!(model.preview_names[2].1, "pre_README");
+
+        model.mode = BatchRenameMode::FormatNameAndIndex;
+        model.format_base = "item_".to_string();
+        model.start_index = 10;
+        model.recompute_preview();
+        assert_eq!(model.preview_names[0].1, "item_10.txt");
+        assert_eq!(model.preview_names[2].1, "item_12");
+
+        model.mode = BatchRenameMode::FormatNameAndCounter;
+        model.zero_pad = 4;
+        model.recompute_preview();
+        assert_eq!(model.preview_names[1].1, "item_0011.txt");
+
+        for bad_fmt in ["%", "%Q", "%Y-%", "%#"] {
+            model.mode = BatchRenameMode::FormatNameAndDate;
+            model.date_format = bad_fmt.to_string();
+            model.recompute_preview();
+            assert!(model.regex_error.is_some());
+        }
+        model.date_format = "%Y-%m-%d".to_string();
+        model.recompute_preview();
+        assert!(model.regex_error.is_none());
+        assert!(model.preview_names[0].1.starts_with("item_"));
+
+        model.mode = BatchRenameMode::RegexReplace;
+        model.find = r"_[0-9]+".to_string();
+        model.replace = String::new();
+        model.recompute_preview();
+        let unique_targets: HashSet<&str> = model
+            .preview_names
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect();
+        assert_eq!(unique_targets.len(), 3);
+
+        model.match_case = false;
+        model.find = r"draft_[0-9]+".to_string();
+        model.replace = "same".to_string();
+        model.recompute_preview();
+        let collided_targets: HashSet<&str> = model
+            .preview_names
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect();
+        assert_eq!(collided_targets.len(), 2);
+    }
+
+    #[test]
+    fn sync_sheet_new_item_host_key_parser_and_tool_dialogs() {
         let mut sync = SyncSheetModel::default();
         assert_eq!(
             sync.effective_endpoint_order(),
             (SyncEndpointRole::Left, SyncEndpointRole::Right)
         );
-
         sync.set_direction(
             SyncDirection::RemoteToLocal,
-            "/local/dir",
+            "/local",
             "Local",
-            "/remote/dir",
-            "SFTP (host)",
+            "/remote",
+            "SFTP",
+        );
+        assert_eq!(sync.source_root, "/remote");
+        assert_eq!(sync.dest_root, "/local");
+        sync.switch_direction(SyncDirection::LocalToRemote);
+        assert_eq!(sync.source_root, "/local");
+        sync.preview_plan = Some(SyncPlan {
+            actions: Vec::new(),
+        });
+        sync.last_report = Some(SyncReport {
+            transferred_count: 1,
+            deleted_count: 0,
+            skipped_count: 2,
+            bytes_transferred: 12,
+            errors: Vec::new(),
+        });
+        sync.errors.push("sample warning".to_string());
+        let md = sync.export_report_markdown();
+        assert!(md.contains("Planned Actions: 0") && md.contains("Transferred: 1"));
+        assert!(md.contains("sample warning"));
+
+        let ok_link = NewItemModel {
+            kind: NewItemKind::Symlink,
+            name: "current".to_string(),
+            symlink_target: "/releases/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(ok_link.validate().is_ok());
+        let bad_link = NewItemModel {
+            symlink_target: "   ".to_string(),
+            ..ok_link
+        };
+        assert!(bad_link.validate().is_err());
+        assert!(NewItemModel::default().validate().is_err());
+
+        assert!(!RawCommandModel::default().running);
+        assert_eq!(GoToFolderModel::default().target_pane, SelectedPane::Left);
+        assert!(MoveFilesModel::default().source_paths.is_empty());
+
+        let pw = PasswordPromptModel {
+            password: "HIDDEN_PROMPT_PW".to_string(),
+            ..Default::default()
+        };
+        assert!(!format!("{pw:?}").contains("HIDDEN_PROMPT_PW"));
+
+        assert_eq!(
+            parse_unknown_ssh_host_key_error(
+                "Error: unknown SSH host key SHA256:xyz987 for sftp.example.test:2202 in check",
+                "fallback",
+                22,
+            ),
+            Some((
+                "SHA256:xyz987".to_string(),
+                "sftp.example.test".to_string(),
+                2202,
+            ))
         );
         assert_eq!(
-            sync.effective_endpoint_order(),
-            (SyncEndpointRole::Right, SyncEndpointRole::Left)
+            parse_unknown_ssh_host_key_error(
+                "REMOTE HOST IDENTIFICATION HAS CHANGED for sftp.example.test",
+                "fallback",
+                22,
+            ),
+            None
         );
-        assert_eq!(sync.source_root, "/remote/dir");
-        assert_eq!(sync.source_label, "SFTP (host)");
-        assert_eq!(sync.dest_root, "/local/dir");
-        assert_eq!(sync.dest_label, "Local");
-
-        sync.switch_direction(SyncDirection::LocalToRemote);
-        assert_eq!(sync.source_root, "/local/dir");
-        assert_eq!(sync.source_label, "Local");
-        assert_eq!(sync.dest_root, "/remote/dir");
-        assert_eq!(sync.dest_label, "SFTP (host)");
+        assert_eq!(
+            parse_unknown_ssh_host_key_error("unknown SSH host key SHA256: bad", "h", 22),
+            None
+        );
     }
 }

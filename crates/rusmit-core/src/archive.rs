@@ -99,6 +99,29 @@ pub trait ZipArchiveService: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalZipArchiveService;
 
+async fn spawn_zip_blocking<T, F>(f: F) -> RusmitResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> RusmitResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        RusmitError::new(
+            crate::error::ErrorKind::Internal,
+            format!("zip task panicked: {e}"),
+        )
+    })?
+}
+
+fn map_zip_read_io_error(e: std::io::Error) -> RusmitError {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("authentication") {
+        RusmitError::auth_failed(format!("ZIP decryption failed: {msg}"))
+    } else {
+        RusmitError::from(e)
+    }
+}
+
 impl LocalZipArchiveService {
     pub fn new() -> Self {
         Self
@@ -121,16 +144,10 @@ impl LocalZipArchiveService {
         let password = password.map(str::to_string);
         let cancel = cancel.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawn_zip_blocking(move || {
             read_entry_decrypted_blocking(&archive_path, &entry_name, password.as_deref(), &cancel)
         })
         .await
-        .map_err(|e| {
-            RusmitError::new(
-                crate::error::ErrorKind::Internal,
-                format!("zip task panicked: {e}"),
-            )
-        })?
     }
 
     pub async fn extract_all(
@@ -148,16 +165,10 @@ impl LocalZipArchiveService {
         let password = password.map(str::to_string);
         let cancel = cancel.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawn_zip_blocking(move || {
             extract_all_blocking(&archive_path, &dest_dir, password.as_deref(), &cancel)
         })
         .await
-        .map_err(|e| {
-            RusmitError::new(
-                crate::error::ErrorKind::Internal,
-                format!("zip task panicked: {e}"),
-            )
-        })?
     }
 
     pub async fn create_from_paths(
@@ -188,7 +199,7 @@ impl LocalZipArchiveService {
         let password = password.map(str::to_string);
         let cancel = cancel.clone();
 
-        tokio::task::spawn_blocking(move || {
+        spawn_zip_blocking(move || {
             create_from_paths_blocking(
                 &archive_path,
                 &owned_sources,
@@ -198,12 +209,6 @@ impl LocalZipArchiveService {
             )
         })
         .await
-        .map_err(|e| {
-            RusmitError::new(
-                crate::error::ErrorKind::Internal,
-                format!("zip task panicked: {e}"),
-            )
-        })?
     }
 }
 
@@ -211,14 +216,7 @@ impl LocalZipArchiveService {
 impl ZipArchiveService for LocalZipArchiveService {
     async fn open(&self, archive_path: &Path) -> RusmitResult<Vec<ZipEntryMeta>> {
         let archive_path = archive_path.to_path_buf();
-        tokio::task::spawn_blocking(move || open_blocking(&archive_path))
-            .await
-            .map_err(|e| {
-                RusmitError::new(
-                    crate::error::ErrorKind::Internal,
-                    format!("zip task panicked: {e}"),
-                )
-            })?
+        spawn_zip_blocking(move || open_blocking(&archive_path)).await
     }
 
     async fn write_entries(
@@ -231,14 +229,7 @@ impl ZipArchiveService for LocalZipArchiveService {
         }
         let archive_path = archive_path.to_path_buf();
         let entries = entries.to_vec();
-        tokio::task::spawn_blocking(move || write_entries_blocking(&archive_path, &entries))
-            .await
-            .map_err(|e| {
-                RusmitError::new(
-                    crate::error::ErrorKind::Internal,
-                    format!("zip task panicked: {e}"),
-                )
-            })?
+        spawn_zip_blocking(move || write_entries_blocking(&archive_path, &entries)).await
     }
 }
 
@@ -262,38 +253,48 @@ fn map_zip_error(err: ZipError) -> RusmitError {
     }
 }
 
+fn decode_aes_extra_field(payload: &[u8]) -> Option<AesStrength> {
+    if payload.len() != 7 {
+        return None;
+    }
+    let vendor_id = u16::from_le_bytes([payload[2], payload[3]]);
+    if vendor_id != 0x4541 {
+        return None;
+    }
+    let strength = match payload[4] {
+        0x01 => AesStrength::Aes128,
+        0x02 => AesStrength::Aes192,
+        0x03 => AesStrength::Aes256,
+        _ => AesStrength::None,
+    };
+    Some(strength)
+}
+
 fn parse_aes_strength_from_extra(encrypted: bool, extra_data: Option<&[u8]>) -> AesStrength {
     if !encrypted {
         return AesStrength::None;
     }
-    if let Some(data) = extra_data {
-        let mut idx = 0usize;
-        while idx + 4 <= data.len() {
-            let header_id = u16::from_le_bytes([data[idx], data[idx + 1]]);
-            let size = u16::from_le_bytes([data[idx + 2], data[idx + 3]]) as usize;
-            let payload_start = idx + 4;
-            let Some(payload_end) = payload_start.checked_add(size) else {
-                break;
-            };
-            if payload_end > data.len() {
-                break;
-            }
-            if header_id == 0x9901 && size == 7 {
-                let vendor_id =
-                    u16::from_le_bytes([data[payload_start + 2], data[payload_start + 3]]);
-                if vendor_id == 0x4541 {
-                    return match data[payload_start + 4] {
-                        0x01 => AesStrength::Aes128,
-                        0x02 => AesStrength::Aes192,
-                        0x03 => AesStrength::Aes256,
-                        _ => AesStrength::None,
-                    };
-                }
-            }
-            idx = payload_end;
+    let Some(data) = extra_data else {
+        return AesStrength::None;
+    };
+    let mut idx = 0usize;
+    while idx + 4 <= data.len() {
+        let header_id = u16::from_le_bytes([data[idx], data[idx + 1]]);
+        let size = u16::from_le_bytes([data[idx + 2], data[idx + 3]]) as usize;
+        let Some(payload_end) = (idx + 4).checked_add(size) else {
+            break;
+        };
+        if payload_end > data.len() {
+            break;
         }
+        if let (0x9901, Some(strength)) = (
+            header_id,
+            decode_aes_extra_field(&data[idx + 4..payload_end]),
+        ) {
+            return strength;
+        }
+        idx = payload_end;
     }
-    // Legacy ZipCrypto or unspecified encryption: default indicator
     AesStrength::None
 }
 
@@ -332,7 +333,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn open_blocking(archive_path: &Path) -> RusmitResult<Vec<ZipEntryMeta>> {
+fn open_existing_zip_archive(archive_path: &Path) -> RusmitResult<ZipArchive<BufReader<File>>> {
     if !archive_path.exists() {
         return Err(RusmitError::not_found(format!(
             "ZIP archive not found: {}",
@@ -340,7 +341,11 @@ fn open_blocking(archive_path: &Path) -> RusmitResult<Vec<ZipEntryMeta>> {
         )));
     }
     let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(map_zip_error)?;
+    ZipArchive::new(BufReader::new(file)).map_err(map_zip_error)
+}
+
+fn open_blocking(archive_path: &Path) -> RusmitResult<Vec<ZipEntryMeta>> {
+    let mut archive = open_existing_zip_archive(archive_path)?;
     let mut out = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(map_zip_error)?;
@@ -397,14 +402,7 @@ fn read_entry_decrypted_blocking(
     if cancel.is_cancelled() {
         return Err(RusmitError::cancelled("zip read_entry_decrypted cancelled"));
     }
-    if !archive_path.exists() {
-        return Err(RusmitError::not_found(format!(
-            "ZIP archive not found: {}",
-            archive_path.display()
-        )));
-    }
-    let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(map_zip_error)?;
+    let mut archive = open_existing_zip_archive(archive_path)?;
 
     // Inspect raw entry first to validate path and detect missing entry vs auth error cleanly.
     {
@@ -429,17 +427,7 @@ fn read_entry_decrypted_blocking(
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("zip read_entry_decrypted cancelled"));
         }
-        let n = entry.read(&mut buf).map_err(|e| {
-            // zip crate surfaces InvalidPassword or corrupt AEAD MAC via io::Error on read
-            let msg = e.to_string();
-            if msg.to_ascii_lowercase().contains("password")
-                || msg.to_ascii_lowercase().contains("authentication")
-            {
-                RusmitError::auth_failed(format!("ZIP decryption failed: {msg}"))
-            } else {
-                RusmitError::from(e)
-            }
-        })?;
+        let n = entry.read(&mut buf).map_err(map_zip_read_io_error)?;
         if n == 0 {
             break;
         }
@@ -457,16 +445,8 @@ fn extract_all_blocking(
     if cancel.is_cancelled() {
         return Err(RusmitError::cancelled("zip extract_all cancelled"));
     }
-    if !archive_path.exists() {
-        return Err(RusmitError::not_found(format!(
-            "ZIP archive not found: {}",
-            archive_path.display()
-        )));
-    }
-
     // Pre-validate every entry path before creating any files on disk (ZipSlip fail-closed).
-    let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(map_zip_error)?;
+    let mut archive = open_existing_zip_archive(archive_path)?;
     for i in 0..archive.len() {
         let raw = archive.by_index_raw(i).map_err(map_zip_error)?;
         ZipEntryMeta::validate_entry_path(raw.name())?;
@@ -507,16 +487,7 @@ fn extract_all_blocking(
                 let _ = fs::remove_file(&out_path);
                 return Err(RusmitError::cancelled("zip extract_all cancelled"));
             }
-            let n = entry.read(&mut buf).map_err(|e| {
-                let msg = e.to_string();
-                if msg.to_ascii_lowercase().contains("password")
-                    || msg.to_ascii_lowercase().contains("authentication")
-                {
-                    RusmitError::auth_failed(format!("ZIP decryption failed: {msg}"))
-                } else {
-                    RusmitError::from(e)
-                }
-            })?;
+            let n = entry.read(&mut buf).map_err(map_zip_read_io_error)?;
             if n == 0 {
                 break;
             }
@@ -657,163 +628,359 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
 
-    #[test]
-    fn zip_archive_contract_shapes() {
-        let meta = ZipEntryMeta {
-            file_name: "docs/readme.txt".to_string(),
-            compressed_size: 128,
-            uncompressed_size: 256,
-            encryption: AesStrength::Aes256,
-        };
-        assert!(ZipEntryMeta::validate_entry_path(&meta.file_name).is_ok());
-        assert_eq!(meta.encryption.key_bits(), 256);
+    fn build_aes_extra(vendor: [u8; 2], mode: u8) -> Vec<u8> {
+        vec![
+            0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB, // preceding non-AES extra block
+            0x01, 0x99, 0x07, 0x00, 0x02, 0x00, vendor[0], vendor[1], mode, 0x08, 0x00,
+        ]
     }
 
     #[test]
-    fn zip_entry_rejects_traversal() {
-        let err = ZipEntryMeta::validate_entry_path("../etc/passwd")
-            .expect_err("traversal must be rejected");
-        assert_eq!(err.kind, ErrorKind::InvalidPath);
-        assert!(ZipEntryMeta::validate_entry_path("/abs/file").is_err());
-        assert!(ZipEntryMeta::validate_entry_path("C:\\evil.txt").is_err());
+    fn zip_meta_aes_extra_error_mapping_and_temp_guard_matrix() {
+        let strength_cases = [
+            (AesStrength::None, 0u16, None),
+            (AesStrength::Aes128, 128, Some(AesMode::Aes128)),
+            (AesStrength::Aes192, 192, Some(AesMode::Aes192)),
+            (AesStrength::Aes256, 256, Some(AesMode::Aes256)),
+        ];
+        let mut s_checked = 0usize;
+        for (st, bits, mode) in &strength_cases {
+            assert_eq!(st.key_bits(), *bits);
+            assert_eq!(st.to_zip_aes_mode(), *mode);
+            let stream = AesZipDecryptStream::new("payload.bin", *st);
+            assert_eq!(stream.strength, *st);
+            s_checked += 1;
+        }
+        assert_eq!(s_checked, 4);
+
+        let path_cases = [
+            ("docs/readme.txt", true),
+            ("nested/dir/", true),
+            ("", false),
+            ("bad\0name.txt", false),
+            ("/abs/file.txt", false),
+            ("\\win\\abs.txt", false),
+            ("../etc/passwd", false),
+            ("a/../../b", false),
+            ("C:\\evil.txt", false),
+        ];
+        for (p, ok) in &path_cases {
+            assert_eq!(ZipEntryMeta::validate_entry_path(p).is_ok(), *ok);
+        }
+
+        let extra_128 = build_aes_extra([0x41, 0x45], 0x01);
+        let extra_192 = build_aes_extra([0x41, 0x45], 0x02);
+        let extra_256 = build_aes_extra([0x41, 0x45], 0x03);
+        let extra_unk = build_aes_extra([0x41, 0x45], 0x7F);
+        let extra_bad_vendor = build_aes_extra([0x00, 0x00], 0x03);
+        let extra_trunc = vec![0x01, 0x99, 0x10, 0x00, 0x01];
+        assert_eq!(
+            parse_aes_strength_from_extra(false, Some(&extra_256)),
+            AesStrength::None
+        );
+        assert_eq!(parse_aes_strength_from_extra(true, None), AesStrength::None);
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_128)),
+            AesStrength::Aes128
+        );
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_192)),
+            AesStrength::Aes192
+        );
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_256)),
+            AesStrength::Aes256
+        );
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_unk)),
+            AesStrength::None
+        );
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_bad_vendor)),
+            AesStrength::None
+        );
+        assert_eq!(
+            parse_aes_strength_from_extra(true, Some(&extra_trunc)),
+            AesStrength::None
+        );
+
+        assert_eq!(
+            map_zip_error(ZipError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "x"
+            )))
+            .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            map_zip_error(ZipError::InvalidPassword).kind,
+            ErrorKind::AuthenticationFailed
+        );
+        assert_eq!(
+            map_zip_error(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)).kind,
+            ErrorKind::AuthenticationFailed
+        );
+        assert_eq!(
+            map_zip_error(ZipError::UnsupportedArchive("other")).kind,
+            ErrorKind::MalformedResponse
+        );
+        assert_eq!(
+            map_zip_error(ZipError::FileNotFound).kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            map_zip_error(ZipError::InvalidArchive("bad".into())).kind,
+            ErrorKind::MalformedResponse
+        );
+
+        let tmp_p = temp_archive_path(Path::new("relative.zip"));
+        assert!(tmp_p.to_string_lossy().contains(".relative.zip.tmp."));
+        let guard_file = std::env::temp_dir().join(format!("rusmit_guard_{}", Uuid::new_v4()));
+        fs::write(&guard_file, b"tmp").expect("write guard");
+        drop(TempFileGuard::new(guard_file.clone()));
+        assert!(!guard_file.exists());
     }
 
-    #[test]
-    fn aes_strength_enum_maps_256() {
-        let stream = AesZipDecryptStream::new("secret.bin", AesStrength::Aes256);
-        assert_eq!(stream.strength, AesStrength::Aes256);
-        assert_eq!(stream.strength.key_bits(), 256);
-    }
-
-    #[tokio::test]
-    async fn local_zip_aes256_roundtrip_and_wrong_password_rejected() {
-        let tmp_dir = std::env::temp_dir().join(format!("rusmit_zip_test_{}", Uuid::new_v4()));
-        fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        let src_file = tmp_dir.join("secret.txt");
-        fs::write(&src_file, b"top secret payload 12345").expect("write source");
-        let zip_path = tmp_dir.join("bundle.zip");
-        let extract_dir = tmp_dir.join("out");
-
-        let svc = LocalZipArchiveService::new();
+    async fn verify_zip_mode_roundtrip(
+        svc: &LocalZipArchiveService,
+        tmp_dir: &Path,
+        single_src: &Path,
+        idx: usize,
+        strength: AesStrength,
+        pw: Option<&str>,
+    ) {
         let cancel = CancellationToken::new();
-
+        let zip_path = tmp_dir.join(format!("bundle_{idx}.zip"));
         svc.create_from_paths(
             &zip_path,
-            &[(src_file.as_path(), "docs/secret.txt".to_string())],
-            Some("correct-horse-battery"),
-            AesStrength::Aes256,
+            &[
+                (single_src, "docs/note.txt".to_string()),
+                (tmp_dir.join("tree").as_path(), "tree".to_string()),
+            ],
+            pw,
+            strength,
             &cancel,
         )
         .await
-        .expect("create encrypted zip");
+        .expect("create_from_paths");
 
-        let entries = svc.open(&zip_path).await.expect("open zip");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].file_name, "docs/secret.txt");
-        assert_eq!(entries[0].encryption, AesStrength::Aes256);
+        let entries = svc.open(&zip_path).await.expect("open");
+        assert!(entries.len() >= 3);
+        let note_meta = entries
+            .iter()
+            .find(|e| e.file_name == "docs/note.txt")
+            .expect("note");
+        assert_eq!(note_meta.encryption, strength);
 
-        let decrypted = svc
-            .read_entry_decrypted(
-                &zip_path,
-                "docs/secret.txt",
-                Some("correct-horse-battery"),
-                &cancel,
-            )
+        let bytes = svc
+            .read_entry_decrypted(&zip_path, "docs/note.txt", pw, &cancel)
             .await
-            .expect("decrypt with right password");
-        assert_eq!(decrypted, b"top secret payload 12345");
+            .expect("decrypt");
+        assert_eq!(bytes, b"top secret payload 12345");
 
-        let wrong_pw = svc
-            .read_entry_decrypted(&zip_path, "docs/secret.txt", Some("wrong-pw"), &cancel)
-            .await
-            .expect_err("wrong password must fail");
-        assert_eq!(wrong_pw.kind, ErrorKind::AuthenticationFailed);
+        if pw.is_some() {
+            assert_eq!(
+                svc.read_entry_decrypted(&zip_path, "docs/note.txt", Some("wrong"), &cancel)
+                    .await
+                    .expect_err("wrong pw")
+                    .kind,
+                ErrorKind::AuthenticationFailed
+            );
+            assert_eq!(
+                svc.read_entry_decrypted(&zip_path, "docs/note.txt", None, &cancel)
+                    .await
+                    .expect_err("missing pw")
+                    .kind,
+                ErrorKind::AuthenticationFailed
+            );
+        }
 
-        let missing_pw = svc
-            .read_entry_decrypted(&zip_path, "docs/secret.txt", None, &cancel)
-            .await
-            .expect_err("missing password must fail");
-        assert_eq!(missing_pw.kind, ErrorKind::AuthenticationFailed);
-
+        let out_dir = tmp_dir.join(format!("out_{idx}"));
         let extracted = svc
-            .extract_all(
-                &zip_path,
-                &extract_dir,
-                Some("correct-horse-battery"),
-                &cancel,
-            )
+            .extract_all(&zip_path, &out_dir, pw, &cancel)
             .await
-            .expect("extract all");
-        assert_eq!(extracted.len(), 1);
+            .expect("ext");
+        assert!(extracted.len() >= 3);
         assert_eq!(
-            fs::read(extract_dir.join("docs/secret.txt")).expect("read extracted"),
-            b"top secret payload 12345"
+            fs::read(out_dir.join("tree/sub/hello.txt")).expect("read nested"),
+            b"nested payload"
         );
+    }
 
+    #[tokio::test]
+    async fn local_zip_service_aes_strengths_nested_dirs_and_write_entries_matrix() {
+        let tmp_dir = std::env::temp_dir().join(format!("rusmit_zip_mat_{}", Uuid::new_v4()));
+        let nested_src = tmp_dir.join("tree/sub");
+        fs::create_dir_all(&nested_src).expect("mkdir");
+        fs::write(nested_src.join("hello.txt"), b"nested payload").expect("write nested");
+        let single_src = tmp_dir.join("note.txt");
+        fs::write(&single_src, b"top secret payload 12345").expect("write single");
+
+        let svc = LocalZipArchiveService::new();
+        let skel_zip = tmp_dir.join("skeleton.zip");
+        svc.write_entries(
+            &skel_zip,
+            &[
+                ZipEntryMeta {
+                    file_name: "docs/".to_string(),
+                    compressed_size: 0,
+                    uncompressed_size: 0,
+                    encryption: AesStrength::None,
+                },
+                ZipEntryMeta {
+                    file_name: "docs/empty.txt".to_string(),
+                    compressed_size: 0,
+                    uncompressed_size: 0,
+                    encryption: AesStrength::None,
+                },
+            ],
+        )
+        .await
+        .expect("write_entries");
+        assert_eq!(svc.open(&skel_zip).await.expect("open skel").len(), 2);
+
+        let modes = [
+            (AesStrength::None, None),
+            (AesStrength::Aes128, Some("dummy-pass-128")),
+            (AesStrength::Aes192, Some("dummy-pass-192")),
+            (AesStrength::Aes256, Some("dummy-pass-256")),
+        ];
+        let mut tested = 0usize;
+        for (idx, (strength, pw)) in modes.iter().enumerate() {
+            verify_zip_mode_roundtrip(&svc, &tmp_dir, &single_src, idx, *strength, *pw).await;
+            tested += 1;
+        }
+        assert_eq!(tested, modes.len());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
-    async fn local_zip_rejects_zipslip_and_corrupt_and_cleans_temp_on_cancel() {
+    async fn local_zip_negative_missing_corrupt_zipslip_and_cancel_matrix() {
         let tmp_dir = std::env::temp_dir().join(format!("rusmit_zip_neg_{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let svc = LocalZipArchiveService::new();
         let cancel = CancellationToken::new();
 
-        // Corrupt ZIP -> MalformedResponse
-        let corrupt = tmp_dir.join("corrupt.zip");
-        fs::write(&corrupt, b"NOT_A_ZIP_HEADER").expect("write corrupt");
-        let err = svc.open(&corrupt).await.expect_err("corrupt zip must fail");
-        assert_eq!(err.kind, ErrorKind::MalformedResponse);
+        let missing_zip = tmp_dir.join("missing.zip");
+        assert_eq!(
+            svc.open(&missing_zip).await.unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            svc.read_entry_decrypted(&missing_zip, "a.txt", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            svc.extract_all(&missing_zip, &tmp_dir.join("o"), None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
 
-        // Craft ZipSlip archive directly with zip::ZipWriter raw name
-        let slip_zip = tmp_dir.join("slip.zip");
-        {
-            let f = File::create(&slip_zip).expect("create slip zip");
-            let mut w = ZipWriter::new(f);
-            w.start_file("../escaped.txt", SimpleFileOptions::default())
-                .expect("start slip entry");
-            w.write_all(b"evil").expect("write slip entry");
-            w.finish().expect("finish slip");
-        }
-        let open_err = svc
-            .open(&slip_zip)
-            .await
-            .expect_err("ZipSlip must fail on open");
-        assert_eq!(open_err.kind, ErrorKind::InvalidPath);
-
-        let extract_err = svc
-            .extract_all(&slip_zip, &tmp_dir.join("extract"), None, &cancel)
-            .await
-            .expect_err("ZipSlip must fail on extract_all");
-        assert_eq!(extract_err.kind, ErrorKind::InvalidPath);
-        assert!(!tmp_dir.join("escaped.txt").exists());
-
-        // Cancelled create_from_paths leaves no archive or .tmp.* leftover
         let src = tmp_dir.join("in.txt");
         fs::write(&src, b"data").expect("write src");
-        let aborted_zip = tmp_dir.join("aborted.zip");
-        let pre_cancel = CancellationToken::new();
-        pre_cancel.cancel();
-        let cancel_err = svc
+        let bad_aes = svc
             .create_from_paths(
-                &aborted_zip,
-                &[(src.as_path(), "in.txt".to_string())],
+                &tmp_dir.join("b.zip"),
+                &[(src.as_path(), "in.txt".into())],
+                Some(""),
+                AesStrength::Aes256,
+                &cancel,
+            )
+            .await;
+        assert_eq!(bad_aes.unwrap_err().kind, ErrorKind::ConfigurationInvalid);
+        let no_src = svc
+            .create_from_paths(
+                &tmp_dir.join("n.zip"),
+                &[(tmp_dir.join("x").as_path(), "x".into())],
                 None,
                 AesStrength::None,
-                &pre_cancel,
+                &cancel,
+            )
+            .await;
+        assert_eq!(no_src.unwrap_err().kind, ErrorKind::NotFound);
+
+        let corrupt = tmp_dir.join("corrupt.zip");
+        fs::write(&corrupt, b"NOT_A_ZIP_HEADER").expect("write corrupt");
+        assert_eq!(
+            svc.open(&corrupt).await.unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+
+        let slip_zip = tmp_dir.join("slip.zip");
+        {
+            let mut w = ZipWriter::new(File::create(&slip_zip).expect("slip file"));
+            w.start_file("../escaped.txt", SimpleFileOptions::default())
+                .expect("slip entry");
+            w.write_all(b"evil").expect("write");
+            w.finish().expect("finish");
+        }
+        assert_eq!(
+            svc.open(&slip_zip).await.unwrap_err().kind,
+            ErrorKind::InvalidPath
+        );
+        assert_eq!(
+            svc.extract_all(&slip_zip, &tmp_dir.join("extract"), None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
+        );
+        assert!(!tmp_dir.join("escaped.txt").exists());
+
+        let valid_zip = tmp_dir.join("valid.zip");
+        svc.create_from_paths(
+            &valid_zip,
+            &[(src.as_path(), "in.txt".into())],
+            None,
+            AesStrength::None,
+            &cancel,
+        )
+        .await
+        .expect("valid zip");
+        assert_eq!(
+            svc.read_entry_decrypted(&valid_zip, "absent.txt", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        let pre = CancellationToken::new();
+        pre.cancel();
+        let aborted = tmp_dir.join("aborted.zip");
+        assert_eq!(
+            svc.create_from_paths(
+                &aborted,
+                &[(src.as_path(), "in.txt".into())],
+                None,
+                AesStrength::None,
+                &pre
             )
             .await
-            .expect_err("cancelled create must fail");
-        assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
-        assert!(!aborted_zip.exists());
-        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
-            .expect("read_dir")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-            .collect();
-        assert!(leftovers.is_empty(), "temp files must be cleaned up");
-
+            .unwrap_err()
+            .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            svc.read_entry_decrypted(&valid_zip, "in.txt", None, &pre)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            svc.extract_all(&valid_zip, &tmp_dir.join("co"), None, &pre)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert!(!aborted.exists());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

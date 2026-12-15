@@ -368,96 +368,176 @@ impl InternalErrorExt for RusmitError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::Pkcs11ProviderContract;
 
     #[test]
-    fn parses_key_type_identifiers() {
+    fn key_type_mapping_public_key_wire_fingerprints_and_sk_app_id_matrix() {
+        let id_cases = [
+            ("ssh-rsa", SshKeyType::Rsa, false),
+            ("rsa-sha2-256", SshKeyType::Rsa, false),
+            ("rsa-sha2-512", SshKeyType::Rsa, false),
+            ("ssh-dss", SshKeyType::Dsa, false),
+            ("ecdsa-sha2-nistp256", SshKeyType::Ecdsa, false),
+            ("ecdsa-sha2-nistp384", SshKeyType::Ecdsa, false),
+            ("ecdsa-sha2-nistp521", SshKeyType::Ecdsa, false),
+            ("ssh-ed25519", SshKeyType::Ed25519, false),
+            (
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                SshKeyType::EcdsaSk,
+                true,
+            ),
+            ("sk-ssh-ed25519@openssh.com", SshKeyType::Ed25519Sk, true),
+            ("pkcs11", SshKeyType::Pkcs11, true),
+        ];
+        let mut checked = 0usize;
+        for (raw_id, expected_type, expected_hw) in &id_cases {
+            let kt = SshKeyType::from_openssh_id(raw_id).expect("valid key id");
+            assert_eq!(kt, *expected_type);
+            assert_eq!(kt.is_hardware_sk(), *expected_hw);
+            checked += 1;
+        }
+        assert_eq!(checked, id_cases.len());
         assert_eq!(
-            SshKeyType::from_openssh_id("ssh-ed25519").expect("ed25519"),
-            SshKeyType::Ed25519
+            SshKeyType::from_openssh_id("unknown-key").unwrap_err().kind,
+            ErrorKind::AuthenticationFailed
         );
+
+        // parse_public_key, wire_bytes_sha256_fingerprint, ssh_key <-> russh conversion, sk_application_id
+        let generated = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "pub@test").expect("gen");
+        let openssh_pub = generated.public_key().to_openssh().expect("to_openssh");
+        let parsed_pub = SshKeyLoader::parse_public_key(&openssh_pub).expect("parse_public_key");
+        assert_eq!(&parsed_pub, generated.public_key());
+        assert_eq!(sk_application_id(&parsed_pub), "ssh:");
         assert_eq!(
-            SshKeyType::from_openssh_id("rsa-sha2-512").expect("rsa"),
-            SshKeyType::Rsa
+            SshKeyLoader::parse_public_key("not-a-valid-pubkey")
+                .unwrap_err()
+                .kind,
+            ErrorKind::MalformedResponse
         );
+
+        let wire = parsed_pub.to_bytes().expect("wire bytes");
         assert_eq!(
-            SshKeyType::from_openssh_id("ecdsa-sha2-nistp256").expect("ecdsa"),
-            SshKeyType::Ecdsa
+            wire_bytes_sha256_fingerprint(&wire),
+            public_key_sha256_fingerprint(&parsed_pub)
         );
-        let err = SshKeyType::from_openssh_id("unknown-key").expect_err("unknown fails");
-        assert_eq!(err.kind, ErrorKind::AuthenticationFailed);
+
+        let russh_pk = ssh_key_to_russh_public(&parsed_pub).expect("to russh");
+        let roundtrip_pk = russh_public_to_ssh_key(&russh_pk).expect("from russh");
+        assert_eq!(roundtrip_pk.key_data(), parsed_pub.key_data());
+
+        // Construct SkEd25519 public key dynamically to verify sk_application_id & ssh_key_to_russh_public
+        let ed_data = match parsed_pub.key_data() {
+            ssh_key::public::KeyData::Ed25519(ed) => *ed,
+            _ => panic!("expected ed25519"),
+        };
+        let sk_ed = PublicKey::from(ssh_key::public::KeyData::SkEd25519(
+            ssh_key::public::SkEd25519::new(ed_data, "ssh:fido-custom"),
+        ));
+        assert_eq!(sk_application_id(&sk_ed), "ssh:fido-custom");
+        assert_eq!(
+            SshKeyType::from_ssh_key_algorithm(&sk_ed.algorithm()),
+            SshKeyType::Ed25519Sk
+        );
+        assert!(ssh_key_to_russh_public(&sk_ed).is_ok());
     }
 
     #[test]
-    fn pkcs11_rejects_empty_module_path() {
-        let err = Pkcs11ProviderContract::new("   ", true)
-            .expect_err("empty PKCS#11 provider path must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-    }
+    fn keygen_load_private_key_file_and_encrypted_pem_matrix() {
+        assert_eq!(
+            SshKeyLoader::parse_private_key("   ", None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::MalformedResponse
+        );
+        assert_eq!(
+            SshKeyLoader::generate_key(KeyGenSpec::Rsa { bits: 1024 }, "small")
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-    #[test]
-    fn detects_sk_hardware_key_types() {
-        let ed_sk = SshKeyType::from_openssh_id("sk-ssh-ed25519@openssh.com").expect("ed25519-sk");
-        let ecdsa_sk =
-            SshKeyType::from_openssh_id("sk-ecdsa-sha2-nistp256@openssh.com").expect("ecdsa-sk");
-        assert!(ed_sk.is_hardware_sk());
-        assert!(ecdsa_sk.is_hardware_sk());
-        assert!(!SshKeyType::Ed25519.is_hardware_sk());
-    }
+        let tmp_dir = std::env::temp_dir().join(format!("rusmit_keys_{}", OsRng.next_u64()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        assert_eq!(
+            SshKeyLoader::load_private_key_file(&tmp_dir.join("missing_id"), None)
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
 
-    #[test]
-    fn generates_and_decrypts_ed25519_ecdsa_rsa_keys() {
-        for (spec, expected_type) in [
+        let specs = [
             (KeyGenSpec::Ed25519, SshKeyType::Ed25519),
             (
                 KeyGenSpec::Ecdsa(EcdsaCurveKind::NistP256),
                 SshKeyType::Ecdsa,
             ),
+            (
+                KeyGenSpec::Ecdsa(EcdsaCurveKind::NistP384),
+                SshKeyType::Ecdsa,
+            ),
             (KeyGenSpec::Rsa { bits: 2048 }, SshKeyType::Rsa),
-        ] {
-            let generated =
-                SshKeyLoader::generate_key(spec, "test@rusmit").expect("key generation succeeds");
+        ];
+
+        let mut tested = 0usize;
+        for (idx, (spec, expected_type)) in specs.iter().enumerate() {
+            let generated = SshKeyLoader::generate_key(*spec, "test-user@rusmit").expect("gen");
             let plain_pem = generated
                 .to_openssh(LineEnding::LF)
-                .expect("serialize plain")
+                .expect("pem")
                 .to_string();
-            let loaded = SshKeyLoader::parse_private_key(&plain_pem, None).expect("parse plain");
-            assert_eq!(loaded.key_type, expected_type);
+            let plain_path = tmp_dir.join(format!("id_plain_{idx}"));
+            std::fs::write(&plain_path, &plain_pem).expect("write plain");
+
+            let loaded = SshKeyLoader::load_private_key_file(&plain_path, None).expect("load file");
+            assert_eq!(loaded.key_type, *expected_type);
             assert!(loaded.fingerprint_sha256.starts_with("SHA256:"));
+            assert!(format!("{loaded:?}").contains("LoadedSshKey"));
+            let rpk = ssh_key_to_russh_public(&loaded.public_key).expect("to russh");
+            assert_eq!(
+                russh_public_to_ssh_key(&rpk)
+                    .expect("back")
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string(),
+                loaded.fingerprint_sha256
+            );
 
-            let enc_pem =
-                SshKeyLoader::encrypt_openssh_pem(&generated, "hunter42").expect("encrypt key");
-            let missing_pass = SshKeyLoader::parse_private_key(&enc_pem, None)
-                .expect_err("encrypted key without passphrase fails");
-            assert_eq!(missing_pass.kind, ErrorKind::AuthenticationFailed);
+            let enc_pem = SshKeyLoader::encrypt_openssh_pem(&generated, "dummy-pass").expect("enc");
+            let enc_path = tmp_dir.join(format!("id_enc_{idx}"));
+            std::fs::write(&enc_path, &enc_pem).expect("write enc");
 
-            let wrong_pass = SshKeyLoader::parse_private_key(&enc_pem, Some("wrong"))
-                .expect_err("wrong passphrase fails");
-            assert_eq!(wrong_pass.kind, ErrorKind::AuthenticationFailed);
-
-            let decrypted =
-                SshKeyLoader::parse_private_key(&enc_pem, Some("hunter42")).expect("decrypts");
-            assert_eq!(decrypted.fingerprint_sha256, loaded.fingerprint_sha256);
+            let no_pass = SshKeyLoader::load_private_key_file(&enc_path, None).unwrap_err();
+            assert_eq!(no_pass.kind, ErrorKind::AuthenticationFailed);
+            assert_eq!(no_pass.protocol_code.as_deref(), Some("KEY_ENCRYPTED"));
+            assert_eq!(
+                SshKeyLoader::load_private_key_file(&enc_path, Some("wrong"))
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::AuthenticationFailed
+            );
+            let dec =
+                SshKeyLoader::load_private_key_file(&enc_path, Some("dummy-pass")).expect("d");
+            assert_eq!(dec.fingerprint_sha256, loaded.fingerprint_sha256);
+            tested += 1;
         }
-    }
+        assert_eq!(tested, specs.len());
 
-    #[test]
-    fn parses_encrypted_pkcs8_pem() {
+        // Encrypted PKCS#8 PEM fallback branch
         let kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "pkcs8@test").expect("gen");
-        let plain_pem = kp.to_openssh(LineEnding::LF).expect("pem");
-        let loaded = SshKeyLoader::parse_private_key(&plain_pem, None).expect("load");
-        let mut buf = Vec::new();
-        russh::keys::encode_pkcs8_pem_encrypted(&loaded.keypair, b"pkcs8pass", 16, &mut buf)
-            .expect("encode pkcs8");
-        let pkcs8_pem = String::from_utf8(buf).expect("utf8");
-
-        let no_pass = SshKeyLoader::parse_private_key(&pkcs8_pem, None)
-            .expect_err("encrypted pkcs8 requires passphrase");
-        assert_eq!(no_pass.kind, ErrorKind::AuthenticationFailed);
-
-        let ok =
-            SshKeyLoader::parse_private_key(&pkcs8_pem, Some("pkcs8pass")).expect("decrypt pkcs8");
-        assert_eq!(ok.key_type, SshKeyType::Ed25519);
+        let loaded = SshKeyLoader::parse_private_key(&kp.to_openssh(LineEnding::LF).unwrap(), None)
+            .expect("load");
+        let mut pkcs8_buf = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&loaded.keypair, b"dummy-pass", 8, &mut pkcs8_buf)
+            .expect("pkcs8");
+        let pkcs8_str = String::from_utf8(pkcs8_buf).expect("utf8");
+        assert_eq!(
+            SshKeyLoader::parse_private_key(&pkcs8_str, None)
+                .unwrap_err()
+                .protocol_code
+                .as_deref(),
+            Some("KEY_ENCRYPTED")
+        );
+        let ok = SshKeyLoader::parse_private_key(&pkcs8_str, Some("dummy-pass")).expect("pkcs8 ok");
         assert_eq!(ok.fingerprint_sha256, loaded.fingerprint_sha256);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

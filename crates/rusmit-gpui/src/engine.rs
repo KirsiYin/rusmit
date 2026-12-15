@@ -1888,61 +1888,957 @@ fn oauth_pkce_config_for_protocol(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{BatchRenameMode, PendingConflictTransfer, QuickLookPreviewKind};
+    use async_trait::async_trait;
+    use rusmit_core::TranscriptDirection;
+    use rusmit_sync::SyncDirection;
+    use rusmit_vfs::NodeKind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct EngineMockState {
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        fail_uploads: AtomicBool,
+    }
+
+    struct EngineMockConn {
+        state: Arc<EngineMockState>,
+    }
+
+    #[async_trait]
+    impl RemoteConnection for EngineMockConn {
+        fn protocol(&self) -> ProtocolKind {
+            ProtocolKind::Sftp
+        }
+        async fn connect(
+            &mut self,
+            _creds: &ConnectionCredentials,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn pwd(&self, _cancel: &CancellationToken) -> RusmitResult<VfsPath> {
+            VfsPath::parse("/remote")
+        }
+        async fn change_dir(
+            &mut self,
+            _path: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn list_dir(
+            &self,
+            dir: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<Vec<VfsNode>> {
+            let prefix = if dir.is_root() {
+                "/".to_string()
+            } else {
+                format!("{}/", dir.as_str())
+            };
+            let guard = self.state.files.lock().expect("lock");
+            let mut out = Vec::new();
+            for (k, v) in guard.iter() {
+                if let Some(rest) = k.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                    && !rest.contains('/')
+                {
+                    out.push(VfsNode::new(
+                        rest,
+                        VfsPath::parse(k)?,
+                        NodeKind::File,
+                        v.len() as u64,
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        async fn stat(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<VfsNode> {
+            let guard = self.state.files.lock().expect("lock");
+            let data = guard
+                .get(path.as_str())
+                .ok_or_else(|| RusmitError::not_found("missing"))?;
+            Ok(VfsNode::new(
+                path.file_name().unwrap_or("item"),
+                path.clone(),
+                NodeKind::File,
+                data.len() as u64,
+            ))
+        }
+        async fn mkdir(
+            &self,
+            _path: &VfsPath,
+            _perms: Option<&FilePermissions>,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn download(
+            &self,
+            req: &TransferRequest,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<Vec<u8>> {
+            self.state
+                .files
+                .lock()
+                .expect("lock")
+                .get(req.remote_path.as_str())
+                .cloned()
+                .ok_or_else(|| RusmitError::not_found("missing remote file"))
+        }
+        async fn upload(
+            &self,
+            req: &TransferRequest,
+            bytes: &[u8],
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            if self.state.fail_uploads.load(Ordering::SeqCst) {
+                return Err(RusmitError::network_io("upload blocked"));
+            }
+            self.state
+                .files
+                .lock()
+                .expect("lock")
+                .insert(req.remote_path.as_str().to_string(), bytes.to_vec());
+            Ok(bytes.len() as u64)
+        }
+        async fn delete(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<()> {
+            self.state.files.lock().expect("lock").remove(path.as_str());
+            Ok(())
+        }
+        async fn rename(
+            &self,
+            from: &VfsPath,
+            to: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            let mut guard = self.state.files.lock().expect("lock");
+            let bytes = guard
+                .remove(from.as_str())
+                .ok_or_else(|| RusmitError::not_found("missing source"))?;
+            guard.insert(to.as_str().to_string(), bytes);
+            Ok(())
+        }
+        async fn move_node(
+            &self,
+            from: &VfsPath,
+            to_dir: &VfsPath,
+            new_name: &str,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            let dst = to_dir.join(new_name)?;
+            self.rename(from, &dst, cancel).await
+        }
+        async fn remote_copy(
+            &self,
+            from: &VfsPath,
+            to_dir: &VfsPath,
+            new_name: &str,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            let dst = to_dir.join(new_name)?;
+            let mut guard = self.state.files.lock().expect("lock");
+            let data = guard
+                .get(from.as_str())
+                .cloned()
+                .ok_or_else(|| RusmitError::not_found("missing source"))?;
+            guard.insert(dst.as_str().to_string(), data);
+            Ok(())
+        }
+        async fn change_attributes(
+            &self,
+            _path: &VfsPath,
+            _perms: &FilePermissions,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn resolve_symlink(
+            &self,
+            path: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<VfsPath> {
+            Ok(path.clone())
+        }
+        async fn create_symlink(
+            &self,
+            _link_path: &VfsPath,
+            _target: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<()> {
+            Ok(())
+        }
+        async fn public_url(&self, base_url: &str, path: &VfsPath) -> RusmitResult<String> {
+            Ok(format!("{base_url}{}", path.as_str()))
+        }
+        async fn raw_command(
+            &self,
+            command: &str,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<String> {
+            Ok(format!("200 OK: {command}"))
+        }
+        async fn keep_alive(&self, _cancel: &CancellationToken) -> RusmitResult<()> {
+            Ok(())
+        }
+    }
+
+    struct EngineMockFactory(Arc<EngineMockState>);
+
+    #[async_trait]
+    impl ConnectionFactory for EngineMockFactory {
+        async fn open(
+            &self,
+            _creds: &ConnectionCredentials,
+            transcript: Option<TranscriptSink>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<Box<dyn RemoteConnection>> {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("open cancelled"));
+            }
+            if let Some(sink) = transcript {
+                sink.append(TranscriptDirection::Outgoing, "OPEN mock-sftp");
+            }
+            Ok(Box::new(EngineMockConn {
+                state: Arc::clone(&self.0),
+            }))
+        }
+    }
 
     #[tokio::test]
-    async fn engine_preferences_oauth_validation_and_ssh_key_sidecar() {
-        let temp = std::env::temp_dir().join(format!("rusmit_engine_m_{}", Uuid::new_v4()));
-        let _ = std::fs::create_dir_all(&temp);
-        let bridge = AppEngineBridge::isolated(&temp).expect("bridge");
+    async fn engine_config_builders_runtime_and_preferences_matrix() {
+        let temp = TempDir::new("rusmit_eng_cfg");
+        let iso_cfg = AppEngineConfig::isolated(temp.path());
+        assert!(iso_cfg.is_isolated());
+        assert_eq!(iso_cfg.staging_root, temp.path().join("staging"));
+        let prod_cfg = AppEngineConfig::production();
+        assert!(prod_cfg.max_connections >= 8 && prod_cfg.transcript_capacity >= 1000);
 
-        // 1. Preferences -> Engine -> ConnectionOptions & ProxySettings
+        let bridge = AppEngineBridge::with_config(iso_cfg)
+            .expect("bridge")
+            .with_bonjour(Arc::new(MockBonjourDiscovery::with_default_fixtures()))
+            .with_keychain(Arc::new(InMemoryKeychainStore::new()))
+            .with_prompt_handler(Arc::new(NonInteractivePromptHandler));
+        assert!(bridge.is_isolated() && format!("{bridge:?}").contains("AppEngineBridge"));
+        let _ = (
+            bridge.config(),
+            bridge.keychain(),
+            bridge.prompt_handler(),
+            bridge.queue_controller(),
+            bridge.runtime_handle(),
+        );
+        assert!(!AppEngineBridge::connect_protocol_options().is_empty());
+        assert_eq!(
+            AppEngineBridge::detect_mime_for_path(Path::new("manifest.json")),
+            "application/json"
+        );
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_c = Arc::clone(&ran);
+        bridge
+            .spawn_cancellable(&CancellationToken::new(), move |_| {
+                Box::pin(async move { ran_c.store(true, Ordering::SeqCst) })
+            })
+            .await
+            .expect("join active");
+        assert!(ran.load(Ordering::SeqCst));
+
+        let skipped = Arc::new(AtomicBool::new(false));
+        let skipped_c = Arc::clone(&skipped);
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        bridge
+            .spawn_cancellable(&pre_cancelled, move |_| {
+                Box::pin(async move { skipped_c.store(true, Ordering::SeqCst) })
+            })
+            .await
+            .expect("join cancelled");
+        assert!(!skipped.load(Ordering::SeqCst));
+
         let mut prefs = PreferencesModel {
-            connect_timeout_secs: 42,
-            io_timeout_secs: 99,
-            keep_alive_secs: 30,
+            connect_timeout_secs: 33,
+            io_timeout_secs: 77,
+            ssh_config_path: Some("/tmp/custom_ssh_cfg".to_string()),
             proxy_enabled: true,
-            proxy_host: String::new(),
+            throttle_enabled: true,
+            upload_limit_kbps: 256,
+            download_limit_kbps: 512,
+            rules_enabled: false,
+            default_conflict_mode: ConflictMode::Overwrite,
             ..Default::default()
         };
         assert!(bridge.apply_preferences_to_engine(&prefs).await.is_err());
-
         prefs.proxy_host = "127.0.0.1".to_string();
         prefs.proxy_port = Some(8080);
-        prefs.proxy_password = Some("PROXY_PW_SECRET".to_string());
+        prefs.proxy_password = Some("SYNTHETIC_PROXY_TOKEN".to_string());
         bridge
             .apply_preferences_to_engine(&prefs)
             .await
             .expect("apply prefs");
-
+        assert_eq!(
+            bridge.current_runtime_preferences().default_conflict_mode,
+            ConflictMode::Overwrite
+        );
         let eff_opts = bridge.effective_connection_options(ConnectionOptions::default());
         assert_eq!(
             eff_opts.deadline_policy.connect_timeout,
-            Duration::from_secs(42)
+            Duration::from_secs(33)
         );
-        assert_eq!(eff_opts.deadline_policy.io_timeout, Duration::from_secs(99));
-
-        let proxy = bridge.effective_proxy_settings().expect("proxy enabled");
-        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(
+            eff_opts.ssh_config_path,
+            Some(PathBuf::from("/tmp/custom_ssh_cfg"))
+        );
+        let proxy = bridge.effective_proxy_settings().expect("proxy");
         assert_eq!(proxy.port, Some(8080));
-        assert!(!format!("{proxy:?}").contains("PROXY_PW_SECRET"));
+        assert!(!format!("{proxy:?}").contains("SYNTHETIC_PROXY_TOKEN"));
+    }
 
-        // 2. OAuth2 PKCE preparation & code validation
-        let mut form = ProtocolFormFields::default();
+    #[tokio::test]
+    async fn engine_favorites_groups_places_keychain_bonjour_and_urls() {
+        let temp = TempDir::new("rusmit_eng_favs");
+        let mut bridge = AppEngineBridge::isolated(temp.path()).expect("bridge");
+        bridge.init_favorites_from_disk().await.expect("init favs");
+
+        let grp = FavoriteGroup::new("Staging", None).expect("grp");
+        let grp_id = grp.id;
+        bridge.save_group(grp).await.expect("save grp");
+
+        let mut fav = FavoriteRecord::new("App SFTP", ProtocolKind::Sftp, "sftp.example.test");
+        fav.group_id = Some(grp_id);
+        let saved = bridge
+            .save_favorite(fav, Some("unit-fav-secret"))
+            .await
+            .expect("save fav");
+        assert_eq!(
+            bridge
+                .load_favorite_secret(&saved)
+                .await
+                .expect("sec")
+                .as_deref(),
+            Some("unit-fav-secret")
+        );
+        bridge
+            .save_favorite_ssh_key(saved.id, Some(" /tmp/id_ed25519 "))
+            .expect("ssh key");
+        assert_eq!(
+            bridge.load_favorite_ssh_key(saved.id).as_deref(),
+            Some("/tmp/id_ed25519")
+        );
+        assert_eq!(bridge.load_all_favorite_ssh_keys().len(), 1);
+
+        let no_sec = FavoriteRecord::new("Public FTP", ProtocolKind::Ftp, "ftp.example.test");
+        let saved_public = bridge.save_favorite(no_sec, None).await.expect("public");
+        assert_eq!(
+            bridge
+                .load_favorite_secret(&saved_public)
+                .await
+                .expect("none"),
+            None
+        );
+
+        let place = PlaceBookmark::new("Downloads", temp.path().to_string_lossy()).expect("place");
+        let place_id = place.id;
+        bridge.save_place(place).await.expect("save place");
+
+        let snap = bridge.load_favorites_snapshot().await.expect("snap");
+        assert_eq!(
+            (snap.favorites.len(), snap.groups.len(), snap.places.len()),
+            (2, 1, 1)
+        );
+
+        assert!(bridge.delete_favorite(saved.id).await.expect("del fav"));
+        assert!(!bridge.delete_favorite(saved.id).await.expect("del twice"));
+        assert!(bridge.load_favorite_ssh_key(saved.id).is_none());
+        assert!(bridge.delete_group(grp_id).await.expect("del grp"));
+        assert!(bridge.delete_place(place_id).await.expect("del place"));
+        bridge.clear_history().await.expect("clear history");
+
+        let cancel = CancellationToken::new();
+        let services = bridge
+            .discover_bonjour(Duration::from_millis(15), &cancel)
+            .await
+            .expect("bonjour");
+        assert!(!services.is_empty());
         assert!(
             bridge
-                .prepare_oauth_authorization_url(ProtocolKind::GoogleDrive, &form)
+                .parse_url_action("sftp://ops@example.test:22/srv")
+                .is_ok()
+        );
+        assert_eq!(
+            bridge
+                .parse_url_action("x-rusmit-reg://unlock")
+                .expect_err("disallowed")
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_local_filesystem_archive_hash_chmod_and_batch_rename() {
+        let temp = TempDir::new("rusmit_eng_local");
+        let bridge = AppEngineBridge::isolated(temp.path()).expect("bridge");
+        let cancel = CancellationToken::new();
+        let work = temp.path().join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+
+        bridge
+            .create_local_folder(&work, "sub", &cancel)
+            .await
+            .expect("mkdir");
+        bridge
+            .create_local_file(&work, "draft_1.txt", &cancel)
+            .await
+            .expect("touch 1");
+        bridge
+            .create_local_file(&work, "keep.txt", &cancel)
+            .await
+            .expect("touch 2");
+        tokio::fs::write(work.join("draft_1.txt"), b"clean-engine-payload")
+            .await
+            .expect("write");
+
+        let link_path = work.join("draft_link.txt");
+        bridge
+            .create_local_symlink(&link_path, &work.join("draft_1.txt"), &cancel)
+            .await
+            .expect("symlink");
+        assert_eq!(
+            bridge
+                .list_local_dir(&work, &cancel)
+                .await
+                .expect("list")
+                .len(),
+            4
+        );
+
+        let mut br = BatchRenameModel {
+            source_names: vec!["draft_1.txt".to_string(), "keep.txt".to_string()],
+            find: "draft".to_string(),
+            replace: "final".to_string(),
+            mode: BatchRenameMode::ReplaceText,
+            ..Default::default()
+        };
+        br.recompute_preview();
+        assert_eq!(
+            bridge
+                .batch_rename_local(&work, &br, &cancel)
+                .await
+                .expect("br"),
+            1
+        );
+        assert!(work.join("final_1.txt").exists());
+        br.regex_error = Some("bad pattern".to_string());
+        assert!(
+            bridge
+                .batch_rename_local(&work, &br, &cancel)
+                .await
                 .is_err()
         );
-        form.oauth_client_id = "test-client-id".to_string();
-        let mut oauth_sheet = OAuthSheetModel::default();
-        let session = bridge
-            .prepare_oauth_sheet(ProtocolKind::GoogleDrive, &form, &mut oauth_sheet)
-            .expect("prepare oauth");
-        assert!(session.authorization_url.contains("code_challenge="));
-        assert!(session.authorization_url.contains("state="));
-        assert!(oauth_sheet.code_verifier.is_some());
 
-        // Must reject empty auth code (never unconditionally succeed!)
+        let moved_path = work.join("sub").join("final_moved.txt");
+        bridge
+            .rename_local(&work.join("final_1.txt"), &moved_path, &cancel)
+            .await
+            .expect("move");
+        let perms = FilePermissions {
+            mode: Some(0o755),
+            ..Default::default()
+        };
+        bridge
+            .chmod_local(std::slice::from_ref(&moved_path), &perms, false, &cancel)
+            .await
+            .expect("chmod");
+        let digest = bridge
+            .hash_local_file(&moved_path, ChecksumAlgorithm::Sha256, &cancel)
+            .await
+            .expect("sha256");
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            bridge
+                .open_local_quicklook(&moved_path, &cancel)
+                .await
+                .expect("ql")
+                .kind,
+            QuickLookPreviewKind::Text
+        );
+
+        let archive = bridge
+            .archive_local_nodes(&[moved_path], &work, "bundle.zip", &cancel)
+            .await
+            .expect("archive");
+        assert!(archive.size_bytes > 0);
+        bridge
+            .delete_local(&[link_path, work.join("bundle.zip")], &cancel)
+            .await
+            .expect("del");
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            bridge
+                .create_local_folder(&work, "nope", &cancelled)
+                .await
+                .expect_err("c")
+                .kind,
+            ErrorKind::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_remote_vfs_commands_and_transcript_lifecycle() {
+        let temp = TempDir::new("rusmit_eng_remote");
+        let mock_state = Arc::new(EngineMockState::default());
+        let mut bridge = AppEngineBridge::isolated(temp.path())
+            .expect("bridge")
+            .with_connection_factory(Arc::new(EngineMockFactory(Arc::clone(&mock_state))));
+        bridge.init_favorites_from_disk().await.expect("init");
+
+        let tab_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        assert!(bridge.get_tab_connection(tab_id).await.is_err());
+
+        let sheet = ConnectSheetModel {
+            host: "127.0.0.1".to_string(),
+            username: "ops".to_string(),
+            password_or_token: Some("unit-pw".to_string()),
+            ssh_key_path: Some("/tmp/id_unit".to_string()),
+            save_to_favorites: true,
+            favorite_name: "SavedFromConnect".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bridge
+                .connect_tab_with_sheet(tab_id, &sheet, &cancel)
+                .await
+                .expect("conn")
+                .as_str(),
+            "/remote"
+        );
+        assert_eq!(
+            bridge
+                .load_favorites_snapshot()
+                .await
+                .expect("s")
+                .favorites
+                .len(),
+            1
+        );
+        assert!(!bridge.transcript().is_empty());
+        bridge.transcript().clear();
+        assert!(bridge.transcript().is_empty());
+
+        let rdir = VfsPath::parse("/remote").expect("rdir");
+        bridge
+            .remote_mkdir(
+                tab_id,
+                &VfsPath::parse("/remote/sub").expect("p"),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("mkdir");
+        let bucket = bridge
+            .create_remote_bucket_or_dir(
+                tab_id,
+                SelectedPane::Right,
+                "new-bucket",
+                Some("us-east-1"),
+                &cancel,
+            )
+            .await
+            .expect("bucket");
+        assert_eq!(bucket.as_str(), "/new-bucket");
+
+        let empty_f = VfsPath::parse("/remote/draft.txt").expect("draft");
+        bridge
+            .remote_create_empty_file(tab_id, &empty_f, &cancel)
+            .await
+            .expect("empty");
+        bridge
+            .remote_create_symlink(
+                tab_id,
+                &VfsPath::parse("/remote/ln").expect("ln"),
+                &empty_f,
+                &cancel,
+            )
+            .await
+            .expect("ln");
+
+        let mut r_br = BatchRenameModel {
+            source_names: vec!["draft.txt".to_string()],
+            find: "draft".to_string(),
+            replace: "ready".to_string(),
+            ..Default::default()
+        };
+        r_br.recompute_preview();
+        assert_eq!(
+            bridge
+                .batch_rename_remote(tab_id, &rdir, &r_br, &cancel)
+                .await
+                .expect("rbr"),
+            1
+        );
+        bridge
+            .remote_move(
+                tab_id,
+                &VfsPath::parse("/remote/ready.txt").expect("r"),
+                &rdir,
+                "moved.txt",
+                &cancel,
+            )
+            .await
+            .expect("mv");
+        bridge
+            .remote_chmod(
+                tab_id,
+                &VfsPath::parse("/remote/moved.txt").expect("m"),
+                &FilePermissions::default(),
+                &cancel,
+            )
+            .await
+            .expect("chmod");
+        assert_eq!(
+            bridge
+                .remote_raw_command(tab_id, "NOOP", &cancel)
+                .await
+                .expect("raw"),
+            "200 OK: NOOP"
+        );
+        assert_eq!(
+            bridge
+                .list_remote_dir(tab_id, &rdir, &cancel)
+                .await
+                .expect("list")
+                .len(),
+            1
+        );
+        bridge
+            .remote_delete(
+                tab_id,
+                &[VfsPath::parse("/remote/moved.txt").expect("m")],
+                &cancel,
+            )
+            .await
+            .expect("del");
+        bridge.disconnect_tab(tab_id).await;
+        assert!(bridge.get_tab_connection(tab_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn engine_remote_editor_quicklook_and_staging_invariants() {
+        let temp = TempDir::new("rusmit_eng_editor");
+        let mock_state = Arc::new(EngineMockState::default());
+        mock_state
+            .files
+            .lock()
+            .expect("lock")
+            .insert("/remote/app.toml".to_string(), b"port = 3000\n".to_vec());
+        let bridge = AppEngineBridge::isolated(temp.path())
+            .expect("bridge")
+            .with_connection_factory(Arc::new(EngineMockFactory(Arc::clone(&mock_state))));
+
+        let tab_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::Sftp,
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            username: "tester".to_string(),
+            password_or_token: Some("pw".to_string()),
+            initial_path: None,
+            trust_policy: rusmit_core::TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        bridge
+            .connect_tab_direct(tab_id, creds, ConnectionOptions::default(), &cancel)
+            .await
+            .expect("connect direct");
+
+        let toml_p = VfsPath::parse("/remote/app.toml").expect("toml");
+        assert!(
+            bridge
+                .open_remote_quicklook(tab_id, &toml_p, &cancel)
+                .await
+                .expect("ql")
+                .active
+        );
+
+        let mut editor = bridge
+            .open_remote_editor(tab_id, &toml_p, &cancel)
+            .await
+            .expect("ed");
+        assert_eq!(bridge.tracked_staging_count(tab_id), 1);
+        editor.edit_content("port = 4000\n");
+
+        mock_state.fail_uploads.store(true, Ordering::SeqCst);
+        assert!(
+            bridge
+                .save_remote_editor(tab_id, &mut editor, &cancel)
+                .await
+                .is_err()
+        );
+        assert!(editor.dirty && editor.save_error.is_some());
+        assert_eq!(
+            bridge.close_remote_editor(&mut editor, false),
+            CloseEditorGuard::ConfirmSaveDiscardCancel
+        );
+
+        mock_state.fail_uploads.store(false, Ordering::SeqCst);
+        bridge
+            .save_remote_editor(tab_id, &mut editor, &cancel)
+            .await
+            .expect("save ok");
+        assert!(!editor.dirty);
+        assert_eq!(
+            bridge.close_remote_editor(&mut editor, false),
+            CloseEditorGuard::AllowImmediate
+        );
+        assert_eq!(bridge.tracked_staging_count(tab_id), 0);
+    }
+
+    #[tokio::test]
+    async fn engine_transfers_drag_drop_conflict_resume_and_folder_sync() {
+        let temp = TempDir::new("rusmit_eng_queue");
+        let src_dir = temp.path().join("src");
+        let dst_dir = temp.path().join("dst");
+        let sync_dst = temp.path().join("sync_dst");
+        for d in [&src_dir, &dst_dir, &sync_dst] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(src_dir.join("alpha.txt"), b"alpha-bytes").expect("write alpha");
+
+        let mock_state = Arc::new(EngineMockState::default());
+        let bridge = AppEngineBridge::isolated(temp.path())
+            .expect("bridge")
+            .with_connection_factory(Arc::new(EngineMockFactory(Arc::clone(&mock_state))));
+
+        let tab_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let sheet = ConnectSheetModel {
+            host: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        bridge
+            .connect_tab_with_sheet(tab_id, &sheet, &cancel)
+            .await
+            .expect("conn");
+
+        let local_src_vfs =
+            VfsPath::parse(&src_dir.join("alpha.txt").to_string_lossy()).expect("v");
+        let upload_payload = DragDropPayload {
+            source_pane: SelectedPane::Left,
+            source_endpoint: DragDropEndpoint::Local {
+                root_dir: src_dir.clone(),
+            },
+            items: vec![local_src_vfs.clone()],
+            bypass_rules: false,
+            conflict_mode: ConflictMode::Overwrite,
+        };
+        let remote_ep = DragDropEndpoint::Remote {
+            protocol: ProtocolKind::Sftp,
+            host: "127.0.0.1".to_string(),
+            directory: VfsPath::parse("/remote").expect("r"),
+        };
+        assert_eq!(
+            bridge
+                .enqueue_drag_drop(tab_id, &upload_payload, &remote_ep)
+                .await
+                .expect("dnd")
+                .len(),
+            1
+        );
+        assert_eq!(bridge.queue_jobs_snapshot().await.len(), 1);
+        assert_eq!(bridge.live_queue_snapshot().len(), 1);
+        assert_eq!(
+            bridge
+                .run_pending_transfers(&cancel)
+                .await
+                .expect("run")
+                .completed,
+            1
+        );
+        assert!(bridge.queue_job_errors_snapshot().await.is_empty());
+        assert_eq!(bridge.clear_finished_transfers().await, 1);
+
+        let direct_job = TransferJob::new(
+            local_src_vfs.clone(),
+            VfsPath::parse(&dst_dir.join("copy.txt").to_string_lossy()).expect("dst"),
+        );
+        let jid = bridge
+            .enqueue_transfer(
+                direct_job,
+                TransferEndpoint::Local(src_dir.join("alpha.txt")),
+                TransferEndpoint::Local(dst_dir.join("copy.txt")),
+                5,
+            )
+            .await;
+        assert!(bridge.remove_transfer_job(jid).await);
+
+        let skip_res = ResolvedConflictTransfer {
+            pending: PendingConflictTransfer::new(
+                local_src_vfs.clone(),
+                VfsPath::parse("/remote/a").expect("p"),
+                None,
+            ),
+            mode: ConflictMode::Skip,
+            apply_to_all: true,
+        };
+        assert_eq!(
+            bridge
+                .resume_resolved_conflict_transfer(tab_id, &skip_res)
+                .await
+                .expect("skip"),
+            None
+        );
+
+        let mut requeue = PendingConflictTransfer::new(
+            local_src_vfs,
+            VfsPath::parse(&dst_dir.join("alpha.txt").to_string_lossy()).expect("dp"),
+            Some(11),
+        );
+        requeue.source_endpoint = Some(DragDropEndpoint::Local {
+            root_dir: src_dir.clone(),
+        });
+        requeue.dest_endpoint = Some(DragDropEndpoint::Local {
+            root_dir: dst_dir.clone(),
+        });
+        let ov = ResolvedConflictTransfer {
+            pending: requeue,
+            mode: ConflictMode::Overwrite,
+            apply_to_all: false,
+        };
+        assert!(
+            bridge
+                .resume_resolved_conflict_transfer(tab_id, &ov)
+                .await
+                .expect("req")
+                .is_some()
+        );
+
+        let sync_opts = SyncOptions {
+            direction: SyncDirection::LocalToRemote,
+            ..Default::default()
+        };
+        let (ep_a, ep_b) = (
+            SyncEndpoint::local(&src_dir),
+            SyncEndpoint::local(&sync_dst),
+        );
+        assert_eq!(
+            bridge
+                .plan_sync_endpoints(&ep_a, &ep_b, &sync_opts, &cancel)
+                .await
+                .expect("plan")
+                .actions
+                .len(),
+            1
+        );
+        assert!(!sync_dst.join("alpha.txt").exists());
+        assert_eq!(
+            bridge
+                .execute_sync_endpoints(&ep_a, &ep_b, &sync_opts, &cancel)
+                .await
+                .expect("sync")
+                .1
+                .transferred_count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_ssh_keygen_key_listing_oauth_and_vault_sync() {
+        let temp = TempDir::new("rusmit_eng_ssh_vault");
+        let bridge = AppEngineBridge::isolated(temp.path()).expect("bridge");
+        let ssh_dir = temp.path().join("ssh_keys");
+        assert!(
+            bridge
+                .list_ssh_keys_in_dir(&ssh_dir)
+                .expect("missing dir")
+                .is_empty()
+        );
+
+        let ed_key = bridge
+            .generate_ssh_key(
+                &KeyGenerationDraft {
+                    key_type: SshKeyType::Ed25519,
+                    output_filename: "01_id_ed25519".to_string(),
+                    ..Default::default()
+                },
+                &ssh_dir,
+            )
+            .expect("gen ed25519");
+        assert!(!ed_key.encrypted && ed_key.fingerprint_sha256.starts_with("SHA256:"));
+
+        let ecdsa_enc = bridge
+            .generate_ssh_key(
+                &KeyGenerationDraft {
+                    key_type: SshKeyType::Ecdsa,
+                    ecdsa_curve_bits: 256,
+                    passphrase: "unit-test-passphrase".to_string(),
+                    output_filename: "02_id_ecdsa_enc".to_string(),
+                    ..Default::default()
+                },
+                &ssh_dir,
+            )
+            .expect("gen encrypted ecdsa");
+        assert!(ecdsa_enc.encrypted);
+
+        std::fs::write(ssh_dir.join("known_hosts"), b"localhost ssh-ed25519 AAAA\n").expect("kh");
+        let keys = bridge.list_ssh_keys_in_dir(&ssh_dir).expect("list keys");
+        assert_eq!(keys.len(), 2);
+
+        let mut form = ProtocolFormFields {
+            oauth_client_id: "unit-oauth-client".to_string(),
+            oauth_scopes: vec!["  files.read  ".to_string()],
+            ..Default::default()
+        };
+        for pk in [
+            ProtocolKind::GoogleDrive,
+            ProtocolKind::Dropbox,
+            ProtocolKind::Box,
+            ProtocolKind::OneDrive,
+            ProtocolKind::OneDriveForBusiness,
+        ] {
+            assert!(
+                bridge
+                    .prepare_oauth_authorization_url(pk, &form)
+                    .expect("oauth url")
+                    .authorization_url
+                    .contains("code_challenge=")
+            );
+        }
+        assert!(
+            bridge
+                .prepare_oauth_authorization_url(ProtocolKind::Sftp, &form)
+                .is_err()
+        );
+
+        let mut oauth_sheet = OAuthSheetModel::default();
+        bridge
+            .prepare_oauth_sheet(ProtocolKind::GoogleDrive, &form, &mut oauth_sheet)
+            .expect("sheet");
         let cancel = CancellationToken::new();
         assert!(
             bridge
@@ -1951,16 +2847,24 @@ mod tests {
                 .is_err()
         );
 
-        // 3. Favorite SSH key sidecar persistence
-        let fav_id = Uuid::new_v4();
-        bridge
-            .save_favorite_ssh_key(fav_id, Some("/Users/test/.ssh/id_ed25519"))
-            .expect("save key");
-        assert_eq!(
-            bridge.load_favorite_ssh_key(fav_id).as_deref(),
-            Some("/Users/test/.ssh/id_ed25519")
+        let mut prefs = PreferencesModel {
+            vault_backend: SyncVaultBackend::LocalVault {
+                path: temp.path().join("vault").to_string_lossy().into_owned(),
+            },
+            ..Default::default()
+        };
+        assert!(
+            bridge
+                .sync_vault(&prefs, b"{}".to_vec(), &cancel)
+                .await
+                .is_err()
         );
-
-        let _ = std::fs::remove_dir_all(&temp);
+        prefs.vault_passphrase = Some("unit-vault-passphrase".to_string());
+        let cursor = bridge
+            .sync_vault(&prefs, br#"{"favorites":[]}"#.to_vec(), &cancel)
+            .await
+            .expect("vault sync")
+            .expect("cursor");
+        assert_eq!(cursor.revision, 1);
     }
 }

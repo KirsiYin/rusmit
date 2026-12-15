@@ -244,3 +244,112 @@ impl RemoteEditorModel {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_editor_lifecycle_dirty_save_guards_and_quicklook() {
+        let mut editor = RemoteEditorModel::default();
+        assert_eq!(editor.encoding, "UTF-8");
+        assert!(!editor.dirty && !editor.open);
+        assert_eq!(editor.line_count(), 1);
+        assert_eq!(editor.line_numbers(), vec![1]);
+        assert_eq!(editor.request_close(), CloseEditorGuard::AllowImmediate);
+        assert_eq!(editor.available_encodings.len(), 5);
+
+        editor.open = true;
+        editor.edit_content("alpha\nbeta\ngamma");
+        assert!(editor.dirty);
+        assert_eq!(editor.line_count(), 3);
+        assert_eq!(editor.line_numbers(), vec![1, 2, 3]);
+        assert_eq!(
+            editor.request_close(),
+            CloseEditorGuard::ConfirmSaveDiscardCancel
+        );
+
+        editor.saving = true;
+        editor.conflict_detected = true;
+        editor.mark_save_failed("network timeout");
+        assert!(!editor.saving && editor.dirty);
+        assert_eq!(editor.save_error.as_deref(), Some("network timeout"));
+        assert_eq!(
+            editor.request_close(),
+            CloseEditorGuard::ConfirmSaveDiscardCancel
+        );
+
+        editor.edit_content("alpha\nbeta\ngamma\ndelta");
+        assert!(editor.save_error.is_none());
+        editor.mark_saved();
+        assert!(!editor.dirty && !editor.saving && !editor.conflict_detected);
+        assert_eq!(editor.request_close(), CloseEditorGuard::AllowImmediate);
+
+        let mut ql = QuickLookPreviewModel::default();
+        ql.open_bytes(
+            VfsPath::parse("/docs/readme.txt").expect("txt"),
+            b"hello quicklook",
+            None,
+        );
+        assert!(ql.active);
+        assert_eq!(ql.kind, QuickLookPreviewKind::Text);
+        assert_eq!(ql.text_preview.as_deref(), Some("hello quicklook"));
+
+        let mut bin_payload = vec![0u8; 20];
+        bin_payload[2] = b'Z';
+        ql.open_bytes(
+            VfsPath::parse("/bin/raw.dat").expect("bin"),
+            &bin_payload,
+            None,
+        );
+        assert_eq!(ql.kind, QuickLookPreviewKind::Hex);
+        assert!(ql.hex_preview.as_deref().unwrap_or("").contains("00000010"));
+
+        ql.open_bytes(
+            VfsPath::parse("/img/banner.png").expect("png"),
+            &[0x89, 0x50, 0x4e, 0x47],
+            None,
+        );
+        assert_eq!(ql.kind, QuickLookPreviewKind::Image);
+        assert_eq!(ql.image_bytes.as_ref().map(Vec::len), Some(4));
+        ql.close();
+        assert!(!ql.active);
+    }
+
+    #[test]
+    fn detect_syntax_from_path_extension_matrix() {
+        let cases = [
+            ("/src/main.rs", EditorSyntax::Rust),
+            ("/src/LIB.RS", EditorSyntax::Rust),
+            ("/cfg/app.json", EditorSyntax::Json),
+            ("/Cargo.toml", EditorSyntax::Toml),
+            ("/ci/workflow.yml", EditorSyntax::Yaml),
+            ("/ci/config.yaml", EditorSyntax::Yaml),
+            ("/README.md", EditorSyntax::Markdown),
+            ("/notes.markdown", EditorSyntax::Markdown),
+            ("/web/index.html", EditorSyntax::Html),
+            ("/web/page.htm", EditorSyntax::Html),
+            ("/web/site.css", EditorSyntax::Css),
+            ("/web/app.js", EditorSyntax::JavaScript),
+            ("/web/types.ts", EditorSyntax::JavaScript),
+            ("/web/view.jsx", EditorSyntax::JavaScript),
+            ("/web/panel.tsx", EditorSyntax::JavaScript),
+            ("/bin/run.sh", EditorSyntax::Shell),
+            ("/bin/env.zsh", EditorSyntax::Shell),
+            ("/bin/init.bash", EditorSyntax::Shell),
+            ("/Info.plist", EditorSyntax::Xml),
+            ("/feed.xml", EditorSyntax::Xml),
+            ("/scripts/tool.py", EditorSyntax::PlainText),
+            ("/Makefile", EditorSyntax::PlainText),
+            ("/", EditorSyntax::PlainText),
+        ];
+        let actual: Vec<EditorSyntax> = cases
+            .iter()
+            .map(|(p, _)| {
+                RemoteEditorModel::detect_syntax_from_path(&VfsPath::parse(p).expect("path"))
+            })
+            .collect();
+        let expected: Vec<EditorSyntax> = cases.iter().map(|(_, s)| *s).collect();
+        assert_eq!(actual, expected);
+    }
+}

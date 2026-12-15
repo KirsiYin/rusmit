@@ -201,6 +201,30 @@ pub(crate) struct ClientHandler {
     cancel: CancellationToken,
 }
 
+impl ClientHandler {
+    fn reject_with_error(&self, err: RusmitError) -> bool {
+        if let Ok(mut guard) = self.host_key_error.lock() {
+            *guard = Some(err);
+        }
+        false
+    }
+
+    async fn check_dns_sshfp(&self, ssh_pk: &ssh_key::PublicKey) -> RusmitResult<bool> {
+        if !matches!(
+            self.verify_dns,
+            VerifyHostKeyDns::Yes | VerifyHostKeyDns::Ask
+        ) {
+            return Ok(false);
+        }
+        let Some(ref resolver) = self.dns_resolver else {
+            return Ok(false);
+        };
+        let matched =
+            verify_sshfp_for_key(&self.host, ssh_pk, resolver.as_ref(), &self.cancel).await?;
+        Ok(!matched.is_empty())
+    }
+}
+
 #[async_trait]
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
@@ -211,86 +235,44 @@ impl client::Handler for ClientHandler {
     ) -> Result<bool, Self::Error> {
         let ssh_pk = match russh_public_to_ssh_key(server_public_key) {
             Ok(pk) => pk,
-            Err(e) => {
-                if let Ok(mut guard) = self.host_key_error.lock() {
-                    *guard = Some(e);
-                }
-                return Ok(false);
-            }
+            Err(e) => return Ok(self.reject_with_error(e)),
         };
 
-        // 1. Check @revoked, pinned fingerprints, and existing known_hosts entries first
         let known_decision = match self
             .verifier
             .check_known_hosts_only(&self.host, self.port, &ssh_pk)
         {
             Ok(d) => d,
-            Err(e) => {
-                if let Ok(mut guard) = self.host_key_error.lock() {
-                    *guard = Some(e);
-                }
-                return Ok(false);
-            }
+            Err(e) => return Ok(self.reject_with_error(e)),
         };
 
-        // 2. Verify DNS SSHFP when VerifyHostKeyDNS is Yes or Ask (before rejecting unknown keys!)
-        let mut dns_verified = false;
-        if matches!(
-            self.verify_dns,
-            VerifyHostKeyDns::Yes | VerifyHostKeyDns::Ask
-        ) {
-            if let Some(ref resolver) = self.dns_resolver {
-                match verify_sshfp_for_key(&self.host, &ssh_pk, resolver.as_ref(), &self.cancel)
-                    .await
-                {
-                    Ok(matched) => {
-                        dns_verified = !matched.is_empty();
-                    }
-                    Err(e) => {
-                        if let Ok(mut guard) = self.host_key_error.lock() {
-                            *guard = Some(e);
-                        }
-                        return Ok(false);
-                    }
-                }
-            }
-        }
+        let dns_verified = match self.check_dns_sshfp(&ssh_pk).await {
+            Ok(v) => v,
+            Err(e) => return Ok(self.reject_with_error(e)),
+        };
 
         if let Some(decision) = known_decision {
             return match decision {
                 HostKeyDecision::Trusted | HostKeyDecision::AcceptedNew => Ok(true),
                 HostKeyDecision::Rejected { reason } => {
-                    if let Ok(mut guard) = self.host_key_error.lock() {
-                        *guard = Some(RusmitError::host_key_mismatch(reason));
-                    }
-                    Ok(false)
+                    Ok(self.reject_with_error(RusmitError::host_key_mismatch(reason)))
                 }
             };
         }
 
-        // 3. Unknown host key: accept immediately if VerifyHostKeyDNS=yes verified it
         if dns_verified && matches!(self.verify_dns, VerifyHostKeyDns::Yes) {
             return Ok(true);
         }
 
-        // 4. Otherwise enforce StrictHostKeyChecking policy
         match self
             .verifier
             .verify_presented_key(&self.host, self.port, &ssh_pk)
         {
             Ok(HostKeyDecision::Trusted | HostKeyDecision::AcceptedNew) => Ok(true),
             Ok(HostKeyDecision::Rejected { reason }) => {
-                if let Ok(mut guard) = self.host_key_error.lock() {
-                    *guard = Some(RusmitError::host_key_mismatch(reason));
-                }
-                Ok(false)
+                Ok(self.reject_with_error(RusmitError::host_key_mismatch(reason)))
             }
-            Err(e) => {
-                if let Ok(mut guard) = self.host_key_error.lock() {
-                    *guard = Some(e);
-                }
-                Ok(false)
-            }
+            Err(e) => Ok(self.reject_with_error(e)),
         }
     }
 
@@ -425,6 +407,17 @@ impl RusshSession {
         &self.auth_method_used
     }
 
+    async fn open_session_channel(&self, cancel: &CancellationToken) -> RusmitResult<Channel<Msg>> {
+        let guard = self.handle.lock().await;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| RusmitError::network_io("SSH session is closed"))?;
+        run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
+            handle.channel_open_session().await.map_err(map_russh_err)
+        })
+        .await
+    }
+
     pub async fn open_direct_tcpip_stream(
         &self,
         remote_host: &str,
@@ -487,11 +480,8 @@ impl RusshSession {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("port forward cancelled"));
         }
-        {
-            let guard = self.handle.lock().await;
-            if guard.is_none() {
-                return Err(RusmitError::network_io("SSH session is closed"));
-            }
+        if self.handle.lock().await.is_none() {
+            return Err(RusmitError::network_io("SSH session is closed"));
         }
         let listener = TcpListener::bind(("127.0.0.1", local_port))
             .await
@@ -503,48 +493,13 @@ impl RusshSession {
         let local_addr = listener.local_addr().map_err(RusmitError::from)?;
 
         let fwd_cancel = cancel.child_token();
-        let loop_cancel = fwd_cancel.clone();
-        let handle_arc = Arc::clone(&self.handle);
-        let rhost = remote_host.to_string();
-
-        let join = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = loop_cancel.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((mut tcp_stream, peer_addr)) = accepted else {
-                            break;
-                        };
-                        let h_arc = Arc::clone(&handle_arc);
-                        let target_host = rhost.clone();
-                        let conn_cancel = loop_cancel.clone();
-                        tokio::spawn(async move {
-                            let chan_res = {
-                                let guard = h_arc.lock().await;
-                                match guard.as_ref() {
-                                    Some(h) => {
-                                        h.channel_open_direct_tcpip(
-                                            target_host,
-                                            remote_port as u32,
-                                            peer_addr.ip().to_string(),
-                                            peer_addr.port() as u32,
-                                        ).await
-                                    }
-                                    None => return,
-                                }
-                            };
-                            if let Ok(channel) = chan_res {
-                                let mut ssh_stream = channel.into_stream();
-                                tokio::select! {
-                                    _ = conn_cancel.cancelled() => {}
-                                    _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ssh_stream) => {}
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
+        let join = spawn_local_forward_loop(
+            listener,
+            Arc::clone(&self.handle),
+            remote_host.to_string(),
+            remote_port,
+            fwd_cancel.clone(),
+        );
 
         Ok(PortForwardHandle {
             local_addr,
@@ -588,6 +543,110 @@ impl RusshSession {
     }
 }
 
+struct ProxyJumpRequest<'a> {
+    hops: &'a [JumpHop],
+    target_host: &'a str,
+    target_port: u16,
+    target_user: &'a str,
+    config: &'a SshConfig,
+    verifier: &'a HostKeyVerifier,
+    auth: &'a SshAuthPipeline,
+    depth: usize,
+}
+
+struct TargetHandshakeBundle {
+    client_cfg: Arc<client::Config>,
+    handler: ClientHandler,
+    host_key_error: Arc<Mutex<Option<RusmitError>>>,
+}
+
+async fn bridge_forwarded_tcp_conn(
+    h_arc: Arc<AsyncMutex<Option<Handle<ClientHandler>>>>,
+    mut tcp_stream: TcpStream,
+    peer_addr: SocketAddr,
+    target_host: String,
+    remote_port: u16,
+    conn_cancel: CancellationToken,
+) {
+    let channel = {
+        let guard = h_arc.lock().await;
+        let Some(h) = guard.as_ref() else {
+            return;
+        };
+        h.channel_open_direct_tcpip(
+            target_host,
+            remote_port as u32,
+            peer_addr.ip().to_string(),
+            peer_addr.port() as u32,
+        )
+        .await
+        .ok()
+    };
+    let Some(chan) = channel else {
+        return;
+    };
+    let mut ssh_stream = chan.into_stream();
+    tokio::select! {
+        _ = conn_cancel.cancelled() => {}
+        _ = tokio::io::copy_bidirectional(&mut tcp_stream, &mut ssh_stream) => {}
+    }
+}
+
+fn spawn_local_forward_loop(
+    listener: TcpListener,
+    handle_arc: Arc<AsyncMutex<Option<Handle<ClientHandler>>>>,
+    rhost: String,
+    remote_port: u16,
+    loop_cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = loop_cancel.cancelled() => break,
+                acc = listener.accept() => acc,
+            };
+            let Ok((tcp_stream, peer_addr)) = accepted else {
+                break;
+            };
+            tokio::spawn(bridge_forwarded_tcp_conn(
+                Arc::clone(&handle_arc),
+                tcp_stream,
+                peer_addr,
+                rhost.clone(),
+                remote_port,
+                loop_cancel.clone(),
+            ));
+        }
+    })
+}
+
+fn resolve_target_triplet(
+    endpoint: &SshEndpoint,
+    resolved: &ResolvedSshHostConfig,
+) -> RusmitResult<(String, u16, String)> {
+    let target_host = if resolved.hostname.is_empty() {
+        endpoint.host.clone()
+    } else {
+        resolved.hostname.clone()
+    };
+    let target_port = if endpoint.port != 22 {
+        endpoint.port
+    } else {
+        resolved.port.unwrap_or(endpoint.port)
+    };
+    let target_user = if !endpoint.username.trim().is_empty() {
+        endpoint.username.clone()
+    } else {
+        resolved.user.clone().unwrap_or_default()
+    };
+    if target_user.trim().is_empty() {
+        return Err(RusmitError::configuration_invalid(
+            "SSH username is empty and not configured in SSH config",
+        ));
+    }
+    Ok((target_host, target_port, target_user))
+}
+
 #[async_trait]
 impl SshSession for RusshSession {
     async fn exec_command(
@@ -598,16 +657,7 @@ impl SshSession for RusshSession {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("exec_command cancelled"));
         }
-        let mut channel = {
-            let guard = self.handle.lock().await;
-            let handle = guard
-                .as_ref()
-                .ok_or_else(|| RusmitError::network_io("SSH session is closed"))?;
-            run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
-                handle.channel_open_session().await.map_err(map_russh_err)
-            })
-            .await?
-        };
+        let mut channel = self.open_session_channel(cancel).await?;
 
         run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
             channel
@@ -651,16 +701,7 @@ impl SshSession for RusshSession {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("open_sftp_stream cancelled"));
         }
-        let mut channel = {
-            let guard = self.handle.lock().await;
-            let handle = guard
-                .as_ref()
-                .ok_or_else(|| RusmitError::network_io("SSH session is closed"))?;
-            run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
-                handle.channel_open_session().await.map_err(map_russh_err)
-            })
-            .await?
-        };
+        let mut channel = self.open_session_channel(cancel).await?;
 
         run_with_cancel_and_timeout(cancel, self.deadline_policy.io_timeout, async {
             channel
@@ -838,100 +879,53 @@ impl RusshConnector {
             }
 
             let resolved = config.resolve_for_host(&endpoint.host);
-            let target_host = if resolved.hostname.is_empty() {
-                endpoint.host.clone()
-            } else {
-                resolved.hostname.clone()
-            };
-            let target_port = if endpoint.port != 22 {
-                endpoint.port
-            } else {
-                resolved.port.unwrap_or(endpoint.port)
-            };
-            let target_user = if !endpoint.username.trim().is_empty() {
-                endpoint.username.clone()
-            } else {
-                resolved.user.clone().unwrap_or_default()
-            };
-            if target_user.trim().is_empty() {
-                return Err(RusmitError::configuration_invalid(
-                    "SSH username is empty and not configured in SSH config",
-                ));
-            }
-
+            let (target_host, target_port, target_user) =
+                resolve_target_triplet(endpoint, &resolved)?;
             let (effective_verifier, effective_auth) =
                 self.resolve_verifier_and_auth(&resolved, verifier, auth);
 
-            let client_cfg = Arc::new(build_russh_client_config(&resolved));
             let host_key_error = Arc::new(Mutex::new(None));
             let remote_forwards: RemoteForwardMap = Arc::new(Mutex::new(HashMap::new()));
-            let handler = ClientHandler {
-                host: target_host.clone(),
-                port: target_port,
-                verifier: effective_verifier,
-                verify_dns: resolved.verify_host_key_dns,
-                dns_resolver: self.dns_resolver.clone(),
-                host_key_error: Arc::clone(&host_key_error),
-                remote_forwards: Arc::clone(&remote_forwards),
-                cancel: cancel.clone(),
+            let bundle = TargetHandshakeBundle {
+                client_cfg: Arc::new(build_russh_client_config(&resolved)),
+                handler: ClientHandler {
+                    host: target_host.clone(),
+                    port: target_port,
+                    verifier: effective_verifier,
+                    verify_dns: resolved.verify_host_key_dns,
+                    dns_resolver: self.dns_resolver.clone(),
+                    host_key_error: Arc::clone(&host_key_error),
+                    remote_forwards: Arc::clone(&remote_forwards),
+                    cancel: cancel.clone(),
+                },
+                host_key_error,
             };
 
             let mut jump_sessions = Vec::new();
-            let mut handle = if !resolved.proxy_jump.is_empty() {
-                self.connect_via_proxy_jump(
-                    &resolved.proxy_jump,
-                    &target_host,
-                    target_port,
-                    &target_user,
-                    config,
-                    verifier,
-                    &effective_auth,
-                    client_cfg,
-                    handler,
-                    &host_key_error,
+            let req = ProxyJumpRequest {
+                hops: &resolved.proxy_jump,
+                target_host: &target_host,
+                target_port,
+                target_user: &target_user,
+                config,
+                verifier,
+                auth: &effective_auth,
+                depth,
+            };
+            let mut handle = self
+                .establish_transport_handle(
+                    endpoint,
+                    &resolved,
+                    req,
+                    bundle,
                     &mut jump_sessions,
                     cancel,
-                    depth,
-                )
-                .await?
-            } else if let Some(ref proxy_cmd) = resolved.proxy_command {
-                let expanded = SshConfig::expand_proxy_command_with_alias(
-                    proxy_cmd,
-                    &target_host,
-                    &endpoint.host,
-                    target_port,
-                    &target_user,
-                )?;
-                self.log_transcript(
-                    TranscriptDirection::System,
-                    &format!("spawning SSH ProxyCommand for {target_host}:{target_port}"),
-                );
-                let stream = ChildStdioStream::spawn(&expanded)?;
-                self.connect_over_stream(client_cfg, stream, handler, &host_key_error, cancel)
-                    .await?
-            } else {
-                self.log_transcript(
-                    TranscriptDirection::System,
-                    &format!("connecting TCP to {target_host}:{target_port}"),
-                );
-                let tcp = run_with_cancel_and_timeout(
-                    cancel,
-                    self.deadline_policy.connect_timeout,
-                    async {
-                        TcpStream::connect((target_host.as_str(), target_port))
-                            .await
-                            .map_err(RusmitError::from)
-                    },
                 )
                 .await?;
-                self.connect_over_stream(client_cfg, tcp, handler, &host_key_error, cancel)
-                    .await?
-            };
 
             let auth_method = effective_auth
                 .authenticate(&mut handle, &target_host, &target_user, cancel)
                 .await?;
-
             self.log_transcript(
                 TranscriptDirection::System,
                 &format!(
@@ -954,92 +948,167 @@ impl RusshConnector {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn connect_via_proxy_jump(
+    async fn establish_transport_handle(
         &self,
-        hops: &[JumpHop],
-        target_host: &str,
-        target_port: u16,
-        target_user: &str,
-        config: &SshConfig,
-        verifier: &HostKeyVerifier,
-        auth: &SshAuthPipeline,
-        client_cfg: Arc<client::Config>,
-        handler: ClientHandler,
-        host_key_error: &Arc<Mutex<Option<RusmitError>>>,
+        endpoint: &SshEndpoint,
+        resolved: &ResolvedSshHostConfig,
+        req: ProxyJumpRequest<'_>,
+        bundle: TargetHandshakeBundle,
         jump_sessions: &mut Vec<RusshSession>,
         cancel: &CancellationToken,
-        depth: usize,
     ) -> RusmitResult<Handle<ClientHandler>> {
-        // Connect first hop (possibly with its own SSH config!)
-        let first = &hops[0];
+        if !req.hops.is_empty() {
+            return self
+                .connect_via_proxy_jump(req, bundle, jump_sessions, cancel)
+                .await;
+        }
+        let target_host = req.target_host;
+        let target_port = req.target_port;
+        if let Some(ref proxy_cmd) = resolved.proxy_command {
+            let expanded = SshConfig::expand_proxy_command_with_alias(
+                proxy_cmd,
+                target_host,
+                &endpoint.host,
+                target_port,
+                req.target_user,
+            )?;
+            self.log_transcript(
+                TranscriptDirection::System,
+                &format!("spawning SSH ProxyCommand for {target_host}:{target_port}"),
+            );
+            let stream = ChildStdioStream::spawn(&expanded)?;
+            return self
+                .connect_over_stream(
+                    bundle.client_cfg,
+                    stream,
+                    bundle.handler,
+                    &bundle.host_key_error,
+                    cancel,
+                )
+                .await;
+        }
+        self.log_transcript(
+            TranscriptDirection::System,
+            &format!("connecting TCP to {target_host}:{target_port}"),
+        );
+        let tcp =
+            run_with_cancel_and_timeout(cancel, self.deadline_policy.connect_timeout, async {
+                TcpStream::connect((target_host, target_port))
+                    .await
+                    .map_err(RusmitError::from)
+            })
+            .await?;
+        self.connect_over_stream(
+            bundle.client_cfg,
+            tcp,
+            bundle.handler,
+            &bundle.host_key_error,
+            cancel,
+        )
+        .await
+    }
+
+    async fn connect_via_proxy_jump(
+        &self,
+        req: ProxyJumpRequest<'_>,
+        bundle: TargetHandshakeBundle,
+        jump_sessions: &mut Vec<RusshSession>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Handle<ClientHandler>> {
+        let first = &req.hops[0];
         let first_user = first
             .user
             .clone()
-            .unwrap_or_else(|| target_user.to_string());
+            .unwrap_or_else(|| req.target_user.to_string());
         let first_ep = SshEndpoint::new(&first.host, first.port, first_user)?;
         let mut current_session = self
-            .connect_internal(&first_ep, config, verifier, auth, cancel, depth + 1)
+            .connect_internal(
+                &first_ep,
+                req.config,
+                req.verifier,
+                req.auth,
+                cancel,
+                req.depth + 1,
+            )
             .await?;
 
-        for hop in &hops[1..] {
-            let hop_resolved = config.resolve_for_host(&hop.host);
-            let hop_host = if hop_resolved.hostname.is_empty() {
-                hop.host.clone()
-            } else {
-                hop_resolved.hostname.clone()
-            };
-            let hop_port = if hop.port != 22 {
-                hop.port
-            } else {
-                hop_resolved.port.unwrap_or(hop.port)
-            };
-            let hop_stream = current_session
-                .open_direct_tcpip_stream(&hop_host, hop_port, cancel)
-                .await?;
-            let hop_user = hop
-                .user
-                .clone()
-                .or_else(|| hop_resolved.user.clone())
-                .unwrap_or_else(|| target_user.to_string());
-            let (hop_verifier, hop_auth) =
-                self.resolve_verifier_and_auth(&hop_resolved, verifier, auth);
-            let hop_cfg = Arc::new(build_russh_client_config(&hop_resolved));
-            let hop_hk_err = Arc::new(Mutex::new(None));
-            let hop_rf = Arc::new(Mutex::new(HashMap::new()));
-            let hop_handler = ClientHandler {
-                host: hop_host.clone(),
-                port: hop_port,
-                verifier: hop_verifier,
-                verify_dns: hop_resolved.verify_host_key_dns,
-                dns_resolver: self.dns_resolver.clone(),
-                host_key_error: Arc::clone(&hop_hk_err),
-                remote_forwards: hop_rf.clone(),
-                cancel: cancel.clone(),
-            };
-            let mut hop_handle = self
-                .connect_over_stream(hop_cfg, hop_stream, hop_handler, &hop_hk_err, cancel)
-                .await?;
-            let method = hop_auth
-                .authenticate(&mut hop_handle, &hop_host, &hop_user, cancel)
+        for hop in &req.hops[1..] {
+            let next_sess = self
+                .advance_jump_hop(&current_session, hop, &req, cancel)
                 .await?;
             jump_sessions.push(current_session);
-            current_session = RusshSession {
-                handle: Arc::new(AsyncMutex::new(Some(hop_handle))),
-                jump_sessions: Vec::new(),
-                remote_forwards: hop_rf,
-                endpoint: SshEndpoint::new(&hop_host, hop_port, hop_user)?,
-                auth_method_used: method,
-                deadline_policy: self.deadline_policy.clone(),
-            };
+            current_session = next_sess;
         }
 
         let target_stream = current_session
-            .open_direct_tcpip_stream(target_host, target_port, cancel)
+            .open_direct_tcpip_stream(req.target_host, req.target_port, cancel)
             .await?;
         jump_sessions.push(current_session);
-        self.connect_over_stream(client_cfg, target_stream, handler, host_key_error, cancel)
-            .await
+        self.connect_over_stream(
+            bundle.client_cfg,
+            target_stream,
+            bundle.handler,
+            &bundle.host_key_error,
+            cancel,
+        )
+        .await
+    }
+
+    async fn advance_jump_hop(
+        &self,
+        current_session: &RusshSession,
+        hop: &JumpHop,
+        req: &ProxyJumpRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<RusshSession> {
+        let hop_resolved = req.config.resolve_for_host(&hop.host);
+        let hop_host = if hop_resolved.hostname.is_empty() {
+            hop.host.clone()
+        } else {
+            hop_resolved.hostname.clone()
+        };
+        let hop_port = if hop.port != 22 {
+            hop.port
+        } else {
+            hop_resolved.port.unwrap_or(hop.port)
+        };
+        let hop_stream = current_session
+            .open_direct_tcpip_stream(&hop_host, hop_port, cancel)
+            .await?;
+        let hop_user = hop
+            .user
+            .clone()
+            .or_else(|| hop_resolved.user.clone())
+            .unwrap_or_else(|| req.target_user.to_string());
+        let (hop_verifier, hop_auth) =
+            self.resolve_verifier_and_auth(&hop_resolved, req.verifier, req.auth);
+        let hop_cfg = Arc::new(build_russh_client_config(&hop_resolved));
+        let hop_hk_err = Arc::new(Mutex::new(None));
+        let hop_rf = Arc::new(Mutex::new(HashMap::new()));
+        let hop_handler = ClientHandler {
+            host: hop_host.clone(),
+            port: hop_port,
+            verifier: hop_verifier,
+            verify_dns: hop_resolved.verify_host_key_dns,
+            dns_resolver: self.dns_resolver.clone(),
+            host_key_error: Arc::clone(&hop_hk_err),
+            remote_forwards: hop_rf.clone(),
+            cancel: cancel.clone(),
+        };
+        let mut hop_handle = self
+            .connect_over_stream(hop_cfg, hop_stream, hop_handler, &hop_hk_err, cancel)
+            .await?;
+        let method = hop_auth
+            .authenticate(&mut hop_handle, &hop_host, &hop_user, cancel)
+            .await?;
+        Ok(RusshSession {
+            handle: Arc::new(AsyncMutex::new(Some(hop_handle))),
+            jump_sessions: Vec::new(),
+            remote_forwards: hop_rf,
+            endpoint: SshEndpoint::new(&hop_host, hop_port, hop_user)?,
+            auth_method_used: method,
+            deadline_policy: self.deadline_policy.clone(),
+        })
     }
 
     async fn connect_over_stream<R>(
@@ -1217,38 +1286,108 @@ fn map_russh_err(err: russh::Error) -> RusmitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{MockPkcs11Backend, MockSkKeySigner};
+    use crate::host_key::{SshfpAlgorithm, SshfpRecord, StaticMockSshfpResolver};
+    use crate::keys::{KeyGenSpec, SshKeyLoader, public_key_sha256_fingerprint};
+    use rand::RngCore;
+    use rand::rngs::OsRng;
     use rusmit_core::ErrorKind;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn session_endpoint_validates_host_and_port() {
-        assert!(SshEndpoint::new("127.0.0.1", 2222, "testuser").is_ok());
-        let err = SshEndpoint::new("", 0, "user").expect_err("invalid endpoint must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+    struct DummyNoSftpSession;
+    #[async_trait]
+    impl SshSession for DummyNoSftpSession {
+        async fn exec_command(
+            &self,
+            _cmd: &str,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<(i32, String, String)> {
+            Ok((0, String::new(), String::new()))
+        }
+        async fn close(&mut self) -> RusmitResult<()> {
+            Ok(())
+        }
     }
 
-    #[test]
-    fn port_forward_spec_validates_ports() {
+    #[tokio::test]
+    async fn endpoint_port_forward_spec_client_config_and_error_mapping_matrix() {
+        assert!(SshEndpoint::new("127.0.0.1", 2222, "test-user").is_ok());
+        assert_eq!(
+            SshEndpoint::new(" ", 22, "u").unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            SshEndpoint::new("h", 0, "u").unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
         assert!(PortForwardSpec::new(10022, "127.0.0.1", 22).is_ok());
-        let err_port = PortForwardSpec::new(0, "127.0.0.1", 22).expect_err("port 0 must fail");
-        assert_eq!(err_port.kind, ErrorKind::ConfigurationInvalid);
-        let err_host = PortForwardSpec::new(8080, " ", 80).expect_err("empty host must fail");
-        assert_eq!(err_host.kind, ErrorKind::ConfigurationInvalid);
-    }
+        assert_eq!(
+            PortForwardSpec::new(0, "127.0.0.1", 22).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            PortForwardSpec::new(80, "127.0.0.1", 0).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            PortForwardSpec::new(80, " ", 80).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-    #[test]
-    fn builds_russh_config_from_resolved_host() {
+        assert_eq!(
+            ChildStdioStream::spawn("   ").err().unwrap().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            ChildStdioStream::spawn("nc\nrm").err().unwrap().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let dummy = DummyNoSftpSession;
+        assert_eq!(
+            dummy
+                .open_sftp_stream(&CancellationToken::new())
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+
         let cfg = SshConfig::parse(
             "Host jump\n  ServerAliveInterval 15\n  Compression yes\n  KexAlgorithms curve25519-sha256\n  Ciphers chacha20-poly1305@openssh.com\n  MACs hmac-sha2-256-etm@openssh.com\n  HostKeyAlgorithms ssh-ed25519\n",
         )
         .expect("parse");
-        let resolved = cfg.resolve_for_host("jump");
-        let russh_cfg = build_russh_client_config(&resolved);
+        let russh_cfg = build_russh_client_config(&cfg.resolve_for_host("jump"));
         assert_eq!(russh_cfg.keepalive_interval, Some(Duration::from_secs(15)));
         assert_eq!(russh_cfg.preferred.kex.len(), 1);
         assert_eq!(russh_cfg.preferred.cipher.len(), 1);
         assert_eq!(russh_cfg.preferred.mac.len(), 1);
         assert_eq!(russh_cfg.preferred.key.len(), 1);
         assert_eq!(russh_cfg.preferred.compression[0], russh::compression::ZLIB);
+
+        assert_eq!(
+            map_russh_err(russh::Error::UnknownKey).kind,
+            ErrorKind::HostKeyMismatch
+        );
+        assert_eq!(
+            map_russh_err(russh::Error::ConnectionTimeout).kind,
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            map_russh_err(russh::Error::KeepaliveTimeout).kind,
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            map_russh_err(russh::Error::NoAuthMethod).kind,
+            ErrorKind::AuthenticationFailed
+        );
+        assert_eq!(
+            map_russh_err(russh::Error::Disconnect).kind,
+            ErrorKind::NetworkIo
+        );
     }
 
     #[derive(Clone)]
@@ -1272,7 +1411,7 @@ mod tests {
             user: &str,
             password: &str,
         ) -> Result<russh::server::Auth, Self::Error> {
-            if user == "testuser" && password == self.allowed_password {
+            if user == "test-user" && password == self.allowed_password {
                 Ok(russh::server::Auth::Accept)
             } else {
                 Ok(russh::server::Auth::Reject {
@@ -1286,7 +1425,7 @@ mod tests {
             user: &str,
             _key: &russh::keys::key::PublicKey,
         ) -> Result<russh::server::Auth, Self::Error> {
-            if user == "testuser" {
+            if user == "test-user" {
                 Ok(russh::server::Auth::Accept)
             } else {
                 Ok(russh::server::Auth::Reject {
@@ -1303,6 +1442,22 @@ mod tests {
             Ok(true)
         }
 
+        async fn subsystem_request(
+            &mut self,
+            channel_id: russh::ChannelId,
+            name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if name == "sftp" {
+                session.channel_success(channel_id);
+                session.data(channel_id, russh::CryptoVec::from("sftp-ready".to_string()));
+                session.close(channel_id);
+            } else {
+                session.channel_failure(channel_id);
+            }
+            Ok(())
+        }
+
         async fn exec_request(
             &mut self,
             channel: russh::ChannelId,
@@ -1317,6 +1472,27 @@ mod tests {
             session.eof(channel);
             session.close(channel);
             Ok(())
+        }
+
+        async fn tcpip_forward(
+            &mut self,
+            _address: &str,
+            port: &mut u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            if *port == 0 {
+                *port = 40222;
+            }
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(
+            &mut self,
+            _address: &str,
+            _port: u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
         }
 
         async fn channel_open_direct_tcpip(
@@ -1350,7 +1526,7 @@ mod tests {
         let cfg = Arc::new(russh::server::Config {
             auth_rejection_time: Duration::from_millis(10),
             auth_rejection_time_initial: Some(Duration::from_millis(0)),
-            keys: vec![keypair.clone()],
+            keys: vec![keypair],
             ..Default::default()
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1364,21 +1540,11 @@ mod tests {
         (addr, pub_ssh, join)
     }
 
-    #[tokio::test]
-    async fn proxy_jump_exec_local_forward_pkcs11_and_host_key_mismatch() {
-        use crate::auth::MockPkcs11Backend;
-        use crate::keys::public_key_sha256_fingerprint;
-        use rusmit_core::ErrorKind;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (jump_addr, jump_pk, jump_task) = spawn_mock_ssh_server("jumppass").await;
-        let (target_addr, target_pk, target_task) = spawn_mock_ssh_server("jumppass").await;
-
-        // Spawn TCP echo server behind target SSH server for local port forwarding
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("echo bind");
-        let echo_addr = echo_listener.local_addr().expect("echo addr");
-        let echo_task = tokio::spawn(async move {
-            while let Ok((mut s, _)) = echo_listener.accept().await {
+    async fn spawn_tcp_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("echo bind");
+        let addr = listener.local_addr().expect("echo addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
                     if let Ok(n) = s.read(&mut buf).await {
@@ -1387,177 +1553,262 @@ mod tests {
                 });
             }
         });
+        (addr, task)
+    }
 
+    #[tokio::test]
+    async fn session_direct_tcpip_local_and_remote_port_forward_bound_port_and_teardown() {
+        let (srv_addr, srv_pk, srv_task) = spawn_mock_ssh_server("dummy-pass").await;
+        let (echo_addr, echo_task) = spawn_tcp_echo_server().await;
         let cancel = CancellationToken::new();
 
-        // 1. Multi-hop ProxyJump + exec_command + local port forwarding
-        let cfg_raw = format!(
-            "Host target-alias\n  HostName {}\n  Port {}\n  User testuser\n  ProxyJump testuser@{}:{}\n",
-            target_addr.ip(),
-            target_addr.port(),
-            jump_addr.ip(),
-            jump_addr.port()
-        );
-        let ssh_cfg = SshConfig::parse(&cfg_raw).expect("parse jump cfg");
+        let sink = TranscriptSink::new("ssh-ut", 32);
+        let policy = DeadlinePolicy::new(Duration::from_secs(5), Duration::from_secs(5))
+            .with_total_timeout(Duration::from_secs(10));
+        let connector = RusshConnector::new()
+            .with_auth(SshAuthPipeline::default().with_password("dummy-pass"))
+            .with_deadline_policy(policy)
+            .with_transcript(sink.clone());
+        assert!(format!("{connector:?}").contains("RusshConnector"));
+
+        let probed = connector
+            .probe_server_host_key("127.0.0.1", srv_addr.port(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(probed, srv_pk);
+
         let mut verifier = HostKeyVerifier::new(true);
-        verifier.add_pinned_fingerprint(public_key_sha256_fingerprint(&jump_pk));
-        verifier.add_pinned_fingerprint(public_key_sha256_fingerprint(&target_pk));
-
-        let connector =
-            RusshConnector::new().with_auth(SshAuthPipeline::default().with_password("jumppass"));
-        let endpoint = SshEndpoint::new("target-alias", 22, "testuser").expect("ep");
+        verifier.add_pinned_fingerprint(public_key_sha256_fingerprint(&srv_pk));
+        let ep = SshEndpoint::new("127.0.0.1", srv_addr.port(), "test-user").unwrap();
         let mut session = connector
-            .connect_russh(&endpoint, &ssh_cfg, &verifier, &connector.auth, &cancel)
-            .await
-            .expect("ProxyJump connect succeeds");
-
-        let (code, stdout, stderr) = session
-            .exec_command("echo hello", &cancel)
-            .await
-            .expect("exec_command");
-        assert_eq!(code, 0);
-        assert_eq!(stdout, "ok:echo hello");
-        assert_eq!(stderr, "warn:none");
-
-        // Local port forwarding through the ProxyJump session to echo_addr
-        let mut fwd = session
-            .start_local_port_forward_ephemeral(
-                &echo_addr.ip().to_string(),
-                echo_addr.port(),
-                &cancel,
-            )
-            .await
-            .expect("start local port forward");
-        let mut client_tcp = TcpStream::connect(fwd.local_addr())
-            .await
-            .expect("connect forwarded local port");
-        client_tcp.write_all(b"ping-tunnel").await.expect("write");
-        let mut reply = [0u8; 11];
-        client_tcp.read_exact(&mut reply).await.expect("read");
-        assert_eq!(&reply, b"ping-tunnel");
-        fwd.stop().await;
-        session.close().await.expect("close");
-
-        // 2. PKCS#11 authentication over real SSH session
-        let pkcs11 = Arc::new(MockPkcs11Backend::new(None));
-        let _ = pkcs11
-            .add_generated_ed25519_key(b"slot-0".to_vec(), "mock-token")
-            .expect("add pkcs11 key");
-        let pkcs11_auth = SshAuthPipeline {
-            use_agent: false,
-            pkcs11_provider: Some("/mock/pkcs11.so".to_string()),
-            pkcs11_backend: Some(pkcs11),
-            ..SshAuthPipeline::default()
-        };
-        let mut pk11_verifier = HostKeyVerifier::new(true);
-        pk11_verifier.add_pinned_fingerprint(public_key_sha256_fingerprint(&target_pk));
-        let mut pk11_sess = connector
             .connect_russh(
-                &SshEndpoint::new("127.0.0.1", target_addr.port(), "testuser").expect("ep"),
+                &ep,
                 &SshConfig::default(),
-                &pk11_verifier,
-                &pkcs11_auth,
-                &cancel,
-            )
-            .await
-            .expect("PKCS#11 auth succeeds");
-        assert_eq!(pk11_sess.auth_method_used(), "publickey(pkcs11)");
-        pk11_sess.close().await.expect("close");
-
-        // 3. Host key mismatch fails closed BEFORE auth
-        let mut bad_verifier = HostKeyVerifier::new(true);
-        bad_verifier.add_pinned_fingerprint("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-        let hk_err = connector
-            .connect_russh(
-                &SshEndpoint::new("127.0.0.1", target_addr.port(), "testuser").expect("ep"),
-                &SshConfig::default(),
-                &bad_verifier,
+                &verifier,
                 &connector.auth,
                 &cancel,
             )
             .await
-            .expect_err("host key mismatch must fail closed");
-        assert_eq!(hk_err.kind, ErrorKind::HostKeyMismatch);
+            .expect("connect");
+        assert!(format!("{session:?}").contains("RusshSession"));
+        assert!(!sink.is_empty());
 
-        jump_task.abort();
-        target_task.abort();
+        // 1. open_direct_tcpip_stream bidirectional echo
+        let mut direct = session
+            .open_direct_tcpip_stream(&echo_addr.ip().to_string(), echo_addr.port(), &cancel)
+            .await
+            .expect("direct-tcpip");
+        direct.write_all(b"direct-ok").await.unwrap();
+        let mut dbuf = [0u8; 9];
+        direct.read_exact(&mut dbuf).await.unwrap();
+        assert_eq!(&dbuf, b"direct-ok");
+
+        // 2. start_local_port_forward (explicit free port) & start_remote_port_forward + bound_port
+        let probe_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let spec =
+            PortForwardSpec::new(probe_port, echo_addr.ip().to_string(), echo_addr.port()).unwrap();
+        let mut local_fwd = session
+            .start_local_port_forward(&spec, &cancel)
+            .await
+            .expect("local fwd");
+        assert!(format!("{local_fwd:?}").contains("PortForwardHandle"));
+        let mut tcp = TcpStream::connect(local_fwd.local_addr()).await.unwrap();
+        tcp.write_all(b"fwd-ping").await.unwrap();
+        let mut fbuf = [0u8; 8];
+        tcp.read_exact(&mut fbuf).await.unwrap();
+        assert_eq!(&fbuf, b"fwd-ping");
+        local_fwd.stop().await;
+
+        let remote_fwd = session
+            .start_remote_port_forward("127.0.0.1", 0, "127.0.0.1", echo_addr.port(), &cancel)
+            .await
+            .expect("remote fwd");
+        assert_eq!(remote_fwd.bound_port(), 40222);
+        assert!(format!("{remote_fwd:?}").contains("40222"));
+        remote_fwd.stop().await.expect("stop remote fwd");
+
+        // 3. open_sftp_stream + close() teardown + post-close NetworkIo errors
+        let mut sftp_s = session.open_sftp_stream(&cancel).await.expect("open sftp");
+        let mut sbuf = Vec::new();
+        sftp_s.read_to_end(&mut sbuf).await.unwrap();
+        assert_eq!(sbuf, b"sftp-ready");
+
+        session.close().await.expect("close");
+        assert_eq!(
+            session.exec_command("id", &cancel).await.unwrap_err().kind,
+            ErrorKind::NetworkIo
+        );
+        assert_eq!(
+            session
+                .open_direct_tcpip_stream("127.0.0.1", 80, &cancel)
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            ErrorKind::NetworkIo
+        );
+
+        srv_task.abort();
         echo_task.abort();
     }
 
     #[tokio::test]
-    async fn sk_signer_ssh_config_strict_sshfp_empty_user_and_multihop_per_hop_config() {
-        use crate::auth::MockSkKeySigner;
-        use crate::host_key::{SshfpAlgorithm, SshfpRecord, StaticMockSshfpResolver};
-        use crate::keys::public_key_sha256_fingerprint;
-        use sha2::{Digest, Sha256};
-
-        let (hop1_addr, hop1_pk, hop1_task) = spawn_mock_ssh_server("pass1").await;
-        let (hop2_addr, hop2_pk, hop2_task) = spawn_mock_ssh_server("pass2").await;
-        let (target_addr, target_pk, target_task) = spawn_mock_ssh_server("pass3").await;
+    async fn proxy_jump_multihop_pkcs11_sk_and_host_key_mismatch_matrix() {
+        let (hop1_addr, hop1_pk, hop1_task) = spawn_mock_ssh_server("dummy-pass").await;
+        let (hop2_addr, hop2_pk, hop2_task) = spawn_mock_ssh_server("dummy-pass").await;
+        let (target_addr, target_pk, target_task) = spawn_mock_ssh_server("dummy-pass").await;
         let cancel = CancellationToken::new();
 
-        // 1. SshAuthPipeline::sk_signer wired end-to-end against MockSshServer
-        let sk_signer = Arc::new(
-            MockSkKeySigner::from_generated_ed25519("sk-pipeline@test")
-                .expect("sk")
+        // 1. 2-hop ProxyJump with per-hop known_hosts + SshConnector::connect trait method
+        let tmp_dir = std::env::temp_dir().join(format!("rusmit_hop_kh_{}", OsRng.next_u64()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let (kh1, kh2, kht) = (
+            tmp_dir.join("kh1"),
+            tmp_dir.join("kh2"),
+            tmp_dir.join("kht"),
+        );
+        let mut rec = HostKeyVerifier::new(true);
+        rec.record_host_key(&kh1, "127.0.0.1", hop1_addr.port(), &hop1_pk, true)
+            .unwrap();
+        rec.record_host_key(&kh2, "127.0.0.1", hop2_addr.port(), &hop2_pk, true)
+            .unwrap();
+        rec.record_host_key(&kht, "127.0.0.1", target_addr.port(), &target_pk, true)
+            .unwrap();
+
+        let mh_cfg = SshConfig::parse(&format!(
+            "Host hop1\n HostName 127.0.0.1\n Port {}\n User test-user\n StrictHostKeyChecking yes\n UserKnownHostsFile {}\nHost hop2\n HostName 127.0.0.1\n Port {}\n User test-user\n StrictHostKeyChecking yes\n UserKnownHostsFile {}\nHost final-t\n HostName 127.0.0.1\n Port {}\n User test-user\n ProxyJump hop1,hop2\n StrictHostKeyChecking yes\n UserKnownHostsFile {}\n",
+            hop1_addr.port(), kh1.display(), hop2_addr.port(), kh2.display(), target_addr.port(), kht.display()
+        )).unwrap();
+
+        let kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "hop").unwrap();
+        let loaded =
+            SshKeyLoader::parse_private_key(&kp.to_openssh(ssh_key::LineEnding::LF).unwrap(), None)
+                .unwrap();
+        let connector =
+            RusshConnector::new().with_auth(SshAuthPipeline::default().with_explicit_key(loaded));
+
+        let mut boxed_sess = connector
+            .connect(
+                &SshEndpoint::new("final-t", 22, "").unwrap(),
+                &mh_cfg,
+                &HostKeyVerifier::new(true),
+                &cancel,
+            )
+            .await
+            .expect("2-hop SshConnector::connect");
+        let (code, out, err) = boxed_sess.exec_command("echo hi", &cancel).await.unwrap();
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (0, "ok:echo hi", "warn:none")
+        );
+        boxed_sess.close().await.unwrap();
+
+        // 2. PKCS#11 & SK auth over live session + host key mismatch rejection
+        let mut t_ver = HostKeyVerifier::new(true);
+        t_ver.add_pinned_fingerprint(public_key_sha256_fingerprint(&target_pk));
+        let t_ep = SshEndpoint::new("127.0.0.1", target_addr.port(), "test-user").unwrap();
+
+        let pkcs11 = Arc::new(MockPkcs11Backend::new(None));
+        pkcs11
+            .add_generated_ed25519_key(b"s0".to_vec(), "tok")
+            .unwrap();
+        let p11_auth = SshAuthPipeline {
+            use_agent: false,
+            pkcs11_provider: Some("/mock/p11.so".into()),
+            pkcs11_backend: Some(pkcs11),
+            ..SshAuthPipeline::default()
+        };
+        let mut p11_sess = connector
+            .connect_russh(&t_ep, &SshConfig::default(), &t_ver, &p11_auth, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(p11_sess.auth_method_used(), "publickey(pkcs11)");
+        p11_sess.close().await.unwrap();
+
+        let sk = Arc::new(
+            MockSkKeySigner::from_generated_ed25519("fido@test")
+                .unwrap()
                 .with_raw_challenge_for_mock_server(true),
         );
         let sk_auth = SshAuthPipeline {
             use_agent: false,
-            sk_signer: Some(sk_signer),
+            sk_signer: Some(sk),
             ..SshAuthPipeline::default()
         };
-        let mut sk_verifier = HostKeyVerifier::new(true);
-        sk_verifier.add_pinned_fingerprint(public_key_sha256_fingerprint(&target_pk));
-        let connector = RusshConnector::new();
         let mut sk_sess = connector
-            .connect_russh(
-                &SshEndpoint::new("127.0.0.1", target_addr.port(), "testuser").expect("ep"),
-                &SshConfig::default(),
-                &sk_verifier,
-                &sk_auth,
-                &cancel,
-            )
+            .connect_russh(&t_ep, &SshConfig::default(), &t_ver, &sk_auth, &cancel)
             .await
-            .expect("SshAuthPipeline sk_signer auth succeeds");
+            .unwrap();
         assert_eq!(sk_sess.auth_method_used(), "publickey(sk)");
-        sk_sess.close().await.expect("close");
+        sk_sess.close().await.unwrap();
 
-        // 2. Empty username in SshEndpoint::new resolves from SshConfig User, and fails if unresolved
+        let mut bad_ver = HostKeyVerifier::new(true);
+        bad_ver.add_pinned_fingerprint("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(
+            connector
+                .connect_russh(
+                    &t_ep,
+                    &SshConfig::default(),
+                    &bad_ver,
+                    &connector.auth,
+                    &cancel
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        hop1_task.abort();
+        hop2_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ssh_config_user_resolution_strict_override_and_dns_sshfp_session_matrix() {
+        let (target_addr, target_pk, target_task) = spawn_mock_ssh_server("dummy-pass").await;
+        let cancel = CancellationToken::new();
+        let auth = SshAuthPipeline::default().with_password("dummy-pass");
+
+        // 1. User resolved from SshConfig + StrictHostKeyChecking accept-new override
         let cfg_user = SshConfig::parse(&format!(
-            "Host my-alias\n  HostName 127.0.0.1\n  Port {}\n  User testuser\n  StrictHostKeyChecking accept-new\n",
+            "Host my-alias\n  HostName 127.0.0.1\n  Port {}\n  User test-user\n  StrictHostKeyChecking accept-new\n",
             target_addr.port()
         ))
-        .expect("parse");
-        let empty_user_ep = SshEndpoint::new("my-alias", 22, "").expect("empty user allowed");
+        .unwrap();
+        let connector = RusshConnector::new();
         let mut alias_sess = connector
             .connect_russh(
-                &empty_user_ep,
+                &SshEndpoint::new("my-alias", 22, "").unwrap(),
                 &cfg_user,
-                &HostKeyVerifier::new(true), // StrictHostKeyChecking accept-new in config overrides unknown rejection
-                &SshAuthPipeline::default().with_password("pass3"),
+                &HostKeyVerifier::new(true),
+                &auth,
                 &cancel,
             )
             .await
-            .expect("resolves User from SshConfig and honors StrictHostKeyChecking accept-new");
-        assert_eq!(alias_sess.endpoint().username, "testuser");
-        alias_sess.close().await.expect("close");
+            .expect("config user & accept-new");
+        assert_eq!(alias_sess.endpoint().username, "test-user");
+        alias_sess.close().await.unwrap();
 
-        let no_user_err = connector
+        // Missing username fails closed
+        let no_user = connector
             .connect_russh(
-                &SshEndpoint::new("127.0.0.1", target_addr.port(), "").expect("ep"),
+                &SshEndpoint::new("127.0.0.1", target_addr.port(), "").unwrap(),
                 &SshConfig::default(),
                 &HostKeyVerifier::new(false),
-                &SshAuthPipeline::default().with_password("pass3"),
+                &auth,
                 &cancel,
             )
             .await
-            .expect_err("missing username after config resolution must fail");
-        assert_eq!(no_user_err.kind, ErrorKind::ConfigurationInvalid);
+            .unwrap_err();
+        assert_eq!(no_user.kind, ErrorKind::ConfigurationInvalid);
 
-        // 3. VerifyHostKeyDNS yes accepts unknown key under StrictHostKeyChecking=yes via SSHFP
-        let wire = target_pk.to_bytes().expect("wire");
-        let fp_hex = hex::encode(Sha256::digest(&wire));
+        // 2. VerifyHostKeyDNS=yes accepts matching SSHFP under StrictHostKeyChecking=yes
+        let fp_hex = hex::encode(Sha256::digest(target_pk.to_bytes().unwrap()));
         let mut dns = StaticMockSshfpResolver::new();
         dns.insert(
             "127.0.0.1",
@@ -1567,88 +1818,24 @@ mod tests {
                 fingerprint_hex: fp_hex,
             }],
         );
-        let dns_connector = RusshConnector::new().with_dns_resolver(Arc::new(dns));
+        let dns_conn = RusshConnector::new().with_dns_resolver(Arc::new(dns));
         let dns_cfg = SshConfig::parse(&format!(
             "Host 127.0.0.1\n  Port {}\n  StrictHostKeyChecking yes\n  VerifyHostKeyDNS yes\n",
             target_addr.port()
         ))
-        .expect("dns cfg");
-        let mut dns_sess = dns_connector
+        .unwrap();
+        let mut dns_sess = dns_conn
             .connect_russh(
-                &SshEndpoint::new("127.0.0.1", target_addr.port(), "testuser").expect("ep"),
+                &SshEndpoint::new("127.0.0.1", target_addr.port(), "test-user").unwrap(),
                 &dns_cfg,
                 &HostKeyVerifier::new(true),
-                &SshAuthPipeline::default().with_password("pass3"),
+                &auth,
                 &cancel,
             )
             .await
-            .expect("VerifyHostKeyDNS yes accepts matching SSHFP under strict mode");
-        dns_sess.close().await.expect("close");
+            .expect("dns sshfp accepted");
+        dns_sess.close().await.unwrap();
 
-        // 4. Multi-hop ProxyJump (hop1 -> hop2 -> target) with per-hop known_hosts on hop2
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "rusmit_hop_kh_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-        let kh_hop2 = tmp_dir.join("kh_hop2");
-        let mut rec = HostKeyVerifier::new(true);
-        rec.record_host_key(&kh_hop2, "127.0.0.1", hop2_addr.port(), &hop2_pk, true)
-            .expect("record hop2");
-        let kh_hop1 = tmp_dir.join("kh_hop1");
-        rec.record_host_key(&kh_hop1, "127.0.0.1", hop1_addr.port(), &hop1_pk, true)
-            .expect("record hop1");
-        let kh_target = tmp_dir.join("kh_target");
-        rec.record_host_key(
-            &kh_target,
-            "127.0.0.1",
-            target_addr.port(),
-            &target_pk,
-            true,
-        )
-        .expect("record target");
-
-        let multihop_cfg = SshConfig::parse(&format!(
-            "Host hop1-alias\n  HostName 127.0.0.1\n  Port {}\n  User testuser\n  StrictHostKeyChecking yes\n  UserKnownHostsFile {}\n\nHost hop2-alias\n  HostName 127.0.0.1\n  Port {}\n  User testuser\n  StrictHostKeyChecking yes\n  UserKnownHostsFile {}\n\nHost final-target\n  HostName 127.0.0.1\n  Port {}\n  User testuser\n  ProxyJump hop1-alias,hop2-alias\n  StrictHostKeyChecking yes\n  UserKnownHostsFile {}\n",
-            hop1_addr.port(),
-            kh_hop1.display(),
-            hop2_addr.port(),
-            kh_hop2.display(),
-            target_addr.port(),
-            kh_target.display(),
-        ))
-        .expect("parse multihop cfg");
-
-        let mut mh_sess = connector
-            .connect_russh(
-                &SshEndpoint::new("final-target", 22, "").expect("ep"),
-                &multihop_cfg,
-                &HostKeyVerifier::new(true),
-                &SshAuthPipeline::default().with_explicit_key(
-                    crate::keys::SshKeyLoader::parse_private_key(
-                        &crate::keys::SshKeyLoader::generate_key(
-                            crate::keys::KeyGenSpec::Ed25519,
-                            "hop",
-                        )
-                        .expect("gen")
-                        .to_openssh(ssh_key::LineEnding::LF)
-                        .expect("pem"),
-                        None,
-                    )
-                    .expect("load"),
-                ),
-                &cancel,
-            )
-            .await
-            .expect("2-hop ProxyJump with per-hop known_hosts succeeds");
-        mh_sess.close().await.expect("close");
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        hop1_task.abort();
-        hop2_task.abort();
         target_task.abort();
     }
 }

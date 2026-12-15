@@ -251,10 +251,10 @@ impl SshConfig {
             if line.is_empty() {
                 continue;
             }
+            let line_no = line_idx + 1;
             let (key, val) = split_directive(line).ok_or_else(|| {
                 RusmitError::configuration_invalid(format!(
-                    "malformed ssh config directive on line {}",
-                    line_idx + 1
+                    "malformed ssh config directive on line {line_no}"
                 ))
             })?;
 
@@ -262,50 +262,20 @@ impl SshConfig {
                 if let Some(prev) = current.take() {
                     entries.push(prev);
                 }
-                for pattern in split_ssh_tokens(val) {
-                    let expanded = expand_include_paths(&pattern, base_dir)?;
-                    for inc_path in expanded {
-                        if inc_path.is_file() {
-                            let sub = Self::parse_file_recursive(
-                                &inc_path,
-                                base_dir,
-                                visited,
-                                depth + 1,
-                            )?;
-                            entries.extend(sub.entries);
-                        }
-                    }
-                }
+                Self::collect_included_entries(val, base_dir, visited, depth, &mut entries)?;
                 continue;
             }
-
-            if key.eq_ignore_ascii_case("Host") {
+            if key.eq_ignore_ascii_case("Host") || key.eq_ignore_ascii_case("Match") {
                 if let Some(prev) = current.take() {
                     entries.push(prev);
                 }
-                current = Some(SshHostEntry {
-                    host_pattern: val.to_string(),
-                    ..SshHostEntry::default()
-                });
-                continue;
-            }
-
-            if key.eq_ignore_ascii_case("Match") {
-                if let Some(prev) = current.take() {
-                    entries.push(prev);
-                }
-                // Translate `Match host <pattern>` or `Match all` into an equivalent host_pattern
-                let lower = val.to_ascii_lowercase();
-                let pattern = if lower.trim() == "all" {
-                    "*".to_string()
-                } else if let Some(rest) = lower.strip_prefix("host ") {
-                    rest.trim().to_string()
+                let host_pattern = if key.eq_ignore_ascii_case("Host") {
+                    val.to_string()
                 } else {
-                    // Unsupported Match criteria never match blindly
-                    "!*".to_string()
+                    match_criteria_to_host_pattern(val)
                 };
                 current = Some(SshHostEntry {
-                    host_pattern: pattern,
+                    host_pattern,
                     ..SshHostEntry::default()
                 });
                 continue;
@@ -315,256 +285,41 @@ impl SshConfig {
                 host_pattern: "*".to_string(),
                 ..SshHostEntry::default()
             });
-
-            match key.to_ascii_lowercase().as_str() {
-                "hostname" => entry.hostname = Some(val.to_string()),
-                "user" => entry.user = Some(val.to_string()),
-                "port" => {
-                    let parsed = val.parse::<u16>().map_err(|_| {
-                        RusmitError::configuration_invalid(format!(
-                            "invalid SSH Port value '{val}' on line {}",
-                            line_idx + 1
-                        ))
-                    })?;
-                    if parsed == 0 {
-                        return Err(RusmitError::configuration_invalid(format!(
-                            "invalid SSH Port value '0' on line {}",
-                            line_idx + 1
-                        )));
-                    }
-                    entry.port = Some(parsed);
-                }
-                "proxyjump" => {
-                    if !val.eq_ignore_ascii_case("none") {
-                        let _ = JumpHop::parse_list(val)?;
-                    }
-                    entry.proxy_jump = Some(val.to_string());
-                }
-                "proxycommand" => entry.proxy_command = Some(val.to_string()),
-                "identityfile" => entry.identity_files.push(val.to_string()),
-                "identitiesonly" => {
-                    let b = parse_ssh_yes_no(val, key, line_idx + 1)?;
-                    entry.identities_only = b;
-                    entry.identities_only_set = Some(b);
-                }
-                "forwardagent" => {
-                    let b = parse_ssh_yes_no(val, key, line_idx + 1)?;
-                    entry.forward_agent = b;
-                    entry.forward_agent_set = Some(b);
-                }
-                "stricthostkeychecking" => {
-                    entry.strict_host_key_checking = Some(StrictHostKeyChecking::parse(val)?);
-                }
-                "userknownhostsfile" => {
-                    for tok in split_ssh_tokens(val) {
-                        entry.user_known_hosts_files.push(tok);
-                    }
-                }
-                "hashknownhosts" => {
-                    entry.hash_known_hosts = Some(parse_ssh_yes_no(val, key, line_idx + 1)?);
-                }
-                "verifyhostkeydns" => {
-                    entry.verify_host_key_dns = Some(VerifyHostKeyDns::parse(val)?);
-                }
-                "serveraliveinterval" => {
-                    let secs = val.parse::<u64>().map_err(|_| {
-                        RusmitError::configuration_invalid(format!(
-                            "invalid ServerAliveInterval '{val}' on line {}",
-                            line_idx + 1
-                        ))
-                    })?;
-                    entry.server_alive_interval_secs = Some(secs);
-                }
-                "compression" => {
-                    entry.compression = Some(parse_ssh_yes_no(val, key, line_idx + 1)?);
-                }
-                "pkcs11provider" => {
-                    entry.pkcs11_provider = Some(val.to_string());
-                }
-                "kexalgorithms" => {
-                    entry.kex_algorithms = parse_algo_list(val);
-                }
-                "ciphers" => {
-                    entry.ciphers = parse_algo_list(val);
-                }
-                "macs" => {
-                    entry.macs = parse_algo_list(val);
-                }
-                "hostkeyalgorithms" => {
-                    entry.host_key_algorithms = parse_algo_list(val);
-                }
-                _ => {}
-            }
+            apply_entry_directive(entry, key, val, line_no)?;
         }
 
         if let Some(last) = current {
             entries.push(last);
         }
-
         Ok(Self { entries })
     }
 
-    pub fn resolve_for_host(&self, alias: &str) -> ResolvedSshHostConfig {
-        let mut resolved = ResolvedSshHostConfig {
-            alias: alias.to_string(),
-            hostname: alias.to_string(),
-            hash_known_hosts: true,
-            ..ResolvedSshHostConfig::default()
-        };
-
-        let mut hostname_set = false;
-        let mut user_set = false;
-        let mut port_set = false;
-        let mut proxy_jump_set = false;
-        let mut proxy_command_set = false;
-        let mut identities_only_set = false;
-        let mut forward_agent_set = false;
-        let mut strict_set = false;
-        let mut known_hosts_set = false;
-        let mut hash_known_hosts_set = false;
-        let mut verify_dns_set = false;
-        let mut keepalive_set = false;
-        let mut compression_set = false;
-        let mut pkcs11_set = false;
-        let mut kex_set = false;
-        let mut ciphers_set = false;
-        let mut macs_set = false;
-        let mut hostkey_set = false;
-
-        for entry in &self.entries {
-            if !matches_host_pattern_list(&entry.host_pattern, alias) {
-                continue;
-            }
-            if !hostname_set {
-                if let Some(ref hn) = entry.hostname {
-                    resolved.hostname = hn.replace("%h", alias);
-                    hostname_set = true;
+    fn collect_included_entries(
+        val: &str,
+        base_dir: &Path,
+        visited: &mut HashSet<PathBuf>,
+        depth: usize,
+        entries: &mut Vec<SshHostEntry>,
+    ) -> RusmitResult<()> {
+        for pattern in split_ssh_tokens(val) {
+            for inc_path in expand_include_paths(&pattern, base_dir)? {
+                if inc_path.is_file() {
+                    let sub = Self::parse_file_recursive(&inc_path, base_dir, visited, depth + 1)?;
+                    entries.extend(sub.entries);
                 }
-            }
-            if !user_set {
-                if let Some(ref u) = entry.user {
-                    resolved.user = Some(u.clone());
-                    user_set = true;
-                }
-            }
-            if !port_set {
-                if let Some(p) = entry.port {
-                    resolved.port = Some(p);
-                    port_set = true;
-                }
-            }
-            if !proxy_jump_set {
-                if let Some(ref pj) = entry.proxy_jump {
-                    if pj.trim().eq_ignore_ascii_case("none") {
-                        resolved.proxy_jump = Vec::new();
-                    } else if let Ok(hops) = JumpHop::parse_list(pj) {
-                        resolved.proxy_jump = hops;
-                    }
-                    proxy_jump_set = true;
-                }
-            }
-            if !proxy_command_set {
-                if let Some(ref pc) = entry.proxy_command {
-                    if pc.trim().eq_ignore_ascii_case("none") {
-                        resolved.proxy_command = None;
-                    } else {
-                        resolved.proxy_command = Some(pc.clone());
-                    }
-                    proxy_command_set = true;
-                }
-            }
-            for id_file in &entry.identity_files {
-                let expanded = expand_tilde_path(id_file);
-                if !resolved.identity_files.contains(&expanded) {
-                    resolved.identity_files.push(expanded);
-                }
-            }
-            if !identities_only_set {
-                if let Some(b) = entry.identities_only_set {
-                    resolved.identities_only = b;
-                    identities_only_set = true;
-                } else if entry.identities_only {
-                    resolved.identities_only = true;
-                    identities_only_set = true;
-                }
-            }
-            if !forward_agent_set {
-                if let Some(b) = entry.forward_agent_set {
-                    resolved.forward_agent = b;
-                    forward_agent_set = true;
-                } else if entry.forward_agent {
-                    resolved.forward_agent = true;
-                    forward_agent_set = true;
-                }
-            }
-            if !strict_set {
-                if let Some(s) = entry.strict_host_key_checking {
-                    resolved.strict_host_key_checking = Some(s);
-                    strict_set = true;
-                }
-            }
-            if !known_hosts_set && !entry.user_known_hosts_files.is_empty() {
-                resolved.user_known_hosts_files = entry
-                    .user_known_hosts_files
-                    .iter()
-                    .filter(|p| !p.eq_ignore_ascii_case("none"))
-                    .map(|p| expand_tilde_path(p))
-                    .collect();
-                known_hosts_set = true;
-            }
-            if !hash_known_hosts_set {
-                if let Some(b) = entry.hash_known_hosts {
-                    resolved.hash_known_hosts = b;
-                    hash_known_hosts_set = true;
-                }
-            }
-            if !verify_dns_set {
-                if let Some(v) = entry.verify_host_key_dns {
-                    resolved.verify_host_key_dns = v;
-                    verify_dns_set = true;
-                }
-            }
-            if !keepalive_set {
-                if let Some(s) = entry.server_alive_interval_secs {
-                    resolved.server_alive_interval_secs = if s == 0 { None } else { Some(s) };
-                    keepalive_set = true;
-                }
-            }
-            if !compression_set {
-                if let Some(b) = entry.compression {
-                    resolved.compression = b;
-                    compression_set = true;
-                }
-            }
-            if !pkcs11_set {
-                if let Some(ref p) = entry.pkcs11_provider {
-                    resolved.pkcs11_provider = if p.trim().eq_ignore_ascii_case("none") {
-                        None
-                    } else {
-                        Some(expand_tilde_path(p).to_string_lossy().into_owned())
-                    };
-                    pkcs11_set = true;
-                }
-            }
-            if !kex_set && !entry.kex_algorithms.is_empty() {
-                resolved.kex_algorithms = entry.kex_algorithms.clone();
-                kex_set = true;
-            }
-            if !ciphers_set && !entry.ciphers.is_empty() {
-                resolved.ciphers = entry.ciphers.clone();
-                ciphers_set = true;
-            }
-            if !macs_set && !entry.macs.is_empty() {
-                resolved.macs = entry.macs.clone();
-                macs_set = true;
-            }
-            if !hostkey_set && !entry.host_key_algorithms.is_empty() {
-                resolved.host_key_algorithms = entry.host_key_algorithms.clone();
-                hostkey_set = true;
             }
         }
+        Ok(())
+    }
 
-        resolved
+    pub fn resolve_for_host(&self, alias: &str) -> ResolvedSshHostConfig {
+        let mut state = HostResolveTracker::new(alias);
+        for entry in &self.entries {
+            if matches_host_pattern_list(&entry.host_pattern, alias) {
+                state.merge_entry(alias, entry);
+            }
+        }
+        state.resolved
     }
 
     pub fn expand_proxy_command(
@@ -618,6 +373,205 @@ impl SshConfig {
             }
         }
         Ok(out)
+    }
+}
+
+fn match_criteria_to_host_pattern(val: &str) -> String {
+    let lower = val.to_ascii_lowercase();
+    if lower.trim() == "all" {
+        "*".to_string()
+    } else if let Some(rest) = lower.strip_prefix("host ") {
+        rest.trim().to_string()
+    } else {
+        "!*".to_string()
+    }
+}
+
+fn apply_entry_directive(
+    entry: &mut SshHostEntry,
+    key: &str,
+    val: &str,
+    line_no: usize,
+) -> RusmitResult<()> {
+    match key.to_ascii_lowercase().as_str() {
+        "hostname" => entry.hostname = Some(val.to_string()),
+        "user" => entry.user = Some(val.to_string()),
+        "port" => {
+            let parsed = val.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+                RusmitError::configuration_invalid(format!(
+                    "invalid SSH Port value '{val}' on line {line_no}"
+                ))
+            })?;
+            entry.port = Some(parsed);
+        }
+        "proxyjump" => {
+            if !val.eq_ignore_ascii_case("none") {
+                let _ = JumpHop::parse_list(val)?;
+            }
+            entry.proxy_jump = Some(val.to_string());
+        }
+        "proxycommand" => entry.proxy_command = Some(val.to_string()),
+        "identityfile" => entry.identity_files.push(val.to_string()),
+        "identitiesonly" => {
+            let b = parse_ssh_yes_no(val, key, line_no)?;
+            entry.identities_only = b;
+            entry.identities_only_set = Some(b);
+        }
+        "forwardagent" => {
+            let b = parse_ssh_yes_no(val, key, line_no)?;
+            entry.forward_agent = b;
+            entry.forward_agent_set = Some(b);
+        }
+        "stricthostkeychecking" => {
+            entry.strict_host_key_checking = Some(StrictHostKeyChecking::parse(val)?);
+        }
+        "userknownhostsfile" => entry.user_known_hosts_files.extend(split_ssh_tokens(val)),
+        "hashknownhosts" => entry.hash_known_hosts = Some(parse_ssh_yes_no(val, key, line_no)?),
+        "verifyhostkeydns" => entry.verify_host_key_dns = Some(VerifyHostKeyDns::parse(val)?),
+        "serveraliveinterval" => {
+            let secs = val.parse::<u64>().map_err(|_| {
+                RusmitError::configuration_invalid(format!(
+                    "invalid ServerAliveInterval '{val}' on line {line_no}"
+                ))
+            })?;
+            entry.server_alive_interval_secs = Some(secs);
+        }
+        "compression" => entry.compression = Some(parse_ssh_yes_no(val, key, line_no)?),
+        "pkcs11provider" => entry.pkcs11_provider = Some(val.to_string()),
+        "kexalgorithms" => entry.kex_algorithms = parse_algo_list(val),
+        "ciphers" => entry.ciphers = parse_algo_list(val),
+        "macs" => entry.macs = parse_algo_list(val),
+        "hostkeyalgorithms" => entry.host_key_algorithms = parse_algo_list(val),
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct HostResolveTracker {
+    resolved: ResolvedSshHostConfig,
+    seen: HashSet<&'static str>,
+}
+
+impl HostResolveTracker {
+    fn new(alias: &str) -> Self {
+        Self {
+            resolved: ResolvedSshHostConfig {
+                alias: alias.to_string(),
+                hostname: alias.to_string(),
+                hash_known_hosts: true,
+                ..ResolvedSshHostConfig::default()
+            },
+            seen: HashSet::new(),
+        }
+    }
+
+    fn take_slot(&mut self, slot: &'static str) -> bool {
+        self.seen.insert(slot)
+    }
+
+    fn merge_entry(&mut self, alias: &str, entry: &SshHostEntry) {
+        if let Some(ref hn) = entry.hostname {
+            if self.take_slot("hostname") {
+                self.resolved.hostname = hn.replace("%h", alias);
+            }
+        }
+        if entry.user.is_some() && self.take_slot("user") {
+            self.resolved.user.clone_from(&entry.user);
+        }
+        if entry.port.is_some() && self.take_slot("port") {
+            self.resolved.port = entry.port;
+        }
+        if let Some(ref pj) = entry.proxy_jump {
+            if self.take_slot("proxy_jump") {
+                self.resolved.proxy_jump = JumpHop::parse_list(pj).unwrap_or_default();
+            }
+        }
+        if let Some(ref pc) = entry.proxy_command {
+            if self.take_slot("proxy_command") {
+                self.resolved.proxy_command =
+                    (!pc.trim().eq_ignore_ascii_case("none")).then(|| pc.clone());
+            }
+        }
+        for id_file in &entry.identity_files {
+            let expanded = expand_tilde_path(id_file);
+            if !self.resolved.identity_files.contains(&expanded) {
+                self.resolved.identity_files.push(expanded);
+            }
+        }
+        self.merge_security_and_transport(entry);
+    }
+
+    fn merge_security_and_transport(&mut self, entry: &SshHostEntry) {
+        if let Some(b) = entry
+            .identities_only_set
+            .or(entry.identities_only.then_some(true))
+        {
+            if self.take_slot("identities_only") {
+                self.resolved.identities_only = b;
+            }
+        }
+        if let Some(b) = entry
+            .forward_agent_set
+            .or(entry.forward_agent.then_some(true))
+        {
+            if self.take_slot("forward_agent") {
+                self.resolved.forward_agent = b;
+            }
+        }
+        if entry.strict_host_key_checking.is_some() && self.take_slot("strict") {
+            self.resolved.strict_host_key_checking = entry.strict_host_key_checking;
+        }
+        if !entry.user_known_hosts_files.is_empty() && self.take_slot("known_hosts") {
+            self.resolved.user_known_hosts_files = entry
+                .user_known_hosts_files
+                .iter()
+                .filter(|p| !p.eq_ignore_ascii_case("none"))
+                .map(|p| expand_tilde_path(p))
+                .collect();
+        }
+        if let Some(b) = entry.hash_known_hosts {
+            if self.take_slot("hash_kh") {
+                self.resolved.hash_known_hosts = b;
+            }
+        }
+        if let Some(v) = entry.verify_host_key_dns {
+            if self.take_slot("verify_dns") {
+                self.resolved.verify_host_key_dns = v;
+            }
+        }
+        if let Some(s) = entry.server_alive_interval_secs {
+            if self.take_slot("keepalive") {
+                self.resolved.server_alive_interval_secs = (s > 0).then_some(s);
+            }
+        }
+        if let Some(b) = entry.compression {
+            if self.take_slot("compression") {
+                self.resolved.compression = b;
+            }
+        }
+        if let Some(ref p) = entry.pkcs11_provider {
+            if self.take_slot("pkcs11") {
+                self.resolved.pkcs11_provider = (!p.trim().eq_ignore_ascii_case("none"))
+                    .then(|| expand_tilde_path(p).to_string_lossy().into_owned());
+            }
+        }
+        if !entry.kex_algorithms.is_empty() && self.take_slot("kex") {
+            self.resolved
+                .kex_algorithms
+                .clone_from(&entry.kex_algorithms);
+        }
+        if !entry.ciphers.is_empty() && self.take_slot("ciphers") {
+            self.resolved.ciphers.clone_from(&entry.ciphers);
+        }
+        if !entry.macs.is_empty() && self.take_slot("macs") {
+            self.resolved.macs.clone_from(&entry.macs);
+        }
+        if !entry.host_key_algorithms.is_empty() && self.take_slot("hostkey") {
+            self.resolved
+                .host_key_algorithms
+                .clone_from(&entry.host_key_algorithms);
+        }
     }
 }
 
@@ -838,106 +792,184 @@ fn validate_ssh_token(field: &str, val: &str) -> RusmitResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::RngCore;
+    use rand::rngs::OsRng;
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn parses_host_jump_and_identity_directives() {
-        let raw = r#"
-Host prod-bastion
-    HostName 10.0.1.50
-    User deploy
-    Port 2222
-    ProxyJump jump.internal:22
-    IdentityFile ~/.ssh/id_ed25519
-    IdentitiesOnly yes
-    ForwardAgent no
-"#;
-        let cfg = SshConfig::parse(raw).expect("valid ssh config parses");
-        assert_eq!(cfg.entries.len(), 1);
-        let e = &cfg.entries[0];
-        assert_eq!(e.host_pattern, "prod-bastion");
-        assert_eq!(e.hostname.as_deref(), Some("10.0.1.50"));
-        assert_eq!(e.user.as_deref(), Some("deploy"));
-        assert_eq!(e.port, Some(2222));
-        assert_eq!(e.proxy_jump.as_deref(), Some("jump.internal:22"));
-        assert_eq!(e.identity_files, vec!["~/.ssh/id_ed25519"]);
-        assert!(e.identities_only);
-        assert!(!e.forward_agent);
+    fn jump_hop_strict_dns_glob_tilde_and_default_path_matrix() {
+        // Safe non-panicking behavior for home_dir, expand_tilde_path, from_default_path
+        let _ = SshConfig::from_default_path();
+        if let Some(home) = home_dir() {
+            assert_eq!(expand_tilde_path("~"), home);
+            assert_eq!(
+                expand_tilde_path("~/.ssh/id_ed25519"),
+                home.join(".ssh/id_ed25519")
+            );
+        }
+        assert_eq!(
+            expand_tilde_path("/etc/ssh/ssh_config"),
+            PathBuf::from("/etc/ssh/ssh_config")
+        );
 
-        let bad = SshConfig::parse("Host foo\n  Port notanumber\n")
-            .expect_err("invalid port fails cleanly");
-        assert_eq!(bad.kind, ErrorKind::ConfigurationInvalid);
+        // JumpHop::parse and JumpHop::parse_list matrix (IPv4, IPv6, user, ports, "none", errors)
+        assert!(JumpHop::parse_list("none").expect("none list").is_empty());
+        let hops = JumpHop::parse_list("test-user@bastion1, [2001:db8::1]:2222, [::1], hop3:2200")
+            .expect("valid hop list");
+        assert_eq!(hops.len(), 4);
+        assert_eq!(hops[0].user.as_deref(), Some("test-user"));
+        assert_eq!(hops[0].port, 22);
+        assert_eq!(hops[1].host, "2001:db8::1");
+        assert_eq!(hops[1].port, 2222);
+        assert_eq!(hops[2].port, 22);
+        assert_eq!(hops[3].port, 2200);
+
+        for bad_hop in [
+            "",
+            "  ",
+            "@host",
+            "[::1",
+            "[::1]:bad",
+            "[::1]extra",
+            "host:0",
+            ":22",
+        ] {
+            assert_eq!(
+                JumpHop::parse(bad_hop).unwrap_err().kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
+
+        // StrictHostKeyChecking & VerifyHostKeyDns matrix
+        assert_eq!(
+            StrictHostKeyChecking::parse("yes").unwrap(),
+            StrictHostKeyChecking::Yes
+        );
+        assert_eq!(
+            StrictHostKeyChecking::parse("false").unwrap(),
+            StrictHostKeyChecking::No
+        );
+        assert_eq!(
+            StrictHostKeyChecking::parse("ask").unwrap(),
+            StrictHostKeyChecking::AcceptNew
+        );
+        assert!(StrictHostKeyChecking::parse("invalid").is_err());
+
+        assert_eq!(
+            VerifyHostKeyDns::parse("true").unwrap(),
+            VerifyHostKeyDns::Yes
+        );
+        assert_eq!(
+            VerifyHostKeyDns::parse("ask").unwrap(),
+            VerifyHostKeyDns::Ask
+        );
+        assert_eq!(VerifyHostKeyDns::parse("no").unwrap(), VerifyHostKeyDns::No);
+        assert!(VerifyHostKeyDns::parse("invalid").is_err());
+
+        // glob_match & matches_host_pattern_list (*, ?, !negation, comma & whitespace lists)
+        let glob_cases = [
+            ("*.prod.internal", "app.prod.internal", true),
+            ("db-?.internal", "db-1.internal", true),
+            ("db-?.internal", "db-12.internal", false),
+            ("*a*b*", "xxayybzz", true),
+        ];
+        let mut checked = 0usize;
+        for (pat, txt, exp) in &glob_cases {
+            assert_eq!(glob_match(pat, txt), *exp);
+            checked += 1;
+        }
+        assert_eq!(checked, glob_cases.len());
+        assert!(matches_host_pattern_list(
+            "*.prod.*, !db.prod.*",
+            "api.prod.local"
+        ));
+        assert!(!matches_host_pattern_list(
+            "*.prod.*, !db.prod.*",
+            "db.prod.local"
+        ));
     }
 
     #[test]
-    fn expands_proxy_command_tokens() {
+    fn proxy_command_expansion_and_directive_validation_matrix() {
         let expanded = SshConfig::expand_proxy_command(
             "ssh -W %h:%p bastion -l %r",
             "app.internal",
             2222,
-            "alice",
+            "test-user",
         )
         .expect("valid tokens expand");
-        assert_eq!(expanded, "ssh -W app.internal:2222 bastion -l alice");
+        assert_eq!(expanded, "ssh -W app.internal:2222 bastion -l test-user");
 
         let expanded_alias = SshConfig::expand_proxy_command_with_alias(
-            "nc -X connect -x proxy:3128 %h %p # %n %%",
+            "nc -x proxy:3128 %h %p %n %% %z %",
             "10.0.0.5",
             "prod-db",
             22,
             "bob",
         )
-        .expect("alias and percent escape expand");
+        .expect("alias, unknown %z, trailing %");
         assert_eq!(
             expanded_alias,
-            "nc -X connect -x proxy:3128 10.0.0.5 22 # prod-db %"
+            "nc -x proxy:3128 10.0.0.5 22 prod-db % %z %"
         );
 
-        let err = SshConfig::expand_proxy_command("nc %h %p", "bad;rm -rf /", 22, "alice")
-            .expect_err("shell metacharacters rejected");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-
+        assert!(SshConfig::expand_proxy_command("nc %h %p", "app", 0, "u").is_err());
+        assert!(SshConfig::expand_proxy_command("nc %h\nrm", "app", 22, "u").is_err());
         for bad_host in [
+            "bad;rm",
             "127.0.0.1 -e /bin/sh",
-            "host\t--option",
+            "host\t--opt",
             "host*glob",
             "host?glob",
             "host[0]",
-            "host#comment",
+            "host#c",
             "~root",
         ] {
-            let inj = SshConfig::expand_proxy_command("nc %h %p", bad_host, 22, "alice")
-                .expect_err("whitespace/glob/comment/tilde injection rejected");
-            assert_eq!(inj.kind, ErrorKind::ConfigurationInvalid);
+            let err = SshConfig::expand_proxy_command("nc %h %p", bad_host, 22, "u").unwrap_err();
+            assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        }
+
+        // Invalid directive shapes fail closed with ConfigurationInvalid
+        for bad_cfg in [
+            "MalformedSingleToken\n",
+            "Host a\n  Port 0\n",
+            "Host a\n  Port nope\n",
+            "Host a\n  IdentitiesOnly maybe\n",
+            "Host a\n  ServerAliveInterval -5\n",
+        ] {
+            assert_eq!(
+                SshConfig::parse(bad_cfg).unwrap_err().kind,
+                ErrorKind::ConfigurationInvalid
+            );
         }
     }
 
     #[test]
-    fn resolves_wildcards_negation_first_match_and_include() {
-        let dir = std::env::temp_dir().join(format!(
-            "rusmit_ssh_cfg_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn include_inheritance_match_blocks_and_cycle_guard_matrix() {
+        let dir = std::env::temp_dir().join(format!("rusmit_ssh_cfg_{}", OsRng.next_u64()));
         std::fs::create_dir_all(dir.join("conf.d")).expect("create conf.d");
         let inc_file = dir.join("conf.d").join("10-prod.conf");
         std::fs::write(
             &inc_file,
             r#"
+# Comment line
 Host *.prod.internal !db.prod.internal
-    User ops
+    HostName=%h.corp.local # inline comment
+    User = "ops"
     Port 2200
-    ProxyJump alice@bastion1:22,bob@bastion2:2222
+    ProxyJump test-user@bastion1:22,bob@bastion2:2222
+    IdentityFile ~/.ssh/prod_ed25519
+    IdentitiesOnly yes
+    ForwardAgent yes
     StrictHostKeyChecking accept-new
-    HashKnownHosts yes
+    UserKnownHostsFile ~/.ssh/kh_prod none
+    HashKnownHosts no
     VerifyHostKeyDNS ask
     ServerAliveInterval 30
     Compression yes
     PKCS11Provider /usr/local/lib/opensc-pkcs11.so
-    KexAlgorithms curve25519-sha256
-    Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+    KexAlgorithms +curve25519-sha256
+    Ciphers ^chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
     MACs hmac-sha2-256-etm@openssh.com
     HostKeyAlgorithms ssh-ed25519
 "#,
@@ -947,37 +979,36 @@ Host *.prod.internal !db.prod.internal
         let main_file = dir.join("config");
         std::fs::write(
             &main_file,
-            "Include conf.d/*.conf\n\nHost app.prod.internal\n    HostName 10.9.0.10\n    User override_ignored_because_first_match_wins\n    IdentityFile ~/.ssh/app_ed25519\n\nHost *\n    User fallback\n    Port 22\n",
+            format!(
+                "Include conf.d/*.conf\nInclude {}\nMatch host app.prod.internal\n  IdentityFile ~/.ssh/app_extra\nMatch exec \"false\"\n  User ignored\nMatch all\n  User fallback\n  Port 22\n  ProxyJump none\n  ProxyCommand none\n  PKCS11Provider none\n  ServerAliveInterval 0\n",
+                main_file.display()
+            ),
         )
         .expect("write main config");
 
-        let cfg = SshConfig::parse_file(&main_file).expect("parse config with include");
-        let resolved_app = cfg.resolve_for_host("app.prod.internal");
-        assert_eq!(resolved_app.hostname, "10.9.0.10");
-        assert_eq!(resolved_app.user.as_deref(), Some("ops"));
-        assert_eq!(resolved_app.port, Some(2200));
-        assert_eq!(resolved_app.proxy_jump.len(), 2);
-        assert_eq!(resolved_app.proxy_jump[0].host, "bastion1");
-        assert_eq!(resolved_app.proxy_jump[1].port, 2222);
-        assert_eq!(
-            resolved_app.strict_host_key_checking,
-            Some(StrictHostKeyChecking::AcceptNew)
-        );
-        assert!(resolved_app.hash_known_hosts);
-        assert_eq!(resolved_app.verify_host_key_dns, VerifyHostKeyDns::Ask);
-        assert_eq!(resolved_app.server_alive_interval_secs, Some(30));
-        assert!(resolved_app.compression);
-        assert_eq!(
-            resolved_app.pkcs11_provider.as_deref(),
-            Some("/usr/local/lib/opensc-pkcs11.so")
-        );
-        assert_eq!(resolved_app.kex_algorithms, vec!["curve25519-sha256"]);
+        let cfg = SshConfig::parse_file(&main_file).expect("parse config with cyclic include");
+        let app = cfg.resolve_for_host("app.prod.internal");
+        assert_eq!(app.hostname, "app.prod.internal.corp.local");
+        assert_eq!(app.user.as_deref(), Some("ops"));
+        assert_eq!(app.port, Some(2200));
+        assert_eq!(app.proxy_jump.len(), 2);
+        assert_eq!(app.identity_files.len(), 2);
+        assert!(app.identities_only);
+        assert!(app.forward_agent);
+        assert!(!app.hash_known_hosts);
+        assert_eq!(app.user_known_hosts_files.len(), 1);
+        assert_eq!(app.verify_host_key_dns, VerifyHostKeyDns::Ask);
+        assert_eq!(app.server_alive_interval_secs, Some(30));
+        assert!(app.compression);
+        assert_eq!(app.kex_algorithms, vec!["curve25519-sha256"]);
 
-        // Negated host skips *.prod.internal and falls back to Host *
-        let resolved_db = cfg.resolve_for_host("db.prod.internal");
-        assert_eq!(resolved_db.user.as_deref(), Some("fallback"));
-        assert_eq!(resolved_db.port, Some(22));
-        assert!(resolved_db.proxy_jump.is_empty());
+        let db = cfg.resolve_for_host("db.prod.internal");
+        assert_eq!(db.user.as_deref(), Some("fallback"));
+        assert_eq!(db.port, Some(22));
+        assert!(db.proxy_jump.is_empty());
+        assert_eq!(db.proxy_command, None);
+        assert_eq!(db.pkcs11_provider, None);
+        assert_eq!(db.server_alive_interval_secs, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

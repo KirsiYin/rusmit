@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     smoke_exit: bool,
     smoke_ui_audit: bool,
@@ -20,14 +21,25 @@ struct CliOptions {
 
 fn parse_cli_options() -> CliOptions {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut smoke_exit = std::env::var("RUSMIT_SMOKE_EXIT").as_deref() == Ok("1");
-    let mut smoke_ui_audit = std::env::var("RUSMIT_SMOKE_UI_AUDIT").as_deref() == Ok("1");
-    let mut isolated = std::env::var("RUSMIT_ISOLATED").as_deref() == Ok("1");
+    parse_cli_options_from(
+        &args,
+        std::env::var("RUSMIT_SMOKE_EXIT").as_deref() == Ok("1"),
+        std::env::var("RUSMIT_SMOKE_UI_AUDIT").as_deref() == Ok("1"),
+        std::env::var("RUSMIT_ISOLATED").as_deref() == Ok("1"),
+    )
+}
+
+fn parse_cli_options_from<S: AsRef<str>>(
+    args: &[S],
+    mut smoke_exit: bool,
+    mut smoke_ui_audit: bool,
+    mut isolated: bool,
+) -> CliOptions {
     let mut launch_url = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        match args[i].as_ref() {
             "--smoke-exit" => {
                 smoke_exit = true;
                 isolated = true;
@@ -41,7 +53,7 @@ fn parse_cli_options() -> CliOptions {
             }
             "--url" => {
                 if let Some(u) = args.get(i + 1) {
-                    launch_url = Some(u.clone());
+                    launch_url = Some(u.as_ref().to_string());
                     i += 1;
                 }
             }
@@ -559,4 +571,92 @@ fn run_smoke_ui_audit(base_state: &AppState, engine: &Arc<AppEngineBridge>, cx: 
     }
 
     println!("UI_AUDIT_OK checked_inputs={checked_inputs} total_registered_inputs=86 failures=0");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_parser_flags_env_and_url_matrix() {
+        let empty: [&str; 0] = [];
+        assert_eq!(
+            parse_cli_options_from(&empty, false, false, false),
+            CliOptions {
+                smoke_exit: false,
+                smoke_ui_audit: false,
+                isolated: false,
+                launch_url: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_options_from(&empty, true, false, true),
+            CliOptions {
+                smoke_exit: true,
+                smoke_ui_audit: false,
+                isolated: true,
+                launch_url: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_options_from(&["--isolated"], false, false, false),
+            CliOptions {
+                smoke_exit: false,
+                smoke_ui_audit: false,
+                isolated: true,
+                launch_url: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_options_from(&["--smoke-exit"], false, false, false),
+            CliOptions {
+                smoke_exit: true,
+                smoke_ui_audit: false,
+                isolated: true,
+                launch_url: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_options_from(&["--smoke-ui-audit"], false, false, false),
+            CliOptions {
+                smoke_exit: false,
+                smoke_ui_audit: true,
+                isolated: true,
+                launch_url: None,
+            }
+        );
+
+        let with_url_flag = parse_cli_options_from(
+            &[
+                "--url",
+                "sftp://ops@example.test:22/srv",
+                "rusmit://ignored",
+            ],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            with_url_flag.launch_url.as_deref(),
+            Some("sftp://ops@example.test:22/srv")
+        );
+
+        let positional = parse_cli_options_from(
+            &[
+                "--unknown-flag",
+                "rusmit://connect?host=edge.test",
+                "sftp://second.test",
+            ],
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            positional.launch_url.as_deref(),
+            Some("rusmit://connect?host=edge.test")
+        );
+
+        let missing_url_val = parse_cli_options_from(&["--url"], false, false, false);
+        assert_eq!(missing_url_val.launch_url, None);
+    }
 }

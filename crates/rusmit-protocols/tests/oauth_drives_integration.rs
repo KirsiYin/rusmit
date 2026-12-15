@@ -174,6 +174,69 @@ async fn mock_protected_resource(State(st): State<OAuthMockState>, headers: Head
     Json(json!({ "ok": true })).into_response()
 }
 
+async fn exercise_pkce_callback_and_exchange(flow: &OAuth2PkceFlow, cancel: &CancellationToken) {
+    let (cb_addr, listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
+        .await
+        .unwrap();
+    let redirect_uri = format!("http://127.0.0.1:{}/callback", cb_addr.port());
+    let session = flow.start_authorization(&redirect_uri).expect("auth url");
+    let auth_url = session.authorization_url.clone();
+
+    let browser_sim = tokio::spawn(async move {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = http.get(&auth_url).send().await.expect("auth redirect");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    });
+
+    let code = OAuth2PkceFlow::await_loopback_callback(listener, &session.state, cancel)
+        .await
+        .unwrap();
+    assert_eq!(code, "auth_code_pkce_42");
+    browser_sim.await.unwrap();
+
+    let tokens = flow
+        .exchange_code(&code, &session.code_verifier, &redirect_uri, cancel)
+        .await
+        .unwrap();
+    assert_eq!(tokens.access_token, "tok_initial_1");
+    assert_eq!(tokens.refresh_token.as_deref(), Some("ref_initial_1"));
+    assert!(flow.load_cached_tokens().await.unwrap().is_some());
+
+    let (bad_addr, bad_listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
+        .await
+        .unwrap();
+    let bad_url = format!(
+        "http://127.0.0.1:{}/callback?code=abc&state=wrong_state",
+        bad_addr.port()
+    );
+    tokio::spawn(async move {
+        let _ = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&bad_url)
+            .send()
+            .await;
+    });
+    assert_eq!(
+        OAuth2PkceFlow::await_loopback_callback(bad_listener, "expected_state", cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::AuthenticationFailed
+    );
+
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    assert_eq!(
+        OAuth2PkceFlow::run_loopback_callback_listener(0, "s", &pre_cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
 #[tokio::test]
 async fn pkce_flow_rate_limit_and_single_flight_refresh() {
     let st = OAuthMockState {
@@ -196,69 +259,14 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
         .with_token_base_url(&base_url);
 
     let flow = OAuth2PkceFlow::new(GoogleDriveConnection::default_pkce_config(), "cid-test")
-        .expect("prod config validates")
+        .unwrap()
         .with_client_secret("csec-super-secret-xyz")
         .with_overrides(overrides.clone())
-        .with_keychain(kc.clone(), "rusmit.test.oauth", "user1");
-
-    // 1. Bind loopback callback listener & simulate browser redirect
-    let (cb_addr, listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
-        .await
-        .expect("bind callback");
-    let redirect_uri = format!("http://127.0.0.1:{}/callback", cb_addr.port());
-    let session = flow.start_authorization(&redirect_uri).expect("auth url");
-    let auth_url = session.authorization_url.clone();
-
-    let browser_sim = tokio::spawn(async move {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("client");
-        let resp = http.get(&auth_url).send().await.expect("auth redirect");
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-    });
-
+        .with_keychain(kc, "rusmit.test.oauth", "user1");
     let cancel = CancellationToken::new();
-    let code = OAuth2PkceFlow::await_loopback_callback(listener, &session.state, &cancel)
-        .await
-        .expect("callback returns code");
-    assert_eq!(code, "auth_code_pkce_42");
-    browser_sim.await.expect("browser task");
 
-    let tokens = flow
-        .exchange_code(&code, &session.code_verifier, &redirect_uri, &cancel)
-        .await
-        .expect("exchange code");
-    assert_eq!(tokens.access_token, "tok_initial_1");
-    assert_eq!(tokens.refresh_token.as_deref(), Some("ref_initial_1"));
-    assert!(flow.load_cached_tokens().await.expect("kc").is_some());
+    exercise_pkce_callback_and_exchange(&flow, &cancel).await;
 
-    // 2. Callback state mismatch & cancellation
-    let (bad_addr, bad_listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
-        .await
-        .expect("bind bad listener");
-    let bad_url = format!(
-        "http://127.0.0.1:{}/callback?code=abc&state=wrong_state",
-        bad_addr.port()
-    );
-    tokio::spawn(async move {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let _ = http.get(&bad_url).send().await;
-    });
-    let mismatch_err =
-        OAuth2PkceFlow::await_loopback_callback(bad_listener, "expected_state", &cancel)
-            .await
-            .expect_err("state mismatch rejected");
-    assert_eq!(mismatch_err.kind, ErrorKind::AuthenticationFailed);
-
-    let pre_cancel = CancellationToken::new();
-    pre_cancel.cancel();
-    let cancel_err = OAuth2PkceFlow::run_loopback_callback_listener(0, "s", &pre_cancel)
-        .await
-        .expect_err("cancelled callback");
-    assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
-
-    // 3. 429 / 503 Retry-After backoff + exhausted retries + Transcript redaction
     let transcript = TranscriptSink::new("rest-test", 64);
     let client = AbstractRestClient::new(
         RestRateLimitPolicy {
@@ -268,7 +276,7 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
         },
         &TlsTrustPolicy::InsecureTestbedOnly,
     )
-    .expect("client")
+    .unwrap()
     .with_overrides(overrides.clone())
     .with_transcript(Some(transcript.clone()))
     .with_bearer_token("secret_bearer_token_999");
@@ -285,9 +293,7 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
         .await
         .expect("recovers after 429 + 503");
     assert_eq!(ok_resp.status, 200);
-    let ok_json: Value = ok_resp.json().expect("json");
-    assert_eq!(ok_json["attempts"], 3);
-
+    assert_eq!(ok_resp.json::<Value>().unwrap()["attempts"], 3);
     for entry in transcript.snapshot() {
         assert!(!entry.text.contains("secret_bearer_token_999"));
     }
@@ -302,15 +308,13 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
             &cancel,
         )
         .await
-        .expect_err("429 exhausted");
+        .unwrap_err();
     assert!(matches!(exhausted.kind, ErrorKind::RateLimited { .. }));
 
-    // 4. Single-flight 401 refresh across 6 concurrent requests
     *st.current_token.lock().await = "tok_expected_after_refresh".to_string();
     st.refresh_calls.store(0, Ordering::SeqCst);
-
     let provider = Arc::new(PkceOAuthTokenProvider::new(
-        flow.clone(),
+        flow,
         Some(rusmit_protocols::rest::OAuthTokenSet {
             access_token: "tok_stale_will_401".to_string(),
             refresh_token: Some("ref_initial_1".to_string()),
@@ -323,11 +327,11 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
         RestRateLimitPolicy::default(),
         &TlsTrustPolicy::InsecureTestbedOnly,
     )
-    .expect("authed client")
+    .unwrap()
     .with_overrides(overrides)
     .with_token_provider(provider);
 
-    let futs = (0..6).map(|_| {
+    let results = join_all((0..6).map(|_| {
         let c = authed_client.clone();
         let tok = cancel.clone();
         async move {
@@ -341,18 +345,12 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
             )
             .await
         }
-    });
-    let results = join_all(futs).await;
+    }))
+    .await;
     for res in results {
-        let r = res.expect("concurrent request succeeds after single-flight refresh");
-        assert_eq!(r.status, 200);
+        assert_eq!(res.unwrap().status, 200);
     }
-    assert_eq!(
-        st.refresh_calls.load(Ordering::SeqCst),
-        1,
-        "refresh endpoint must be called exactly once across concurrent 401s"
-    );
-
+    assert_eq!(st.refresh_calls.load(Ordering::SeqCst), 1);
     server_task.abort();
 }
 
@@ -406,6 +404,37 @@ fn parse_drive_query(q: &str) -> (Option<String>, Option<String>) {
     (parent, name)
 }
 
+async fn gdrive_create_item(st: &DriveMockState, body: &[u8]) -> Response {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let id = st.alloc_id();
+    let name = v["name"].as_str().unwrap_or("unnamed").to_string();
+    let mime_type = v["mimeType"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let parents: Vec<String> = v["parents"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["root".to_string()]);
+    st.entries.lock().await.insert(
+        id.clone(),
+        DriveEntry {
+            id: id.clone(),
+            name: name.clone(),
+            mime_type: mime_type.clone(),
+            parents: parents.clone(),
+            data: Vec::new(),
+        },
+    );
+    Json(json!({"id": id, "name": name, "mimeType": mime_type, "parents": parents, "modifiedTime": "2026-12-05T12:00:00Z"})).into_response()
+}
+
 async fn gdrive_list_or_create(
     State(st): State<DriveMockState>,
     Query(params): Query<HashMap<String, String>>,
@@ -415,58 +444,20 @@ async fn gdrive_list_or_create(
     if st.force_rate_limit_403.swap(false, Ordering::SeqCst) {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": {
-                    "errors": [{ "reason": "userRateLimitExceeded" }]
-                }
-            })),
+            Json(json!({"error": {"errors": [{ "reason": "userRateLimitExceeded" }]}})),
         )
             .into_response();
     }
     if st.force_malformed_list.swap(false, Ordering::SeqCst) {
         return (StatusCode::OK, "{corrupt_drive_json").into_response();
     }
-
     if method == axum::http::Method::POST {
-        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        let id = st.alloc_id();
-        let name = v["name"].as_str().unwrap_or("unnamed").to_string();
-        let mime_type = v["mimeType"]
-            .as_str()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let parents: Vec<String> = v["parents"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["root".to_string()]);
-        let entry = DriveEntry {
-            id: id.clone(),
-            name: name.clone(),
-            mime_type: mime_type.clone(),
-            parents: parents.clone(),
-            data: Vec::new(),
-        };
-        st.entries.lock().await.insert(id.clone(), entry);
-        return Json(json!({
-            "id": id,
-            "name": name,
-            "mimeType": mime_type,
-            "parents": parents,
-            "modifiedTime": "2026-12-05T12:00:00Z"
-        }))
-        .into_response();
+        return gdrive_create_item(&st, &body).await;
     }
 
-    let q = params.get("q").map(String::as_str).unwrap_or("");
-    let (parent_filter, name_filter) = parse_drive_query(q);
+    let (parent_filter, name_filter) =
+        parse_drive_query(params.get("q").map(String::as_str).unwrap_or(""));
     let page_token = params.get("pageToken").cloned();
-
     let entries = st.entries.lock().await;
     let mut matching: Vec<&DriveEntry> = entries
         .values()
@@ -477,7 +468,6 @@ async fn gdrive_list_or_create(
         .collect();
     matching.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Paginate by 2 when unfiltered to exercise pageToken loop!
     let (slice, next_tok) = if name_filter.is_none() && matching.len() > 2 && page_token.is_none() {
         (&matching[..2], Some("page_2"))
     } else if name_filter.is_none() && page_token.as_deref() == Some("page_2") {
@@ -490,22 +480,27 @@ async fn gdrive_list_or_create(
         .iter()
         .map(|e| {
             json!({
-                "id": e.id,
-                "name": e.name,
-                "mimeType": e.mime_type,
-                "size": e.data.len().to_string(),
-                "modifiedTime": "2026-12-05T12:00:00Z",
-                "parents": e.parents,
+                "id": e.id, "name": e.name, "mimeType": e.mime_type, "size": e.data.len().to_string(),
+                "modifiedTime": "2026-12-05T12:00:00Z", "parents": e.parents,
                 "webViewLink": format!("https://drive.google.com/file/d/{}/view", e.id)
             })
         })
         .collect();
+    Json(json!({ "nextPageToken": next_tok, "files": files })).into_response()
+}
 
-    Json(json!({
-        "nextPageToken": next_tok,
-        "files": files
-    }))
-    .into_response()
+fn gdrive_media_response(data: &[u8], headers: &HeaderMap) -> Response {
+    let start_opt = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|s| s.strip_suffix('-'))
+        .and_then(|s| s.parse::<usize>().ok());
+    if let Some(start) = start_opt {
+        let slice = data.get(start..).unwrap_or(&[]);
+        return (StatusCode::PARTIAL_CONTENT, slice.to_vec()).into_response();
+    }
+    (StatusCode::OK, data.to_vec()).into_response()
 }
 
 async fn gdrive_item_ops(
@@ -522,38 +517,15 @@ async fn gdrive_item_ops(
             return (StatusCode::NOT_FOUND, "missing").into_response();
         };
         if params.get("alt").map(String::as_str) == Some("media") {
-            if let Some(range) = headers
-                .get(axum::http::header::RANGE)
-                .and_then(|v| v.to_str().ok())
-            {
-                if let Some(start_str) = range
-                    .strip_prefix("bytes=")
-                    .and_then(|s| s.strip_suffix('-'))
-                {
-                    if let Ok(start) = start_str.parse::<usize>() {
-                        let slice = if start < entry.data.len() {
-                            &entry.data[start..]
-                        } else {
-                            &[]
-                        };
-                        return (StatusCode::PARTIAL_CONTENT, slice.to_vec()).into_response();
-                    }
-                }
-            }
-            return (StatusCode::OK, entry.data.clone()).into_response();
+            return gdrive_media_response(&entry.data, &headers);
         }
         return Json(json!({
-            "id": entry.id,
-            "name": entry.name,
-            "mimeType": entry.mime_type,
-            "size": entry.data.len().to_string(),
-            "modifiedTime": "2026-12-05T12:00:00Z",
-            "parents": entry.parents,
-            "webViewLink": format!("https://drive.google.com/file/d/{}/view", entry.id)
+            "id": entry.id, "name": entry.name, "mimeType": entry.mime_type,
+            "size": entry.data.len().to_string(), "modifiedTime": "2026-12-05T12:00:00Z",
+            "parents": entry.parents, "webViewLink": format!("https://drive.google.com/file/d/{}/view", entry.id)
         }))
         .into_response();
     }
-
     if method == axum::http::Method::PATCH {
         let Ok(v) = serde_json::from_slice::<Value>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -572,14 +544,10 @@ async fn gdrive_item_ops(
             entry.parents.push(add.clone());
         }
         return Json(json!({
-            "id": entry.id,
-            "name": entry.name,
-            "mimeType": entry.mime_type,
-            "parents": entry.parents
+            "id": entry.id, "name": entry.name, "mimeType": entry.mime_type, "parents": entry.parents
         }))
         .into_response();
     }
-
     if method == axum::http::Method::DELETE {
         let removed = st.entries.lock().await.remove(&id);
         return if removed.is_some() {
@@ -588,7 +556,6 @@ async fn gdrive_item_ops(
             StatusCode::NOT_FOUND.into_response()
         };
     }
-
     StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
@@ -784,6 +751,108 @@ async fn gdrive_resumable_chunk(
     StatusCode::from_u16(308).unwrap().into_response()
 }
 
+async fn exercise_gdrive_transfers_and_vfs(
+    conn: &GoogleDriveConnection,
+    cancel: &CancellationToken,
+) {
+    conn.mkdir(&VfsPath::parse("/docs").unwrap(), None, cancel)
+        .await
+        .expect("mkdir");
+    for idx in 0..3 {
+        let p = VfsPath::parse(&format!("/docs/f{idx}.txt")).unwrap();
+        conn.upload(
+            &TransferRequest {
+                remote_path: p,
+                byte_offset: 0,
+                total_size: Some(11),
+                gzipped: false,
+            },
+            b"hello-drive",
+            cancel,
+        )
+        .await
+        .expect("small upload");
+    }
+    assert_eq!(
+        conn.list_dir(&VfsPath::parse("/docs").unwrap(), cancel)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let big_data = vec![b'G'; 110];
+    let big_path = VfsPath::parse("/docs/big.bin").unwrap();
+    let big_req = TransferRequest {
+        remote_path: big_path.clone(),
+        byte_offset: 0,
+        total_size: Some(big_data.len() as u64),
+        gzipped: false,
+    };
+    let mut src_cursor = std::io::Cursor::new(big_data.clone());
+    assert_eq!(
+        conn.upload_stream(&big_req, &mut src_cursor, None, cancel)
+            .await
+            .unwrap(),
+        110
+    );
+
+    let resume_dl = conn
+        .download(
+            &TransferRequest {
+                remote_path: big_path,
+                byte_offset: 100,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_dl, vec![b'G'; 10]);
+
+    let mut sink = Vec::new();
+    assert_eq!(
+        conn.download_stream(&big_req, &mut sink, None, cancel)
+            .await
+            .unwrap(),
+        110
+    );
+    assert_eq!(sink, big_data);
+
+    conn.rename(
+        &VfsPath::parse("/docs/f0.txt").unwrap(),
+        &VfsPath::parse("/docs/f0_renamed.txt").unwrap(),
+        cancel,
+    )
+    .await
+    .expect("rename");
+    conn.remote_copy(
+        &VfsPath::parse("/docs/f0_renamed.txt").unwrap(),
+        &VfsPath::root(),
+        "copied.txt",
+        cancel,
+    )
+    .await
+    .expect("copy");
+    let link = conn
+        .public_url(
+            "https://example.com",
+            &VfsPath::parse("/copied.txt").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(link.contains("drive.google.com/file/d/"));
+
+    let root_nodes = conn.list_dir(&VfsPath::root(), cancel).await.unwrap();
+    assert!(root_nodes.iter().any(|n| n.name == "Shared Drives"));
+    let sd_items = conn
+        .list_dir(&VfsPath::parse("/Shared Drives/TeamDrive").unwrap(), cancel)
+        .await
+        .unwrap();
+    assert_eq!(sd_items[0].name, "team_plan.txt");
+}
+
 #[tokio::test]
 async fn google_drive_full_lifecycle_and_errors() {
     let st = DriveMockState::default();
@@ -837,144 +906,52 @@ async fn google_drive_full_lifecycle_and_errors() {
         .with_chunk_size(40);
 
     let cancel = CancellationToken::new();
-    let creds = test_creds(
-        ProtocolKind::GoogleDrive,
-        "127.0.0.1",
-        url.port().unwrap(),
-        "gd_tok",
-    );
-    conn.connect(&creds, &cancel).await.expect("connect");
-
-    // mkdir + small multipart upload + pagination (>2 items)
-    conn.mkdir(&VfsPath::parse("/docs").unwrap(), None, &cancel)
-        .await
-        .expect("mkdir");
-    for idx in 0..3 {
-        let p = VfsPath::parse(&format!("/docs/f{idx}.txt")).unwrap();
-        let req = TransferRequest {
-            remote_path: p,
-            byte_offset: 0,
-            total_size: Some(11),
-            gzipped: false,
-        };
-        conn.upload(&req, b"hello-drive", &cancel)
-            .await
-            .expect("small upload");
-    }
-    let listed = conn
-        .list_dir(&VfsPath::parse("/docs").unwrap(), &cancel)
-        .await
-        .expect("list_dir paginated");
-    assert_eq!(listed.len(), 3);
-
-    // Resumable chunked streaming upload + Range download + stream download
-    let big_data = vec![b'G'; 110];
-    let big_path = VfsPath::parse("/docs/big.bin").unwrap();
-    let big_req = TransferRequest {
-        remote_path: big_path.clone(),
-        byte_offset: 0,
-        total_size: Some(big_data.len() as u64),
-        gzipped: false,
-    };
-    let mut src_cursor = std::io::Cursor::new(big_data.clone());
-    let uploaded = conn
-        .upload_stream(&big_req, &mut src_cursor, None, &cancel)
-        .await
-        .expect("resumable upload_stream");
-    assert_eq!(uploaded, 110);
-
-    let resume_dl = conn
-        .download(
-            &TransferRequest {
-                remote_path: big_path.clone(),
-                byte_offset: 100,
-                total_size: None,
-                gzipped: false,
-            },
-            &cancel,
-        )
-        .await
-        .expect("range download");
-    assert_eq!(resume_dl, vec![b'G'; 10]);
-
-    let mut sink = Vec::new();
-    let dl_streamed = conn
-        .download_stream(&big_req, &mut sink, None, &cancel)
-        .await
-        .expect("download_stream");
-    assert_eq!(dl_streamed, 110);
-    assert_eq!(sink, big_data);
-
-    // Rename, copy, move, public_url, Shared Drives, stat_filesystem
-    conn.rename(
-        &VfsPath::parse("/docs/f0.txt").unwrap(),
-        &VfsPath::parse("/docs/f0_renamed.txt").unwrap(),
+    conn.connect(
+        &test_creds(
+            ProtocolKind::GoogleDrive,
+            "127.0.0.1",
+            url.port().unwrap(),
+            "gd_tok",
+        ),
         &cancel,
     )
     .await
-    .expect("rename");
-    conn.remote_copy(
-        &VfsPath::parse("/docs/f0_renamed.txt").unwrap(),
-        &VfsPath::root(),
-        "copied.txt",
-        &cancel,
-    )
-    .await
-    .expect("copy");
-    let link = conn
-        .public_url(
-            "https://example.com",
-            &VfsPath::parse("/copied.txt").unwrap(),
-        )
-        .await
-        .expect("public_url");
-    assert!(link.contains("drive.google.com/file/d/"));
+    .expect("connect");
 
-    let root_nodes = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect("root");
-    assert!(root_nodes.iter().any(|n| n.name == "Shared Drives"));
-    let sd_items = conn
-        .list_dir(
-            &VfsPath::parse("/Shared Drives/TeamDrive").unwrap(),
-            &cancel,
-        )
-        .await
-        .expect("shared drive");
-    assert_eq!(sd_items[0].name, "team_plan.txt");
+    exercise_gdrive_transfers_and_vfs(&conn, &cancel).await;
 
     let space = conn
         .stat_filesystem(&VfsPath::root(), &cancel)
         .await
-        .expect("about")
-        .expect("quota");
+        .unwrap()
+        .unwrap();
     assert_eq!(space.total_bytes, Some(10000));
     assert_eq!(space.available_bytes, Some(7500));
 
-    // 403 userRateLimitExceeded backoff recovery
     st.force_rate_limit_403.store(true, Ordering::SeqCst);
     let _ = conn
         .stat(&VfsPath::parse("/copied.txt").unwrap(), &cancel)
         .await
-        .expect("403 rate limit retries and succeeds");
+        .expect("403 retry");
 
-    // Malformed JSON
     st.force_malformed_list.store(true, Ordering::SeqCst);
-    let mal_err = conn
-        .list_dir(&VfsPath::parse("/docs").unwrap(), &cancel)
-        .await
-        .expect_err("malformed json");
-    assert_eq!(mal_err.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        conn.list_dir(&VfsPath::parse("/docs").unwrap(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
 
-    // Cancellation abort
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
-    let can_err = conn
-        .list_dir(&VfsPath::root(), &pre_cancel)
-        .await
-        .expect_err("cancelled");
-    assert_eq!(can_err.kind, ErrorKind::Cancelled);
+    assert_eq!(
+        conn.list_dir(&VfsPath::root(), &pre_cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
 
     conn.delete(&VfsPath::parse("/copied.txt").unwrap(), &cancel)
         .await
@@ -1257,6 +1234,111 @@ async fn dbx_space_usage() -> Response {
     Json(json!({ "used": 100, "allocation": { "allocated": 1000 } })).into_response()
 }
 
+async fn exercise_dropbox_transfers(conn: &DropboxConnection, cancel: &CancellationToken) {
+    conn.mkdir(&VfsPath::parse("/work").unwrap(), None, cancel)
+        .await
+        .expect("mkdir");
+    conn.upload(
+        &TransferRequest {
+            remote_path: VfsPath::parse("/work/small.txt").unwrap(),
+            byte_offset: 0,
+            total_size: Some(5),
+            gzipped: false,
+        },
+        b"hello",
+        cancel,
+    )
+    .await
+    .expect("small upload");
+
+    let large = vec![b'D'; 90];
+    let mut cursor = std::io::Cursor::new(large.clone());
+    let up = conn
+        .upload_stream(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/work/large.bin").unwrap(),
+                byte_offset: 0,
+                total_size: Some(90),
+                gzipped: false,
+            },
+            &mut cursor,
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(up, 90);
+    assert_eq!(
+        conn.list_dir(&VfsPath::parse("/work").unwrap(), cancel)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let tail = conn
+        .download(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/work/large.bin").unwrap(),
+                byte_offset: 80,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail, vec![b'D'; 10]);
+
+    let mut sink = Vec::new();
+    conn.download_stream(
+        &TransferRequest {
+            remote_path: VfsPath::parse("/work/large.bin").unwrap(),
+            byte_offset: 0,
+            total_size: Some(90),
+            gzipped: false,
+        },
+        &mut sink,
+        None,
+        cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sink, large);
+
+    conn.move_node(
+        &VfsPath::parse("/work/small.txt").unwrap(),
+        &VfsPath::parse("/work").unwrap(),
+        "moved.txt",
+        cancel,
+    )
+    .await
+    .unwrap();
+    conn.remote_copy(
+        &VfsPath::parse("/work/moved.txt").unwrap(),
+        &VfsPath::parse("/work").unwrap(),
+        "copied.txt",
+        cancel,
+    )
+    .await
+    .unwrap();
+    let link1 = conn
+        .public_url(
+            "https://example.com",
+            &VfsPath::parse("/work/copied.txt").unwrap(),
+        )
+        .await
+        .unwrap();
+    let link2 = conn
+        .public_url(
+            "https://example.com",
+            &VfsPath::parse("/work/copied.txt").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(link1, link2);
+}
+
 #[tokio::test]
 async fn dropbox_full_lifecycle_cursor_and_sessions() {
     let st = DropboxMockState::default();
@@ -1295,146 +1377,49 @@ async fn dropbox_full_lifecycle_cursor_and_sessions() {
         .with_chunk_size(32);
 
     let cancel = CancellationToken::new();
-    let creds = test_creds(
-        ProtocolKind::Dropbox,
-        "127.0.0.1",
-        url.port().unwrap(),
-        "dbx_tok",
-    );
-    conn.connect(&creds, &cancel).await.expect("connect");
-
-    conn.mkdir(&VfsPath::parse("/work").unwrap(), None, &cancel)
-        .await
-        .expect("mkdir");
-    conn.upload(
-        &TransferRequest {
-            remote_path: VfsPath::parse("/work/small.txt").unwrap(),
-            byte_offset: 0,
-            total_size: Some(5),
-            gzipped: false,
-        },
-        b"hello",
+    conn.connect(
+        &test_creds(
+            ProtocolKind::Dropbox,
+            "127.0.0.1",
+            url.port().unwrap(),
+            "dbx_tok",
+        ),
         &cancel,
     )
     .await
-    .expect("small upload");
+    .expect("connect");
 
-    // Large chunked upload_session (90 bytes across 32-byte chunks)
-    let large = vec![b'D'; 90];
-    let mut cursor = std::io::Cursor::new(large.clone());
-    let up = conn
-        .upload_stream(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/work/large.bin").unwrap(),
-                byte_offset: 0,
-                total_size: Some(90),
-                gzipped: false,
-            },
-            &mut cursor,
-            None,
-            &cancel,
-        )
-        .await
-        .expect("upload_session");
-    assert_eq!(up, 90);
-
-    // Cursor pagination (list_folder + continue)
-    let items = conn
-        .list_dir(&VfsPath::parse("/work").unwrap(), &cancel)
-        .await
-        .expect("cursor list");
-    assert_eq!(items.len(), 2);
-
-    // Range download + streaming download
-    let tail = conn
-        .download(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/work/large.bin").unwrap(),
-                byte_offset: 80,
-                total_size: None,
-                gzipped: false,
-            },
-            &cancel,
-        )
-        .await
-        .expect("range dl");
-    assert_eq!(tail, vec![b'D'; 10]);
-
-    let mut sink = Vec::new();
-    conn.download_stream(
-        &TransferRequest {
-            remote_path: VfsPath::parse("/work/large.bin").unwrap(),
-            byte_offset: 0,
-            total_size: Some(90),
-            gzipped: false,
-        },
-        &mut sink,
-        None,
-        &cancel,
-    )
-    .await
-    .expect("dl stream");
-    assert_eq!(sink, large);
-
-    // Move, copy, shared link (twice to test 409 fallback!), quota, 409 not_found, malformed, cancel
-    conn.move_node(
-        &VfsPath::parse("/work/small.txt").unwrap(),
-        &VfsPath::parse("/work").unwrap(),
-        "moved.txt",
-        &cancel,
-    )
-    .await
-    .expect("move");
-    conn.remote_copy(
-        &VfsPath::parse("/work/moved.txt").unwrap(),
-        &VfsPath::parse("/work").unwrap(),
-        "copied.txt",
-        &cancel,
-    )
-    .await
-    .expect("copy");
-    let link1 = conn
-        .public_url(
-            "https://example.com",
-            &VfsPath::parse("/work/copied.txt").unwrap(),
-        )
-        .await
-        .expect("create link");
-    let link2 = conn
-        .public_url(
-            "https://example.com",
-            &VfsPath::parse("/work/copied.txt").unwrap(),
-        )
-        .await
-        .expect("existing link fallback");
-    assert_eq!(link1, link2);
+    exercise_dropbox_transfers(&conn, &cancel).await;
 
     let space = conn
         .stat_filesystem(&VfsPath::root(), &cancel)
         .await
-        .expect("space")
+        .unwrap()
         .unwrap();
     assert_eq!(space.available_bytes, Some(900));
-
-    let missing_err = conn
-        .stat(&VfsPath::parse("/work/nope.txt").unwrap(), &cancel)
-        .await
-        .expect_err("409 not_found");
-    assert_eq!(missing_err.kind, ErrorKind::NotFound);
+    assert_eq!(
+        conn.stat(&VfsPath::parse("/work/nope.txt").unwrap(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
 
     st.force_malformed.store(true, Ordering::SeqCst);
-    let mal_err = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect_err("malformed json");
-    assert_eq!(mal_err.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        conn.list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
 
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
     assert_eq!(
         conn.list_dir(&VfsPath::root(), &pre_cancel)
             .await
-            .expect_err("cancelled")
+            .unwrap_err()
             .kind,
         ErrorKind::Cancelled
     );
@@ -1749,6 +1734,87 @@ async fn box_upload_session_commit(
         .into_response()
 }
 
+async fn exercise_box_transfers(conn: &BoxConnection, cancel: &CancellationToken) {
+    conn.mkdir(&VfsPath::parse("/proj").unwrap(), None, cancel)
+        .await
+        .expect("mkdir");
+    conn.upload(
+        &TransferRequest {
+            remote_path: VfsPath::parse("/proj/readme.txt").unwrap(),
+            byte_offset: 0,
+            total_size: Some(9),
+            gzipped: false,
+        },
+        b"box-hello",
+        cancel,
+    )
+    .await
+    .expect("multipart upload");
+
+    let chunked_data = vec![b'B'; 80];
+    let mut cursor = std::io::Cursor::new(chunked_data);
+    let up = conn
+        .upload_stream(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/proj/chunked.bin").unwrap(),
+                byte_offset: 0,
+                total_size: Some(80),
+                gzipped: false,
+            },
+            &mut cursor,
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(up, 80);
+    assert_eq!(
+        conn.list_dir(&VfsPath::parse("/proj").unwrap(), cancel)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let tail = conn
+        .download(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/proj/chunked.bin").unwrap(),
+                byte_offset: 70,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail, vec![b'B'; 10]);
+
+    conn.rename(
+        &VfsPath::parse("/proj/readme.txt").unwrap(),
+        &VfsPath::parse("/proj/notes.txt").unwrap(),
+        cancel,
+    )
+    .await
+    .unwrap();
+    conn.remote_copy(
+        &VfsPath::parse("/proj/notes.txt").unwrap(),
+        &VfsPath::parse("/proj").unwrap(),
+        "notes_copy.txt",
+        cancel,
+    )
+    .await
+    .unwrap();
+    let link = conn
+        .public_url(
+            "https://example.com",
+            &VfsPath::parse("/proj/notes_copy.txt").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(link.contains("app.box.com/s/"));
+}
+
 #[tokio::test]
 async fn box_full_lifecycle_and_chunked_upload() {
     let st = BoxMockState::default();
@@ -1795,105 +1861,35 @@ async fn box_full_lifecycle_and_chunked_upload() {
         .with_chunk_threshold(50);
 
     let cancel = CancellationToken::new();
-    let creds = test_creds(
-        ProtocolKind::Box,
-        "127.0.0.1",
-        url.port().unwrap(),
-        "box_tok",
-    );
-    conn.connect(&creds, &cancel).await.expect("connect");
-
-    conn.mkdir(&VfsPath::parse("/proj").unwrap(), None, &cancel)
-        .await
-        .expect("mkdir");
-    conn.upload(
-        &TransferRequest {
-            remote_path: VfsPath::parse("/proj/readme.txt").unwrap(),
-            byte_offset: 0,
-            total_size: Some(9),
-            gzipped: false,
-        },
-        b"box-hello",
+    conn.connect(
+        &test_creds(
+            ProtocolKind::Box,
+            "127.0.0.1",
+            url.port().unwrap(),
+            "box_tok",
+        ),
         &cancel,
     )
     .await
-    .expect("multipart upload");
+    .expect("connect");
 
-    let chunked_data = vec![b'B'; 80];
-    let mut cursor = std::io::Cursor::new(chunked_data.clone());
-    let up = conn
-        .upload_stream(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/proj/chunked.bin").unwrap(),
-                byte_offset: 0,
-                total_size: Some(80),
-                gzipped: false,
-            },
-            &mut cursor,
-            None,
-            &cancel,
-        )
-        .await
-        .expect("chunked session upload");
-    assert_eq!(up, 80);
-
-    let items = conn
-        .list_dir(&VfsPath::parse("/proj").unwrap(), &cancel)
-        .await
-        .expect("list_dir");
-    assert_eq!(items.len(), 2);
-
-    let tail = conn
-        .download(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/proj/chunked.bin").unwrap(),
-                byte_offset: 70,
-                total_size: None,
-                gzipped: false,
-            },
-            &cancel,
-        )
-        .await
-        .expect("range dl");
-    assert_eq!(tail, vec![b'B'; 10]);
-
-    conn.rename(
-        &VfsPath::parse("/proj/readme.txt").unwrap(),
-        &VfsPath::parse("/proj/notes.txt").unwrap(),
-        &cancel,
-    )
-    .await
-    .expect("rename");
-    conn.remote_copy(
-        &VfsPath::parse("/proj/notes.txt").unwrap(),
-        &VfsPath::parse("/proj").unwrap(),
-        "notes_copy.txt",
-        &cancel,
-    )
-    .await
-    .expect("copy");
-    let link = conn
-        .public_url(
-            "https://example.com",
-            &VfsPath::parse("/proj/notes_copy.txt").unwrap(),
-        )
-        .await
-        .expect("shared link");
-    assert!(link.contains("app.box.com/s/"));
+    exercise_box_transfers(&conn, &cancel).await;
 
     st.force_malformed.store(true, Ordering::SeqCst);
-    let mal = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect_err("malformed box");
-    assert_eq!(mal.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        conn.list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
 
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
     assert_eq!(
         conn.stat(&VfsPath::parse("/proj/notes.txt").unwrap(), &pre_cancel)
             .await
-            .expect_err("cancelled")
+            .unwrap_err()
             .kind,
         ErrorKind::Cancelled
     );
@@ -1934,6 +1930,19 @@ fn graph_key(drive_ns: &str, path: &str) -> String {
     }
 }
 
+fn format_od_child_json(name: &str, item: &GraphItem) -> Value {
+    let mut obj = json!({
+        "id": format!("id_{name}"),
+        "name": name,
+        "size": item.data.len(),
+        "lastModifiedDateTime": "2026-12-05T12:00:00Z"
+    });
+    if item.is_folder {
+        obj["folder"] = json!({});
+    }
+    obj
+}
+
 async fn od_list_or_mkdir(
     State(st): State<OneDriveMockState>,
     drive_ns: String,
@@ -1972,17 +1981,12 @@ async fn od_list_or_mkdir(
     } else {
         format!("{drive_ns}:/{}/", rel_path.trim_matches('/'))
     };
-
     let items = st.items.lock().await;
     let mut children: Vec<(String, &GraphItem)> = items
         .iter()
         .filter_map(|(k, v)| {
             let rest = k.strip_prefix(&prefix)?;
-            if !rest.is_empty() && !rest.contains('/') {
-                Some((rest.to_string(), v))
-            } else {
-                None
-            }
+            (!rest.is_empty() && !rest.contains('/')).then(|| (rest.to_string(), v))
         })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1992,27 +1996,15 @@ async fn od_list_or_mkdir(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
     let top = params.get("$top").and_then(|s| s.parse::<usize>().ok());
-
     let page_limit = top.unwrap_or(1);
     let slice: Vec<Value> = children
         .iter()
         .skip(skip)
         .take(page_limit)
-        .map(|(name, item)| {
-            let mut obj = json!({
-                "id": format!("id_{name}"),
-                "name": name,
-                "size": item.data.len(),
-                "lastModifiedDateTime": "2026-12-05T12:00:00Z"
-            });
-            if item.is_folder {
-                obj["folder"] = json!({});
-            }
-            obj
-        })
+        .map(|(n, item)| format_od_child_json(n, item))
         .collect();
 
-    let next_link = if top.is_none() && skip + page_limit < children.len() {
+    let next_link = (top.is_none() && skip + page_limit < children.len()).then(|| {
         let base_p = if rel_path.is_empty() {
             format!("/v1.0/{drive_ns}/root/children")
         } else {
@@ -2021,14 +2013,11 @@ async fn od_list_or_mkdir(
                 rel_path.trim_matches('/')
             )
         };
-        Some(format!(
+        format!(
             "https://graph.microsoft.com{base_p}?$skiptoken={}",
             skip + page_limit
-        ))
-    } else {
-        None
-    };
-
+        )
+    });
     Json(json!({ "value": slice, "@odata.nextLink": next_link })).into_response()
 }
 
@@ -2072,6 +2061,62 @@ async fn od_dispatch_site(
     .await
 }
 
+fn resolve_od_dest_rel(v: &Value, default_name: &str) -> (String, String) {
+    let new_name = v["name"].as_str().unwrap_or(default_name).to_string();
+    let parent_ref = v["parentReference"]["path"].as_str().unwrap_or("");
+    let dest_dir = parent_ref
+        .split("root:")
+        .nth(1)
+        .unwrap_or("")
+        .trim_matches('/');
+    let dest_rel = if dest_dir.is_empty() {
+        new_name.clone()
+    } else {
+        format!("{dest_dir}/{new_name}")
+    };
+    (new_name, dest_rel)
+}
+
+async fn od_handle_content_action(
+    st: &OneDriveMockState,
+    drive_ns: &str,
+    rel: &str,
+    headers: &HeaderMap,
+    method: &axum::http::Method,
+    body: &Bytes,
+) -> Response {
+    let key = graph_key(drive_ns, rel);
+    if *method == axum::http::Method::PUT {
+        st.items.lock().await.insert(
+            key,
+            GraphItem {
+                is_folder: false,
+                data: body.to_vec(),
+            },
+        );
+        return (StatusCode::CREATED, Json(json!({ "name": rel }))).into_response();
+    }
+    let items = st.items.lock().await;
+    let Some(item) = items.get(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(start) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|s| s.strip_suffix('-'))
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        let slice = if start < item.data.len() {
+            &item.data[start..]
+        } else {
+            &[]
+        };
+        return (StatusCode::PARTIAL_CONTENT, slice.to_vec()).into_response();
+    }
+    (StatusCode::OK, item.data.clone()).into_response()
+}
+
 async fn od_dispatch_common(
     st: OneDriveMockState,
     drive_ns: String,
@@ -2093,40 +2138,7 @@ async fn od_dispatch_common(
         return od_list_or_mkdir(State(st), drive_ns, rel.to_string(), query, method, body).await;
     }
     if let Some(rel) = trimmed.strip_suffix(":/content") {
-        let key = graph_key(&drive_ns, rel);
-        if method == axum::http::Method::PUT {
-            st.items.lock().await.insert(
-                key,
-                GraphItem {
-                    is_folder: false,
-                    data: body.to_vec(),
-                },
-            );
-            return (StatusCode::CREATED, Json(json!({ "name": rel }))).into_response();
-        }
-        let items = st.items.lock().await;
-        let Some(item) = items.get(&key) else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        if let Some(range) = headers
-            .get(axum::http::header::RANGE)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Some(start_str) = range
-                .strip_prefix("bytes=")
-                .and_then(|s| s.strip_suffix('-'))
-            {
-                if let Ok(start) = start_str.parse::<usize>() {
-                    let slice = if start < item.data.len() {
-                        &item.data[start..]
-                    } else {
-                        &[]
-                    };
-                    return (StatusCode::PARTIAL_CONTENT, slice.to_vec()).into_response();
-                }
-            }
-        }
-        return (StatusCode::OK, item.data.clone()).into_response();
+        return od_handle_content_action(&st, &drive_ns, rel, &headers, &method, &body).await;
     }
     if let Some(rel) = trimmed.strip_suffix(":/createUploadSession") {
         let key = graph_key(&drive_ns, rel);
@@ -2135,29 +2147,23 @@ async fn od_dispatch_common(
             .lock()
             .await
             .insert(sid.clone(), (key, Vec::new()));
-        return Json(json!({
-            "uploadUrl": format!("https://graph.microsoft.com/v1.0/upload_sessions/{sid}")
-        }))
+        return Json(
+            json!({"uploadUrl": format!("https://graph.microsoft.com/v1.0/upload_sessions/{sid}")}),
+        )
         .into_response();
     }
     if let Some(rel) = trimmed.strip_suffix(":/copy") {
         let v: Value = serde_json::from_slice(&body).unwrap_or_default();
-        let src_key = graph_key(&drive_ns, rel);
-        let Some(src_item) = st.items.lock().await.get(&src_key).cloned() else {
+        let Some(src_item) = st
+            .items
+            .lock()
+            .await
+            .get(&graph_key(&drive_ns, rel))
+            .cloned()
+        else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let new_name = v["name"].as_str().unwrap_or("copy");
-        let parent_ref = v["parentReference"]["path"].as_str().unwrap_or("");
-        let dest_dir = parent_ref
-            .split("root:")
-            .nth(1)
-            .unwrap_or("")
-            .trim_matches('/');
-        let dest_rel = if dest_dir.is_empty() {
-            new_name.to_string()
-        } else {
-            format!("{dest_dir}/{new_name}")
-        };
+        let (_, dest_rel) = resolve_od_dest_rel(&v, "copy");
         st.items
             .lock()
             .await
@@ -2176,10 +2182,8 @@ async fn od_dispatch_common(
             .into_response();
     }
     if let Some(rel) = trimmed.strip_suffix(":/createLink") {
-        return Json(json!({
-            "link": { "webUrl": format!("https://1drv.ms/u/s!mock/{rel}") }
-        }))
-        .into_response();
+        return Json(json!({"link": { "webUrl": format!("https://1drv.ms/u/s!mock/{rel}") }}))
+            .into_response();
     }
 
     let key = graph_key(&drive_ns, trimmed);
@@ -2189,12 +2193,7 @@ async fn od_dispatch_common(
             return StatusCode::NOT_FOUND.into_response();
         };
         let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-        let mut obj = json!({
-            "id": format!("id_{name}"),
-            "name": name,
-            "size": item.data.len(),
-            "lastModifiedDateTime": "2026-12-05T12:00:00Z"
-        });
+        let mut obj = json!({"id": format!("id_{name}"), "name": name, "size": item.data.len(), "lastModifiedDateTime": "2026-12-05T12:00:00Z"});
         if item.is_folder {
             obj["folder"] = json!({});
         }
@@ -2205,18 +2204,7 @@ async fn od_dispatch_common(
         let Some(item) = items.remove(&key) else {
             return StatusCode::NOT_FOUND.into_response();
         };
-        let new_name = v["name"].as_str().unwrap_or("renamed");
-        let parent_ref = v["parentReference"]["path"].as_str().unwrap_or("");
-        let dest_dir = parent_ref
-            .split("root:")
-            .nth(1)
-            .unwrap_or("")
-            .trim_matches('/');
-        let dest_rel = if dest_dir.is_empty() {
-            new_name.to_string()
-        } else {
-            format!("{dest_dir}/{new_name}")
-        };
+        let (new_name, dest_rel) = resolve_od_dest_rel(&v, "renamed");
         items.insert(graph_key(&drive_ns, &dest_rel), item);
         return Json(json!({ "name": new_name })).into_response();
     }
@@ -2227,7 +2215,6 @@ async fn od_dispatch_common(
             StatusCode::NOT_FOUND.into_response()
         };
     }
-
     StatusCode::NOT_FOUND.into_response()
 }
 
@@ -2294,6 +2281,127 @@ async fn od_drive_info() -> Response {
     Json(json!({ "quota": { "total": 5000, "remaining": 4000, "used": 1000 } })).into_response()
 }
 
+async fn exercise_personal_onedrive(
+    personal: &OneDriveConnection,
+    st: &OneDriveMockState,
+    cancel: &CancellationToken,
+) {
+    personal
+        .mkdir(&VfsPath::parse("/docs").unwrap(), None, cancel)
+        .await
+        .expect("mkdir");
+    personal
+        .upload(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/docs/a.txt").unwrap(),
+                byte_offset: 0,
+                total_size: Some(7),
+                gzipped: false,
+            },
+            b"od-text",
+            cancel,
+        )
+        .await
+        .expect("small upload");
+
+    let big = vec![b'O'; 75];
+    let mut cursor = std::io::Cursor::new(big);
+    let up = personal
+        .upload_stream(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/docs/b.bin").unwrap(),
+                byte_offset: 0,
+                total_size: Some(75),
+                gzipped: false,
+            },
+            &mut cursor,
+            None,
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(up, 75);
+    assert_eq!(
+        personal
+            .list_dir(&VfsPath::parse("/docs").unwrap(), cancel)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    personal
+        .remote_copy(
+            &VfsPath::parse("/docs/a.txt").unwrap(),
+            &VfsPath::parse("/docs").unwrap(),
+            "a_copy.txt",
+            cancel,
+        )
+        .await
+        .expect("202 async copy completes");
+    personal
+        .rename(
+            &VfsPath::parse("/docs/a_copy.txt").unwrap(),
+            &VfsPath::parse("/docs/a_renamed.txt").unwrap(),
+            cancel,
+        )
+        .await
+        .expect("rename");
+    let tail = personal
+        .download(
+            &TransferRequest {
+                remote_path: VfsPath::parse("/docs/b.bin").unwrap(),
+                byte_offset: 65,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail, vec![b'O'; 10]);
+
+    let link = personal
+        .public_url(
+            "https://example.com",
+            &VfsPath::parse("/docs/a_renamed.txt").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(link.contains("1drv.ms"));
+    let quota = personal
+        .stat_filesystem(&VfsPath::root(), cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(quota.available_bytes, Some(4000));
+
+    st.force_malformed.store(true, Ordering::SeqCst);
+    assert_eq!(
+        personal
+            .list_dir(&VfsPath::root(), cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    assert_eq!(
+        personal
+            .remote_copy(
+                &VfsPath::parse("/docs/a.txt").unwrap(),
+                &VfsPath::parse("/docs").unwrap(),
+                "x.txt",
+                &pre_cancel
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}
+
 #[tokio::test]
 async fn onedrive_personal_and_business_async_copy_and_streams() {
     let st = OneDriveMockState::default();
@@ -2328,158 +2436,42 @@ async fn onedrive_personal_and_business_async_copy_and_streams() {
     let overrides = RestEndpointOverrides::new()
         .with_api_base_url(&base_url)
         .with_upload_base_url(&base_url);
+    let cancel = CancellationToken::new();
 
-    // 1. Personal OneDrive
     let mut personal = OneDriveConnection::personal()
         .with_overrides(overrides.clone())
         .with_chunk_threshold(50)
         .with_chunk_size(32)
         .with_poll_interval(Duration::from_millis(5));
-    let cancel = CancellationToken::new();
-    let p_creds = test_creds(
-        ProtocolKind::OneDrive,
-        "127.0.0.1",
-        url.port().unwrap(),
-        "od_personal_tok",
-    );
     personal
-        .connect(&p_creds, &cancel)
+        .connect(
+            &test_creds(
+                ProtocolKind::OneDrive,
+                "127.0.0.1",
+                url.port().unwrap(),
+                "od_personal_tok",
+            ),
+            &cancel,
+        )
         .await
         .expect("connect personal");
-
-    personal
-        .mkdir(&VfsPath::parse("/docs").unwrap(), None, &cancel)
-        .await
-        .expect("mkdir");
-    personal
-        .upload(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/docs/a.txt").unwrap(),
-                byte_offset: 0,
-                total_size: Some(7),
-                gzipped: false,
-            },
-            b"od-text",
-            &cancel,
-        )
-        .await
-        .expect("small upload");
-
-    let big = vec![b'O'; 75];
-    let mut cursor = std::io::Cursor::new(big.clone());
-    let up = personal
-        .upload_stream(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/docs/b.bin").unwrap(),
-                byte_offset: 0,
-                total_size: Some(75),
-                gzipped: false,
-            },
-            &mut cursor,
-            None,
-            &cancel,
-        )
-        .await
-        .expect("createUploadSession stream");
-    assert_eq!(up, 75);
-
-    // @odata.nextLink pagination across 2 files
-    let listed = personal
-        .list_dir(&VfsPath::parse("/docs").unwrap(), &cancel)
-        .await
-        .expect("nextLink pagination");
-    assert_eq!(listed.len(), 2);
-
-    // 202 Accepted Location async copy polling (3 polls -> completed)
-    personal
-        .remote_copy(
-            &VfsPath::parse("/docs/a.txt").unwrap(),
-            &VfsPath::parse("/docs").unwrap(),
-            "a_copy.txt",
-            &cancel,
-        )
-        .await
-        .expect("202 async copy completes");
-
-    // Rename, Range download, createLink, stat_filesystem
-    personal
-        .rename(
-            &VfsPath::parse("/docs/a_copy.txt").unwrap(),
-            &VfsPath::parse("/docs/a_renamed.txt").unwrap(),
-            &cancel,
-        )
-        .await
-        .expect("rename");
-    let tail = personal
-        .download(
-            &TransferRequest {
-                remote_path: VfsPath::parse("/docs/b.bin").unwrap(),
-                byte_offset: 65,
-                total_size: None,
-                gzipped: false,
-            },
-            &cancel,
-        )
-        .await
-        .expect("range dl");
-    assert_eq!(tail, vec![b'O'; 10]);
-
-    let link = personal
-        .public_url(
-            "https://example.com",
-            &VfsPath::parse("/docs/a_renamed.txt").unwrap(),
-        )
-        .await
-        .expect("createLink");
-    assert!(link.contains("1drv.ms"));
-    let quota = personal
-        .stat_filesystem(&VfsPath::root(), &cancel)
-        .await
-        .expect("quota")
-        .unwrap();
-    assert_eq!(quota.available_bytes, Some(4000));
-
-    // Malformed JSON + cancellation
-    st.force_malformed.store(true, Ordering::SeqCst);
-    assert_eq!(
-        personal
-            .list_dir(&VfsPath::root(), &cancel)
-            .await
-            .expect_err("malformed")
-            .kind,
-        ErrorKind::MalformedResponse
-    );
-    let pre_cancel = CancellationToken::new();
-    pre_cancel.cancel();
-    assert_eq!(
-        personal
-            .remote_copy(
-                &VfsPath::parse("/docs/a.txt").unwrap(),
-                &VfsPath::parse("/docs").unwrap(),
-                "x.txt",
-                &pre_cancel
-            )
-            .await
-            .expect_err("cancelled copy")
-            .kind,
-        ErrorKind::Cancelled
-    );
-
+    exercise_personal_onedrive(&personal, &st, &cancel).await;
     personal.disconnect().await.expect("disconnect");
 
-    // 2. OneDrive for Business (/sites/<site>/drive/...)
     let mut biz = OneDriveConnection::business("contoso-site")
         .with_overrides(overrides)
         .with_poll_interval(Duration::from_millis(5));
-    let b_creds = test_creds(
-        ProtocolKind::OneDriveForBusiness,
-        "127.0.0.1",
-        url.port().unwrap(),
-        "od_biz_tok",
-    );
-    biz.connect(&b_creds, &cancel)
-        .await
-        .expect("connect business");
+    biz.connect(
+        &test_creds(
+            ProtocolKind::OneDriveForBusiness,
+            "127.0.0.1",
+            url.port().unwrap(),
+            "od_biz_tok",
+        ),
+        &cancel,
+    )
+    .await
+    .expect("connect business");
     biz.upload(
         &TransferRequest {
             remote_path: VfsPath::parse("/team.txt").unwrap(),

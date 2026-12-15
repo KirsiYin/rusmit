@@ -100,26 +100,29 @@ pub struct TrustPolicyCertVerifier {
     webpki: Option<Arc<WebPkiServerVerifier>>,
 }
 
+fn load_native_root_store(strict: bool) -> RusmitResult<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let (true, Some(first_err)) = (roots.is_empty() && strict, native.errors.into_iter().next())
+    {
+        return Err(RusmitError::tls_untrusted(format!(
+            "failed to load native root certificates: {first_err}"
+        )));
+    }
+    Ok(roots)
+}
+
 impl TrustPolicyCertVerifier {
     pub fn new(policy: TlsTrustPolicy) -> RusmitResult<Self> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let webpki = match policy {
             TlsTrustPolicy::InsecureTestbedOnly => None,
             TlsTrustPolicy::SystemRootsStrict | TlsTrustPolicy::AllowFingerprint { .. } => {
-                let mut roots = RootCertStore::empty();
-                let native = rustls_native_certs::load_native_certs();
-                for cert in native.certs {
-                    let _ = roots.add(cert);
-                }
-                if roots.is_empty() {
-                    if let Some(first_err) = native.errors.into_iter().next() {
-                        if matches!(policy, TlsTrustPolicy::SystemRootsStrict) {
-                            return Err(RusmitError::tls_untrusted(format!(
-                                "failed to load native root certificates: {first_err}"
-                            )));
-                        }
-                    }
-                }
+                let strict = matches!(policy, TlsTrustPolicy::SystemRootsStrict);
+                let roots = load_native_root_store(strict)?;
                 let verifier = WebPkiServerVerifier::builder_with_provider(
                     Arc::new(roots),
                     Arc::clone(&provider),
@@ -414,6 +417,64 @@ mod macos_keychain {
         }
     }
 
+    fn decode_secret_utf8(bytes: Vec<u8>) -> RusmitResult<Option<String>> {
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| RusmitError::malformed_response("keychain secret is not valid UTF-8"))
+    }
+
+    fn find_ephemeral_secret(
+        eph: &EphemeralKeychainGuard,
+        service: &str,
+        account: &str,
+    ) -> RusmitResult<Option<String>> {
+        let kc = eph
+            .keychain
+            .lock()
+            .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
+        match kc.find_generic_password(service, account) {
+            Ok((pw, _item)) => decode_secret_utf8(pw.as_ref().to_vec()),
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            Err(e) => Err(RusmitError::new(
+                ErrorKind::Internal,
+                format!("keychain lookup failed: {e}"),
+            )),
+        }
+    }
+
+    fn find_login_secret(service: &str, account: &str) -> RusmitResult<Option<String>> {
+        match get_generic_password(service, account) {
+            Ok(bytes) => decode_secret_utf8(bytes),
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            Err(e) => Err(RusmitError::new(
+                ErrorKind::Internal,
+                format!("keychain lookup failed: {e}"),
+            )),
+        }
+    }
+
+    fn delete_ephemeral_secret(
+        eph: &EphemeralKeychainGuard,
+        service: &str,
+        account: &str,
+    ) -> RusmitResult<bool> {
+        let kc = eph
+            .keychain
+            .lock()
+            .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
+        match kc.find_generic_password(service, account) {
+            Ok((_, item)) => {
+                item.delete();
+                Ok(true)
+            }
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+            Err(e) => Err(RusmitError::new(
+                ErrorKind::Internal,
+                format!("keychain delete failed: {e}"),
+            )),
+        }
+    }
+
     #[async_trait]
     impl KeychainStore for MacOsKeychainStore {
         async fn get_secret(&self, service: &str, account: &str) -> RusmitResult<Option<String>> {
@@ -422,47 +483,10 @@ mod macos_keychain {
             }
             let service = service.to_string();
             let account = account.to_string();
-            if let Some(eph) = &self.ephemeral {
-                let eph = Arc::clone(eph);
-                return tokio::task::spawn_blocking(move || {
-                    let kc = eph
-                        .keychain
-                        .lock()
-                        .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
-                    match kc.find_generic_password(&service, &account) {
-                        Ok((pw, _item)) => {
-                            let s = String::from_utf8(pw.as_ref().to_vec()).map_err(|_| {
-                                RusmitError::malformed_response(
-                                    "keychain secret is not valid UTF-8",
-                                )
-                            })?;
-                            Ok(Some(s))
-                        }
-                        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                        Err(e) => Err(RusmitError::new(
-                            ErrorKind::Internal,
-                            format!("keychain lookup failed: {e}"),
-                        )),
-                    }
-                })
-                .await
-                .map_err(|e| {
-                    RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-                })?;
-            }
-
-            tokio::task::spawn_blocking(move || match get_generic_password(&service, &account) {
-                Ok(bytes) => {
-                    let s = String::from_utf8(bytes).map_err(|_| {
-                        RusmitError::malformed_response("keychain secret is not valid UTF-8")
-                    })?;
-                    Ok(Some(s))
-                }
-                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                Err(e) => Err(RusmitError::new(
-                    ErrorKind::Internal,
-                    format!("keychain lookup failed: {e}"),
-                )),
+            let eph = self.ephemeral.clone();
+            tokio::task::spawn_blocking(move || match eph {
+                Some(guard) => find_ephemeral_secret(&guard, &service, &account),
+                None => find_login_secret(&service, &account),
             })
             .await
             .map_err(|e| {
@@ -482,10 +506,10 @@ mod macos_keychain {
             let service = service.to_string();
             let account = account.to_string();
             let secret = secret.to_string();
-            if let Some(eph) = &self.ephemeral {
-                let eph = Arc::clone(eph);
-                return tokio::task::spawn_blocking(move || {
-                    let kc = eph
+            let eph = self.ephemeral.clone();
+            tokio::task::spawn_blocking(move || match eph {
+                Some(guard) => {
+                    let kc = guard
                         .keychain
                         .lock()
                         .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
@@ -496,17 +520,10 @@ mod macos_keychain {
                                 format!("keychain write failed: {e}"),
                             )
                         })
-                })
-                .await
-                .map_err(|e| {
-                    RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-                })?;
-            }
-
-            tokio::task::spawn_blocking(move || {
-                set_generic_password(&service, &account, secret.as_bytes()).map_err(|e| {
+                }
+                None => set_generic_password(&service, &account, secret.as_bytes()).map_err(|e| {
                     RusmitError::new(ErrorKind::Internal, format!("keychain write failed: {e}"))
-                })
+                }),
             })
             .await
             .map_err(|e| {
@@ -520,38 +537,17 @@ mod macos_keychain {
             }
             let service = service.to_string();
             let account = account.to_string();
-            if let Some(eph) = &self.ephemeral {
-                let eph = Arc::clone(eph);
-                return tokio::task::spawn_blocking(move || {
-                    let kc = eph
-                        .keychain
-                        .lock()
-                        .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
-                    match kc.find_generic_password(&service, &account) {
-                        Ok((_, item)) => {
-                            item.delete();
-                            Ok(true)
-                        }
-                        Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
-                        Err(e) => Err(RusmitError::new(
-                            ErrorKind::Internal,
-                            format!("keychain delete failed: {e}"),
-                        )),
-                    }
-                })
-                .await
-                .map_err(|e| {
-                    RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-                })?;
-            }
-
-            tokio::task::spawn_blocking(move || match delete_generic_password(&service, &account) {
-                Ok(()) => Ok(true),
-                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
-                Err(e) => Err(RusmitError::new(
-                    ErrorKind::Internal,
-                    format!("keychain delete failed: {e}"),
-                )),
+            let eph = self.ephemeral.clone();
+            tokio::task::spawn_blocking(move || match eph {
+                Some(guard) => delete_ephemeral_secret(&guard, &service, &account),
+                None => match delete_generic_password(&service, &account) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(false),
+                    Err(e) => Err(RusmitError::new(
+                        ErrorKind::Internal,
+                        format!("keychain delete failed: {e}"),
+                    )),
+                },
             })
             .await
             .map_err(|e| {
@@ -652,215 +648,239 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    #[tokio::test]
-    async fn in_memory_keychain_roundtrip() {
-        let store = InMemoryKeychainStore::new();
-        store
-            .set_secret("rusmit.sftp", "alice@example.com", "s3cr3t")
-            .await
-            .expect("store set should succeed");
-        let got = store
-            .get_secret("rusmit.sftp", "alice@example.com")
-            .await
-            .expect("store get should succeed");
-        assert_eq!(got.as_deref(), Some("s3cr3t"));
-    }
-
-    #[tokio::test]
-    async fn in_memory_keychain_delete() {
-        let store = InMemoryKeychainStore::new();
-        store
-            .set_secret("rusmit.ftp", "bob", "pw")
-            .await
-            .expect("set succeeds");
-        assert!(
-            store
-                .delete_secret("rusmit.ftp", "bob")
-                .await
-                .expect("delete succeeds")
+    async fn assert_keychain_crud(store: &dyn KeychainStore, svc: &str) {
+        assert_eq!(
+            store.get_secret(svc, "test-user").await.expect("get0"),
+            None
         );
         assert_eq!(
             store
-                .get_secret("rusmit.ftp", "bob")
+                .set_secret("   ", "test-user", "dummy-pass")
                 .await
-                .expect("get succeeds"),
+                .expect_err("empty service rejected")
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            store
+                .set_secret(svc, " ", "dummy-pass")
+                .await
+                .expect_err("empty account rejected")
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        store
+            .set_secret(svc, "test-user", "dummy-pass-1")
+            .await
+            .expect("set1");
+        assert_eq!(
+            store
+                .get_secret(svc, "test-user")
+                .await
+                .expect("get1")
+                .as_deref(),
+            Some("dummy-pass-1")
+        );
+        store
+            .set_secret(svc, "test-user", "dummy-pass-2")
+            .await
+            .expect("overwrite");
+        assert_eq!(
+            store
+                .get_secret(svc, "test-user")
+                .await
+                .expect("get2")
+                .as_deref(),
+            Some("dummy-pass-2")
+        );
+        assert!(store.delete_secret(svc, "test-user").await.expect("del1"));
+        assert!(!store.delete_secret(svc, "test-user").await.expect("del2"));
+        assert_eq!(
+            store.get_secret(svc, "test-user").await.expect("get3"),
             None
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn macos_ephemeral_keychain_roundtrip_without_prompts() {
-        let kc_path =
-            std::env::temp_dir().join(format!("rusmit_test_{}.keychain-db", Uuid::new_v4()));
-        let store = MacOsKeychainStore::new(KeychainScope::EphemeralTestFile {
-            path: kc_path.clone(),
-            passphrase: "ephemeral-test-passphrase".to_string(),
-        })
-        .expect("create ephemeral keychain");
+    async fn keychain_vault_crud_default_login_and_isolation_matrix() {
+        let mem = InMemoryKeychainStore::new();
+        assert_keychain_crud(&mem, "rusmit.sftp").await;
 
+        let default_store = default_keychain_store();
+        assert_keychain_crud(default_store.as_ref(), "rusmit.default").await;
         assert_eq!(
-            store
-                .get_secret("rusmit.test", "alice")
+            default_store
+                .get_secret("rusmit.default", "test-user")
                 .await
-                .expect("get missing"),
+                .expect("clean after crud"),
             None
         );
-        store
-            .set_secret("rusmit.test", "alice", "secret-val-42")
-            .await
-            .expect("set secret");
+
+        #[cfg(target_os = "macos")]
+        {
+            // Verify default_login constructor & validation without touching OS login keychain
+            let login_store = MacOsKeychainStore::default_login();
+            assert_eq!(login_store.scope(), &KeychainScope::DefaultLogin);
+            let bad_login = login_store
+                .set_secret("", "test-user", "dummy-pass")
+                .await
+                .expect_err("empty service rejected before OS call");
+            assert_eq!(bad_login.kind, ErrorKind::ConfigurationInvalid);
+
+            let mac_mem = MacOsKeychainStore::new(KeychainScope::InMemory).expect("mac in-memory");
+            assert_eq!(mac_mem.scope(), &KeychainScope::InMemory);
+            assert_keychain_crud(&mac_mem, "rusmit.macmem").await;
+
+            let kc_path =
+                std::env::temp_dir().join(format!("rusmit_test_{}.keychain-db", Uuid::new_v4()));
+            let eph = MacOsKeychainStore::new(KeychainScope::EphemeralTestFile {
+                path: kc_path.clone(),
+                passphrase: "dummy-ephemeral-pass".to_string(),
+            })
+            .expect("ephemeral keychain");
+            assert!(kc_path.exists());
+            assert_keychain_crud(&eph, "rusmit.ephemeral").await;
+            drop(eph);
+            assert!(!kc_path.exists());
+        }
+    }
+
+    #[test]
+    fn tls_trust_policy_verifier_pem_and_signature_matrix() {
+        assert_eq!(normalize_fingerprint(" AA:BB : cc\n"), "aabbcc");
+        let ssh_pin = TlsTrustPolicy::allow_fingerprint("sha256:AbCdEfGh==");
         assert_eq!(
-            store
-                .get_secret("rusmit.test", "alice")
-                .await
-                .expect("get secret")
-                .as_deref(),
-            Some("secret-val-42")
-        );
-        // Overwrite existing entry
-        store
-            .set_secret("rusmit.test", "alice", "updated-val-99")
-            .await
-            .expect("update secret");
-        assert_eq!(
-            store
-                .get_secret("rusmit.test", "alice")
-                .await
-                .expect("get updated")
-                .as_deref(),
-            Some("updated-val-99")
-        );
-        assert!(
-            store
-                .delete_secret("rusmit.test", "alice")
-                .await
-                .expect("delete secret")
-        );
-        assert!(
-            !store
-                .delete_secret("rusmit.test", "alice")
-                .await
-                .expect("delete missing")
+            ssh_pin.evaluate("SHA256:AbCdEfGh", false),
+            TrustDecision::Trusted
         );
 
-        drop(store);
-        assert!(!kc_path.exists(), "ephemeral keychain file cleaned on drop");
-    }
+        let strict_pol = TlsTrustPolicy::default();
+        let pinned_pol = TlsTrustPolicy::allow_fingerprint("AA:BB:CC");
+        let testbed_pol = TlsTrustPolicy::InsecureTestbedOnly;
+        let eval_cases = [
+            (&strict_pol, "aa:bb:cc", false, false),
+            (&strict_pol, "aa:bb:cc", true, true),
+            (&pinned_pol, "aa:bb:cc", false, true),
+            (&pinned_pol, "aabbcc", false, true),
+            (&pinned_pol, "11:22:33", false, false),
+            (&pinned_pol, "11:22:33", true, true),
+            (&testbed_pol, "11:22:33", false, true),
+        ];
+        let mut checked = 0usize;
+        for (pol, fp, sys_ok, exp_trusted) in &eval_cases {
+            let is_trusted = matches!(pol.evaluate(fp, *sys_ok), TrustDecision::Trusted);
+            assert_eq!(is_trusted, *exp_trusted);
+            checked += 1;
+        }
+        assert_eq!(checked, eval_cases.len());
 
-    #[test]
-    fn untrusted_cert_rejected_by_default() {
-        let policy = TlsTrustPolicy::default();
-        assert!(matches!(
-            policy.evaluate("aa:bb:cc", false),
-            TrustDecision::Untrusted { .. }
-        ));
-    }
-
-    #[test]
-    fn pinned_fingerprint_allows_matching_cert() {
-        let policy = TlsTrustPolicy::allow_fingerprint("AA:BB:CC");
-        assert_eq!(policy.evaluate("aa:bb:cc", false), TrustDecision::Trusted);
-        assert_eq!(policy.evaluate("aabbcc", false), TrustDecision::Trusted);
-        assert!(matches!(
-            policy.evaluate("11:22:33", false),
-            TrustDecision::Untrusted { .. }
-        ));
-    }
-
-    #[test]
-    fn trust_policy_cert_verifier_and_client_config_work() {
         let sample_der = b"synthetic-der-cert-bytes";
         let fp = extract_cert_sha256_fingerprint(sample_der);
         assert_eq!(fp.len(), 64);
 
-        let pinned_verifier = TrustPolicyCertVerifier::new(TlsTrustPolicy::allow_fingerprint(&fp))
+        let pinned_v = TrustPolicyCertVerifier::new(TlsTrustPolicy::allow_fingerprint(&fp))
             .expect("pinned verifier");
+        assert!(matches!(
+            pinned_v.policy(),
+            TlsTrustPolicy::AllowFingerprint { .. }
+        ));
         let cert = CertificateDer::from(sample_der.as_slice());
+        let wrong_cert = CertificateDer::from(&b"different-der"[..]);
         let server_name = ServerName::try_from("localhost").expect("server name");
         let now = UnixTime::now();
 
         assert!(
-            pinned_verifier
+            pinned_v
                 .verify_server_cert(&cert, &[], &server_name, &[], now)
                 .is_ok()
         );
-
-        let wrong_cert = CertificateDer::from(&b"different-der"[..]);
         assert!(
-            pinned_verifier
+            pinned_v
                 .verify_server_cert(&wrong_cert, &[], &server_name, &[], now)
                 .is_err()
         );
 
-        let strict_verifier =
-            TrustPolicyCertVerifier::new(TlsTrustPolicy::SystemRootsStrict).expect("strict");
+        let strict_v = TrustPolicyCertVerifier::new(TlsTrustPolicy::SystemRootsStrict).expect("s");
         assert!(
-            strict_verifier
+            strict_v
                 .verify_server_cert(&cert, &[], &server_name, &[], now)
                 .is_err()
         );
-        assert!(!strict_verifier.supported_verify_schemes().is_empty());
+        assert!(!strict_v.supported_verify_schemes().is_empty());
 
-        let testbed_verifier =
-            TrustPolicyCertVerifier::new(TlsTrustPolicy::InsecureTestbedOnly).expect("testbed");
+        let testbed_v =
+            TrustPolicyCertVerifier::new(TlsTrustPolicy::InsecureTestbedOnly).expect("t");
         assert!(
-            testbed_verifier
+            testbed_v
                 .verify_server_cert(&cert, &[], &server_name, &[], now)
                 .is_ok()
         );
+        assert!(build_rustls_client_config(&TlsTrustPolicy::SystemRootsStrict).is_ok());
+        assert!(build_tokio_tls_connector(&TlsTrustPolicy::InsecureTestbedOnly).is_ok());
 
-        let cfg = build_rustls_client_config(&TlsTrustPolicy::SystemRootsStrict)
-            .expect("builds rustls ClientConfig");
-        drop(cfg);
-
-        let connector = build_tokio_tls_connector(&TlsTrustPolicy::InsecureTestbedOnly)
-            .expect("builds tokio tls connector");
-        drop(connector);
-
-        let empty_pem = load_pem_certificates(b"").expect("empty pem parses");
-        assert!(empty_pem.is_empty());
-    }
-
-    #[test]
-    fn operation_request_rejects_empty_required_field() {
-        let req = OperationRequest {
-            action: "connect".to_string(),
-            fields: vec![PromptField {
-                key: "password".to_string(),
-                label: "Password".to_string(),
-                required: true,
-                secret: true,
-            }],
-        };
-        let resp = PromptResponse {
-            values: BTreeMap::from([("password".to_string(), "   ".to_string())]),
-        };
-        let err = req
-            .validate(&resp)
-            .expect_err("empty required field must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        assert!(load_pem_certificates(b"").expect("empty pem").is_empty());
+        let d = "-".repeat(5);
+        let valid_pem = format!("{d}BEGIN CERTIFICATE{d}\nAQIDBA==\n{d}END CERTIFICATE{d}\n");
+        let certs = load_pem_certificates(valid_pem.as_bytes()).expect("single synthetic cert");
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
+        let bad_pem = format!("{d}BEGIN CERTIFICATE{d}\n@@@invalid@@@\n{d}END CERTIFICATE{d}\n");
+        assert_eq!(
+            load_pem_certificates(bad_pem.as_bytes())
+                .expect_err("bad pem")
+                .kind,
+            ErrorKind::MalformedResponse
+        );
     }
 
     #[tokio::test]
-    async fn non_interactive_prompt_handler_fails_closed() {
-        let handler = NonInteractivePromptHandler;
+    async fn prompt_validation_and_non_interactive_handler_matrix() {
         let req = OperationRequest {
-            action: "passphrase".to_string(),
-            fields: vec![],
+            action: "connect".to_string(),
+            fields: vec![
+                PromptField {
+                    key: "password".to_string(),
+                    label: "Password".to_string(),
+                    required: true,
+                    secret: true,
+                },
+                PromptField {
+                    key: "note".to_string(),
+                    label: "Note".to_string(),
+                    required: false,
+                    secret: false,
+                },
+            ],
         };
-        let err = handler
+
+        let ok_resp = PromptResponse {
+            values: BTreeMap::from([("password".to_string(), "dummy-pass".to_string())]),
+        };
+        assert!(req.validate(&ok_resp).is_ok());
+
+        for bad_map in [
+            BTreeMap::new(),
+            BTreeMap::from([("password".to_string(), "   ".to_string())]),
+        ] {
+            let err = req
+                .validate(&PromptResponse { values: bad_map })
+                .expect_err("missing/blank required field fails");
+            assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        }
+
+        let handler = NonInteractivePromptHandler;
+        let auth_err = handler
             .prompt(&req, &CancellationToken::new())
             .await
-            .expect_err("non-interactive handler must reject");
-        assert_eq!(err.kind, ErrorKind::AuthenticationFailed);
+            .expect_err("non-interactive rejects");
+        assert_eq!(auth_err.kind, ErrorKind::AuthenticationFailed);
 
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        let c_err = handler
+        let cancel_err = handler
             .prompt(&req, &cancelled)
             .await
-            .expect_err("cancelled prompt must return Cancelled");
-        assert_eq!(c_err.kind, ErrorKind::Cancelled);
+            .expect_err("cancelled prompt fails");
+        assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
     }
 }

@@ -4,6 +4,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 
+/// Alias for `ScenarioHarness` supporting callers using the `TestHarness` name.
+pub type TestHarness = ScenarioHarness;
+
 /// Canonical 5-scenario behavioral vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,63 +217,133 @@ impl ScenarioHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn test_harness_metadata_outcomes_and_validation_errors() {
+        let mut harness = TestHarness::new("unit_metadata_suite");
+        assert_eq!(harness.suite_name(), "unit_metadata_suite");
+        assert!(harness.outcomes().is_empty());
+        assert_eq!(harness.teardown_count(), 0);
+
+        for (expected_str, kind) in [
+            ("positive", ScenarioKind::Positive),
+            ("negative", ScenarioKind::Negative),
+            ("malformed", ScenarioKind::Malformed),
+            ("cancellation", ScenarioKind::Cancellation),
+            ("teardown", ScenarioKind::Teardown),
+        ] {
+            assert_eq!(kind.as_str(), expected_str);
+            assert_eq!(kind.to_string(), expected_str);
+        }
+
+        harness.record_outcome("step_ok", ScenarioKind::Positive, true, "done");
+        assert_eq!(harness.outcomes().len(), 1);
+        let json = serde_json::to_string(&harness.outcomes()[0]).expect("serialize outcome");
+        let decoded: ScenarioOutcome = serde_json::from_str(&json).expect("deserialize outcome");
+        assert_eq!(decoded, harness.outcomes()[0]);
+
+        let missing_err = harness
+            .assert_all_five_present()
+            .expect_err("incomplete suite must fail");
+        assert_eq!(missing_err.kind, ErrorKind::ConfigurationInvalid);
+        assert!(missing_err.message.contains("negative"));
+
+        harness.record_outcome("step_fail", ScenarioKind::Negative, false, "boom");
+        let failed_err = harness
+            .assert_all_five_present()
+            .expect_err("failed outcome must fail validation");
+        assert_eq!(failed_err.kind, ErrorKind::Internal);
+        assert!(failed_err.message.contains("step_fail"));
+    }
 
     #[tokio::test]
-    async fn scenario_harness_executes_all_five_kinds() {
-        let mut harness = ScenarioHarness::new("harness_self_test");
+    async fn test_harness_teardown_guarantee_on_success_and_errors() {
+        let mut harness = TestHarness::new("teardown_guarantees");
+        let cleanup_hits = Arc::new(AtomicUsize::new(0));
 
-        harness
-            .run_scenario("positive", ScenarioKind::Positive, || async {
-                Ok("valid path".to_string())
-            })
-            .await
-            .expect("positive passes");
-
-        harness
-            .run_scenario("negative", ScenarioKind::Negative, || async {
-                Ok("structured auth error verified".to_string())
-            })
-            .await
-            .expect("negative passes");
-
-        harness
-            .run_scenario("malformed", ScenarioKind::Malformed, || async {
-                Ok("malformed payload rejected without panic".to_string())
-            })
-            .await
-            .expect("malformed passes");
-
-        harness
-            .run_scenario("cancellation", ScenarioKind::Cancellation, || async {
-                Ok("cancelled within deadline".to_string())
-            })
-            .await
-            .expect("cancellation passes");
-
-        let err = harness
+        let c1 = Arc::clone(&cleanup_hits);
+        let ok_val = harness
             .run_with_teardown(
-                "teardown_after_error",
-                ScenarioKind::Negative,
-                || async { Err::<(), _>(RusmitError::not_found("missing")) },
-                || async { Ok(()) },
+                "op_ok",
+                ScenarioKind::Positive,
+                || async { Ok::<_, RusmitError>(99u32) },
+                || async move {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
             )
             .await
-            .expect_err("operation error propagated");
-        assert_eq!(err.kind, ErrorKind::NotFound);
-        assert_eq!(harness.teardown_count(), 1);
+            .expect("ok op + ok teardown");
+        assert_eq!(ok_val, 99);
 
-        // Positive outcome for the teardown suite assertion (reset negative outcome check by building clean suite)
-        let mut clean = ScenarioHarness::new("clean_five");
+        let c2 = Arc::clone(&cleanup_hits);
+        let op_err = harness
+            .run_with_teardown(
+                "op_err",
+                ScenarioKind::Negative,
+                || async { Err::<(), _>(RusmitError::not_found("missing")) },
+                || async move {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+            .expect_err("op err propagated after teardown");
+        assert_eq!(op_err.kind, ErrorKind::NotFound);
+
+        let c3 = Arc::clone(&cleanup_hits);
+        let td_err = harness
+            .run_with_teardown(
+                "td_err",
+                ScenarioKind::Teardown,
+                || async { Ok::<_, RusmitError>(()) },
+                || async move {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                    Err(RusmitError::timeout("cleanup timed out"))
+                },
+            )
+            .await
+            .expect_err("teardown err propagated");
+        assert_eq!(td_err.kind, ErrorKind::Timeout);
+
+        let c4 = Arc::clone(&cleanup_hits);
+        let both_err = harness
+            .run_with_teardown(
+                "both_err",
+                ScenarioKind::Malformed,
+                || async { Err::<(), _>(RusmitError::malformed_response("bad payload")) },
+                || async move {
+                    c4.fetch_add(1, Ordering::SeqCst);
+                    Err(RusmitError::auth_failed("teardown auth revoked"))
+                },
+            )
+            .await
+            .expect_err("double error returns teardown error");
+        assert_eq!(both_err.kind, ErrorKind::AuthenticationFailed);
+        assert_eq!(cleanup_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(harness.teardown_count(), 4);
+
+        let mut clean = ScenarioHarness::new("all_five_ok");
+        let run_err = harness
+            .run_scenario("direct_err", ScenarioKind::Negative, || async {
+                Err(RusmitError::cancelled("aborted"))
+            })
+            .await
+            .expect_err("run_scenario records failure");
+        assert_eq!(run_err.kind, ErrorKind::Cancelled);
+
         for kind in ScenarioKind::ALL {
             clean
-                .run_scenario(kind.as_str(), kind, || async move {
-                    Ok(format!("{kind} verified"))
-                })
+                .run_scenario(
+                    kind.as_str(),
+                    kind,
+                    || async move { Ok(format!("{kind} ok")) },
+                )
                 .await
-                .expect("scenario passes");
+                .expect("clean scenario passes");
         }
-        clean
-            .assert_all_five_present()
-            .expect("all 5 scenario kinds covered");
+        assert!(clean.assert_all_five_present().is_ok());
     }
 }

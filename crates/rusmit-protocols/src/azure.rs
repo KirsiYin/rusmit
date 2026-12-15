@@ -36,6 +36,51 @@ pub enum AzureStorageMode {
     FileShares,
 }
 
+#[derive(Clone)]
+struct AzReq<'a> {
+    method: Method,
+    path: &'a str,
+    query: &'a [(&'a str, &'a str)],
+    extra_x_ms: &'a [(&'a str, &'a str)],
+    content_type: Option<&'a str>,
+    range: Option<&'a str>,
+    body: &'a Bytes,
+}
+
+impl<'a> AzReq<'a> {
+    fn new(method: Method, path: &'a str, body: &'a Bytes) -> Self {
+        Self {
+            method,
+            path,
+            query: &[],
+            extra_x_ms: &[],
+            content_type: None,
+            range: None,
+            body,
+        }
+    }
+
+    fn query(mut self, query: &'a [(&'a str, &'a str)]) -> Self {
+        self.query = query;
+        self
+    }
+
+    fn x_ms(mut self, extra_x_ms: &'a [(&'a str, &'a str)]) -> Self {
+        self.extra_x_ms = extra_x_ms;
+        self
+    }
+
+    fn content_type(mut self, ct: &'a str) -> Self {
+        self.content_type = Some(ct);
+        self
+    }
+
+    fn range_opt(mut self, r: Option<&'a str>) -> Self {
+        self.range = r;
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AzureSession {
     client: Client,
@@ -118,7 +163,7 @@ impl AzureConnection {
             .join("\n")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "preserve public API signature")]
     pub fn build_string_to_sign(
         account: &str,
         method: &str,
@@ -170,7 +215,7 @@ impl AzureConnection {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "preserve public API signature")]
     pub fn build_authorization_header(
         account: &str,
         account_key_bytes: &[u8],
@@ -231,17 +276,28 @@ impl AzureConnection {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn format_azure_url(base_target_url: String, query: &[(&str, &str)]) -> String {
+        if query.is_empty() {
+            return base_target_url;
+        }
+        let qs = query
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    percent_encode_query_component(k),
+                    percent_encode_query_component(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{base_target_url}?{qs}")
+    }
+
     async fn send_azure_request_raw(
         &self,
         sess: &AzureSession,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-        extra_x_ms: &[(&str, &str)],
-        content_type: Option<&str>,
-        range: Option<&str>,
-        body: Bytes,
+        spec: AzReq<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<reqwest::Response> {
         if cancel.is_cancelled() {
@@ -249,77 +305,55 @@ impl AzureConnection {
         }
 
         let (base_target_url, canonical_resource_path) =
-            Self::build_request_url_and_resource(sess, path);
+            Self::build_request_url_and_resource(sess, spec.path);
         let ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-
         let mut x_ms_headers: Vec<(&str, &str)> = vec![
             ("x-ms-date", ms_date.as_str()),
             ("x-ms-version", AZURE_API_VERSION),
         ];
-        x_ms_headers.extend_from_slice(extra_x_ms);
+        x_ms_headers.extend_from_slice(spec.extra_x_ms);
 
-        let content_len = if body.is_empty() {
-            None
-        } else {
-            Some(body.len())
-        };
-
+        let content_len = (!spec.body.is_empty()).then_some(spec.body.len());
         let auth_header = Self::build_authorization_header(
             &sess.account,
             &sess.account_key_bytes,
-            method.as_str(),
+            spec.method.as_str(),
             &canonical_resource_path,
-            query,
+            spec.query,
             &x_ms_headers,
             content_len,
-            content_type,
-            range,
+            spec.content_type,
+            spec.range,
         );
 
-        let full_url = if query.is_empty() {
-            base_target_url
-        } else {
-            let qs = query
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}={}",
-                        percent_encode_query_component(k),
-                        percent_encode_query_component(v)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("&");
-            format!("{base_target_url}?{qs}")
-        };
-
+        let full_url = Self::format_azure_url(base_target_url, spec.query);
         self.log_transcript(
             TranscriptDirection::Outgoing,
-            &format!("{} {}", method.as_str(), full_url),
+            &format!("{} {}", spec.method.as_str(), full_url),
         );
         self.log_transcript(
             TranscriptDirection::Outgoing,
             &format!("Authorization: {auth_header}"),
         );
 
-        let send_empty_body = matches!(method, Method::PUT | Method::POST);
+        let send_empty_body = matches!(spec.method, Method::PUT | Method::POST);
         let mut req = sess
             .client
-            .request(method, &full_url)
+            .request(spec.method, &full_url)
             .header("x-ms-date", &ms_date)
             .header("x-ms-version", AZURE_API_VERSION)
             .header("Authorization", &auth_header);
-        if let Some(ct) = content_type {
+        if let Some(ct) = spec.content_type {
             req = req.header("Content-Type", ct);
         }
-        if let Some(r) = range {
+        if let Some(r) = spec.range {
             req = req.header("Range", r);
         }
-        for (k, v) in extra_x_ms {
+        for (k, v) in spec.extra_x_ms {
             req = req.header(*k, *v);
         }
-        if !body.is_empty() {
-            req = req.body(body);
+        if !spec.body.is_empty() {
+            req = req.body(spec.body.clone());
         } else if send_empty_body {
             req = req.header("Content-Length", "0");
         }
@@ -336,32 +370,13 @@ impl AzureConnection {
         Ok(resp)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_azure_request(
         &self,
         sess: &AzureSession,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-        extra_x_ms: &[(&str, &str)],
-        content_type: Option<&str>,
-        range: Option<&str>,
-        body: Bytes,
+        spec: AzReq<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<(StatusCode, reqwest::header::HeaderMap, Vec<u8>)> {
-        let resp = self
-            .send_azure_request_raw(
-                sess,
-                method,
-                path,
-                query,
-                extra_x_ms,
-                content_type,
-                range,
-                body,
-                cancel,
-            )
-            .await?;
+        let resp = self.send_azure_request_raw(sess, spec, cancel).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = tokio::select! {
@@ -379,6 +394,7 @@ impl AzureConnection {
     ) -> RusmitResult<Vec<VfsNode>> {
         let mut nodes = Vec::new();
         let mut marker: Option<String> = None;
+        let empty = Bytes::new();
         loop {
             let mut query = vec![("comp", "list")];
             if let Some(ref m) = marker {
@@ -387,13 +403,7 @@ impl AzureConnection {
             let (status, _, body) = self
                 .send_azure_request(
                     sess,
-                    Method::GET,
-                    "/",
-                    &query,
-                    &[],
-                    None,
-                    None,
-                    Bytes::new(),
+                    AzReq::new(Method::GET, "/", &empty).query(&query),
                     cancel,
                 )
                 .await?;
@@ -424,6 +434,7 @@ impl AzureConnection {
         let mut raw_names = Vec::new();
         let mut marker: Option<String> = None;
         let container_path = format!("/{container}");
+        let empty = Bytes::new();
 
         loop {
             let mut query = vec![("restype", "container"), ("comp", "list")];
@@ -439,13 +450,7 @@ impl AzureConnection {
             let (status, _, body) = self
                 .send_azure_request(
                     sess,
-                    Method::GET,
-                    &container_path,
-                    &query,
-                    &[],
-                    None,
-                    None,
-                    Bytes::new(),
+                    AzReq::new(Method::GET, &container_path, &empty).query(&query),
                     cancel,
                 )
                 .await?;
@@ -456,11 +461,14 @@ impl AzureConnection {
             let parsed = parse_list_blobs_xml(&body)?;
             for bp in parsed.prefixes {
                 let stripped = bp.strip_prefix(prefix).unwrap_or(&bp).trim_end_matches('/');
-                if stripped.is_empty() {
-                    continue;
+                if !stripped.is_empty() {
+                    nodes.push(VfsNode::new(
+                        stripped,
+                        base_dir.join(stripped)?,
+                        NodeKind::Folder,
+                        0,
+                    ));
                 }
-                let p = base_dir.join(stripped)?;
-                nodes.push(VfsNode::new(stripped, p, NodeKind::Folder, 0));
             }
             for blob in parsed.blobs {
                 raw_names.push(blob.name.clone());
@@ -471,13 +479,21 @@ impl AzureConnection {
                 if rel.ends_with('/') {
                     let name = rel.trim_end_matches('/');
                     if !name.is_empty() && !nodes.iter().any(|n: &VfsNode| n.name == name) {
-                        let p = base_dir.join(name)?;
-                        nodes.push(VfsNode::new(name, p, NodeKind::Folder, 0));
+                        nodes.push(VfsNode::new(
+                            name,
+                            base_dir.join(name)?,
+                            NodeKind::Folder,
+                            0,
+                        ));
                     }
                     continue;
                 }
-                let p = base_dir.join(rel)?;
-                let mut node = VfsNode::new(rel, p, NodeKind::File, blob.content_length);
+                let mut node = VfsNode::new(
+                    rel,
+                    base_dir.join(rel)?,
+                    NodeKind::File,
+                    blob.content_length,
+                );
                 node.modified_at = blob.last_modified;
                 if let Some(etag) = blob.etag {
                     node.extended_attributes.insert("etag".to_string(), etag);
@@ -507,13 +523,9 @@ impl AzureConnection {
         let (status, _, body) = self
             .send_azure_request(
                 sess,
-                Method::PUT,
-                &path,
-                &[],
-                &[("x-ms-blob-type", "BlockBlob")],
-                Some(content_type),
-                None,
-                bytes,
+                AzReq::new(Method::PUT, &path, &bytes)
+                    .x_ms(&[("x-ms-blob-type", "BlockBlob")])
+                    .content_type(content_type),
                 cancel,
             )
             .await?;
@@ -535,13 +547,8 @@ impl AzureConnection {
         let (status, _, body) = self
             .send_azure_request(
                 sess,
-                Method::PUT,
-                path,
-                &[("comp", "block"), ("blockid", &block_id)],
-                &[],
-                None,
-                None,
-                chunk,
+                AzReq::new(Method::PUT, path, &chunk)
+                    .query(&[("comp", "block"), ("blockid", &block_id)]),
                 cancel,
             )
             .await?;
@@ -564,17 +571,14 @@ impl AzureConnection {
             xml.push_str(&format!("<Latest>{id}</Latest>"));
         }
         xml.push_str("</BlockList>");
-
+        let xml_bytes = Bytes::from(xml);
         let (status, _, body) = self
             .send_azure_request(
                 sess,
-                Method::PUT,
-                path,
-                &[("comp", "blocklist")],
-                &[("x-ms-blob-content-type", content_type)],
-                Some("application/xml"),
-                None,
-                Bytes::from(xml),
+                AzReq::new(Method::PUT, path, &xml_bytes)
+                    .query(&[("comp", "blocklist")])
+                    .x_ms(&[("x-ms-blob-content-type", content_type)])
+                    .content_type("application/xml"),
                 cancel,
             )
             .await?;
@@ -596,20 +600,15 @@ impl AzureConnection {
         let path = format!("/{share}/{rel_path}");
         let total = bytes.len() as u64;
         let len_str = total.to_string();
+        let empty = Bytes::new();
         let (status, _, resp_body) = self
             .send_azure_request(
                 sess,
-                Method::PUT,
-                &path,
-                &[],
-                &[
+                AzReq::new(Method::PUT, &path, &empty).x_ms(&[
                     ("x-ms-type", "file"),
                     ("x-ms-content-length", &len_str),
                     ("x-ms-content-type", content_type),
-                ],
-                None,
-                None,
-                Bytes::new(),
+                ]),
                 cancel,
             )
             .await?;
@@ -628,13 +627,9 @@ impl AzureConnection {
             let (r_status, _, r_body) = self
                 .send_azure_request(
                     sess,
-                    Method::PUT,
-                    &path,
-                    &[("comp", "range")],
-                    &[("x-ms-write", "update"), ("x-ms-range", &range_hdr)],
-                    None,
-                    None,
-                    chunk,
+                    AzReq::new(Method::PUT, &path, &chunk)
+                        .query(&[("comp", "range")])
+                        .x_ms(&[("x-ms-write", "update"), ("x-ms-range", &range_hdr)]),
                     cancel,
                 )
                 .await?;
@@ -644,6 +639,426 @@ impl AzureConnection {
             offset = end;
         }
         Ok(total)
+    }
+
+    async fn stat_blob_mode(
+        &self,
+        sess: &AzureSession,
+        container: &str,
+        key_opt: Option<String>,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<VfsNode> {
+        let empty = Bytes::new();
+        let Some(key) = key_opt else {
+            let c_path = format!("/{container}");
+            let (status, _, body) = self
+                .send_azure_request(
+                    sess,
+                    AzReq::new(Method::GET, &c_path, &empty).query(&[("restype", "container")]),
+                    cancel,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(map_azure_error(status, &body));
+            }
+            return Ok(VfsNode::new(container, path.clone(), NodeKind::Folder, 0));
+        };
+
+        let b_path = format!("/{container}/{key}");
+        let (status, headers, _) = self
+            .send_azure_request(sess, AzReq::new(Method::HEAD, &b_path, &empty), cancel)
+            .await?;
+        if status.is_success() {
+            let size = headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut node = VfsNode::new(
+                path.file_name().unwrap_or(&key),
+                path.clone(),
+                NodeKind::File,
+                size,
+            );
+            node.modified_at = headers
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_datetime);
+            if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
+                node.extended_attributes
+                    .insert("etag".to_string(), etag.trim_matches('"').to_string());
+            }
+            return Ok(node);
+        }
+
+        let prefix = format!("{}/", key.trim_matches('/'));
+        let (nodes, _) = self
+            .list_blobs(sess, container, &prefix, Some("/"), path, cancel)
+            .await?;
+        if !nodes.is_empty() {
+            return Ok(VfsNode::new(
+                path.file_name().unwrap_or(&key),
+                path.clone(),
+                NodeKind::Folder,
+                0,
+            ));
+        }
+        Err(RusmitError::not_found(format!(
+            "Azure blob '{path}' not found"
+        )))
+    }
+
+    async fn stat_file_share_mode(
+        &self,
+        sess: &AzureSession,
+        share: &str,
+        key_opt: Option<String>,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<VfsNode> {
+        let empty = Bytes::new();
+        let Some(key) = key_opt else {
+            let s_path = format!("/{share}");
+            let (status, _, body) = self
+                .send_azure_request(
+                    sess,
+                    AzReq::new(Method::HEAD, &s_path, &empty).query(&[("restype", "share")]),
+                    cancel,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(map_azure_error(status, &body));
+            }
+            return Ok(VfsNode::new(share, path.clone(), NodeKind::Folder, 0));
+        };
+
+        let f_path = format!("/{share}/{key}");
+        let (status, headers, _) = self
+            .send_azure_request(sess, AzReq::new(Method::HEAD, &f_path, &empty), cancel)
+            .await?;
+        if status.is_success() {
+            let size = headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(VfsNode::new(
+                path.file_name().unwrap_or(&key),
+                path.clone(),
+                NodeKind::File,
+                size,
+            ));
+        }
+        let (d_status, _, d_body) = self
+            .send_azure_request(
+                sess,
+                AzReq::new(Method::HEAD, &f_path, &empty).query(&[("restype", "directory")]),
+                cancel,
+            )
+            .await?;
+        if d_status.is_success() {
+            return Ok(VfsNode::new(
+                path.file_name().unwrap_or(&key),
+                path.clone(),
+                NodeKind::Folder,
+                0,
+            ));
+        }
+        Err(map_azure_error(d_status, &d_body))
+    }
+
+    async fn delete_blob_mode(
+        &self,
+        sess: &AzureSession,
+        container: &str,
+        key_opt: Option<String>,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let empty = Bytes::new();
+        let Some(key) = key_opt else {
+            let c_path = format!("/{container}");
+            let (status, _, body) = self
+                .send_azure_request(
+                    sess,
+                    AzReq::new(Method::DELETE, &c_path, &empty).query(&[("restype", "container")]),
+                    cancel,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(map_azure_error(status, &body));
+            }
+            return Ok(());
+        };
+
+        let b_path = format!("/{container}/{key}");
+        let (status, _, body) = self
+            .send_azure_request(sess, AzReq::new(Method::DELETE, &b_path, &empty), cancel)
+            .await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        if status != StatusCode::NOT_FOUND {
+            return Err(map_azure_error(status, &body));
+        }
+        let prefix = format!("{}/", key.trim_matches('/'));
+        let (_, raw_names) = self
+            .list_blobs(sess, container, &prefix, None, path, cancel)
+            .await?;
+        if raw_names.is_empty() {
+            return Err(RusmitError::not_found(format!(
+                "Azure blob or prefix '{path}' not found"
+            )));
+        }
+        for name in raw_names {
+            let item_path = format!("/{container}/{name}");
+            let (ds, _, db) = self
+                .send_azure_request(sess, AzReq::new(Method::DELETE, &item_path, &empty), cancel)
+                .await?;
+            if !ds.is_success() && ds != StatusCode::NOT_FOUND {
+                return Err(map_azure_error(ds, &db));
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_file_share_mode(
+        &self,
+        sess: &AzureSession,
+        share: &str,
+        key_opt: Option<String>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let empty = Bytes::new();
+        let Some(key) = key_opt else {
+            let s_path = format!("/{share}");
+            let (status, _, body) = self
+                .send_azure_request(
+                    sess,
+                    AzReq::new(Method::DELETE, &s_path, &empty).query(&[("restype", "share")]),
+                    cancel,
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(map_azure_error(status, &body));
+            }
+            return Ok(());
+        };
+
+        let f_path = format!("/{share}/{key}");
+        let (status, _, body) = self
+            .send_azure_request(sess, AzReq::new(Method::DELETE, &f_path, &empty), cancel)
+            .await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        let (d_status, _, d_body) = self
+            .send_azure_request(
+                sess,
+                AzReq::new(Method::DELETE, &f_path, &empty).query(&[("restype", "directory")]),
+                cancel,
+            )
+            .await?;
+        if d_status.is_success() {
+            return Ok(());
+        }
+        Err(map_azure_error(
+            status,
+            if body.is_empty() { &d_body } else { &body },
+        ))
+    }
+
+    async fn upload_file_share_known_len(
+        &self,
+        sess: &AzureSession,
+        target: (&str, &str, u64),
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let (f_path, content_type, total_len) = target;
+        let len_str = total_len.to_string();
+        let empty = Bytes::new();
+        let (status, _, resp_body) = self
+            .send_azure_request(
+                sess,
+                AzReq::new(Method::PUT, f_path, &empty).x_ms(&[
+                    ("x-ms-type", "file"),
+                    ("x-ms-content-length", &len_str),
+                    ("x-ms-content-type", content_type),
+                ]),
+                cancel,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(map_azure_error(status, &resp_body));
+        }
+
+        let mut offset = 0u64;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled(
+                    "Azure File Share upload_stream cancelled",
+                ));
+            }
+            let chunk = read_chunk_or_eof(source, self.block_size, cancel).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let next_offset = offset.saturating_add(chunk.len() as u64);
+            if next_offset > total_len {
+                return Err(RusmitError::configuration_invalid(format!(
+                    "Azure File Share stream exceeded declared total_size {total_len}"
+                )));
+            }
+            let range_hdr = format!("bytes={offset}-{}", next_offset - 1);
+            let chunk_bytes = Bytes::from(chunk);
+            let (r_status, _, r_body) = self
+                .send_azure_request(
+                    sess,
+                    AzReq::new(Method::PUT, f_path, &chunk_bytes)
+                        .query(&[("comp", "range")])
+                        .x_ms(&[("x-ms-write", "update"), ("x-ms-range", &range_hdr)]),
+                    cancel,
+                )
+                .await?;
+            if !r_status.is_success() {
+                return Err(map_azure_error(r_status, &r_body));
+            }
+            offset = next_offset;
+            if let Some(cb) = progress {
+                cb(ProgressSnapshot {
+                    bytes_transferred: offset,
+                    total_bytes: Some(total_len),
+                    items_completed: 0,
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+        }
+        if offset != total_len {
+            return Err(RusmitError::network_io(format!(
+                "Azure File Share stream ended at {offset} bytes before declared total_size {total_len}"
+            )));
+        }
+        Ok(offset)
+    }
+
+    async fn upload_file_share_stream(
+        &self,
+        sess: &AzureSession,
+        target: (&str, &str, &str),
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let (container, key, content_type) = target;
+        let uploaded = if let Some(total_len) = req.total_size {
+            let f_path = format!("/{container}/{key}");
+            self.upload_file_share_known_len(
+                sess,
+                (&f_path, content_type, total_len),
+                req,
+                source,
+                progress,
+                cancel,
+            )
+            .await?
+        } else {
+            let mut all = Vec::new();
+            let mut scratch = [0u8; 64 * 1024];
+            loop {
+                let n = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(RusmitError::cancelled("Azure File Share upload_stream cancelled")),
+                    r = source.read(&mut scratch) => r?,
+                };
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&scratch[..n]);
+            }
+            self.upload_file_share_from_slice(sess, container, key, &all, content_type, cancel)
+                .await?
+        };
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: uploaded,
+                total_bytes: Some(uploaded),
+                items_completed: 1,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+        Ok(uploaded)
+    }
+
+    async fn stream_block_blob_parts(
+        &self,
+        sess_and_target: (&AzureSession, &str, &str),
+        initial: (Vec<u8>, Vec<u8>),
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let (sess, b_path, content_type) = sess_and_target;
+        let mut block_ids = Vec::new();
+        let mut total_uploaded = 0u64;
+        let mut block_idx = 0usize;
+        let mut current = initial.0;
+        let mut next_opt = Some(initial.1);
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("Azure upload_stream cancelled"));
+            }
+            let chunk_len = current.len() as u64;
+            let block_id = self
+                .put_block(sess, b_path, block_idx, Bytes::from(current), cancel)
+                .await?;
+            block_ids.push(block_id);
+            total_uploaded += chunk_len;
+            if let Some(cb) = progress {
+                cb(ProgressSnapshot {
+                    bytes_transferred: total_uploaded,
+                    total_bytes: req.total_size,
+                    items_completed: 0,
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+            block_idx += 1;
+            if let Some(n) = next_opt.take() {
+                current = n;
+            } else {
+                let buf = read_chunk_or_eof(source, self.block_size, cancel).await?;
+                if buf.is_empty() {
+                    break;
+                }
+                current = buf;
+            }
+        }
+
+        self.put_block_list(sess, b_path, &block_ids, content_type, cancel)
+            .await?;
+        if let Some(cb) = progress {
+            cb(ProgressSnapshot {
+                bytes_transferred: total_uploaded,
+                total_bytes: Some(total_uploaded),
+                items_completed: 1,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+        Ok(total_uploaded)
     }
 }
 
@@ -699,16 +1114,12 @@ impl RemoteConnection for AzureConnection {
             pwd: creds.initial_path.clone().unwrap_or_else(VfsPath::root),
         };
 
+        let empty = Bytes::new();
         let (status, _, body) = self
             .send_azure_request(
                 &sess,
-                Method::GET,
-                "/",
-                &[("comp", "list"), ("maxresults", "1")],
-                &[],
-                None,
-                None,
-                Bytes::new(),
+                AzReq::new(Method::GET, "/", &empty)
+                    .query(&[("comp", "list"), ("maxresults", "1")]),
                 cancel,
             )
             .await?;
@@ -777,17 +1188,12 @@ impl RemoteConnection for AzureConnection {
                 Ok(nodes)
             }
             AzureStorageMode::FileShares => {
+                let empty = Bytes::new();
                 if path.is_root() {
                     let (status, _, body) = self
                         .send_azure_request(
                             &sess,
-                            Method::GET,
-                            "/",
-                            &[("comp", "list")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
+                            AzReq::new(Method::GET, "/", &empty).query(&[("comp", "list")]),
                             cancel,
                         )
                         .await?;
@@ -806,13 +1212,8 @@ impl RemoteConnection for AzureConnection {
                 let (status, _, body) = self
                     .send_azure_request(
                         &sess,
-                        Method::GET,
-                        &req_path,
-                        &[("restype", "directory"), ("comp", "list")],
-                        &[],
-                        None,
-                        None,
-                        Bytes::new(),
+                        AzReq::new(Method::GET, &req_path, &empty)
+                            .query(&[("restype", "directory"), ("comp", "list")]),
                         cancel,
                     )
                     .await?;
@@ -834,158 +1235,14 @@ impl RemoteConnection for AzureConnection {
 
         let (container, key_opt) = split_azure_path(path)?;
         match self.mode {
-            AzureStorageMode::Blob => match key_opt {
-                None => {
-                    let c_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::GET,
-                            &c_path,
-                            &[("restype", "container")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(VfsNode::new(&container, path.clone(), NodeKind::Folder, 0))
-                }
-                Some(key) => {
-                    let b_path = format!("/{container}/{key}");
-                    let (status, headers, _) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::HEAD,
-                            &b_path,
-                            &[],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if status.is_success() {
-                        let size = headers
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(0);
-                        let mut node = VfsNode::new(
-                            path.file_name().unwrap_or(&key),
-                            path.clone(),
-                            NodeKind::File,
-                            size,
-                        );
-                        if let Some(lm) = headers
-                            .get("last-modified")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(parse_http_datetime)
-                        {
-                            node.modified_at = Some(lm);
-                        }
-                        if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
-                            node.extended_attributes
-                                .insert("etag".to_string(), etag.trim_matches('"').to_string());
-                        }
-                        return Ok(node);
-                    }
-
-                    let prefix = format!("{}/", key.trim_matches('/'));
-                    let (nodes, _) = self
-                        .list_blobs(&sess, &container, &prefix, Some("/"), path, cancel)
-                        .await?;
-                    if !nodes.is_empty() {
-                        return Ok(VfsNode::new(
-                            path.file_name().unwrap_or(&key),
-                            path.clone(),
-                            NodeKind::Folder,
-                            0,
-                        ));
-                    }
-                    Err(RusmitError::not_found(format!(
-                        "Azure blob '{path}' not found"
-                    )))
-                }
-            },
-            AzureStorageMode::FileShares => match key_opt {
-                None => {
-                    let s_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::HEAD,
-                            &s_path,
-                            &[("restype", "share")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(VfsNode::new(&container, path.clone(), NodeKind::Folder, 0))
-                }
-                Some(key) => {
-                    let f_path = format!("/{container}/{key}");
-                    let (status, headers, _) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::HEAD,
-                            &f_path,
-                            &[],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if status.is_success() {
-                        let size = headers
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(0);
-                        return Ok(VfsNode::new(
-                            path.file_name().unwrap_or(&key),
-                            path.clone(),
-                            NodeKind::File,
-                            size,
-                        ));
-                    }
-                    let (d_status, _, d_body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::HEAD,
-                            &f_path,
-                            &[("restype", "directory")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if d_status.is_success() {
-                        return Ok(VfsNode::new(
-                            path.file_name().unwrap_or(&key),
-                            path.clone(),
-                            NodeKind::Folder,
-                            0,
-                        ));
-                    }
-                    Err(map_azure_error(d_status, &d_body))
-                }
-            },
+            AzureStorageMode::Blob => {
+                self.stat_blob_mode(&sess, &container, key_opt, path, cancel)
+                    .await
+            }
+            AzureStorageMode::FileShares => {
+                self.stat_file_share_mode(&sess, &container, key_opt, path, cancel)
+                    .await
+            }
         }
     }
 
@@ -997,86 +1254,65 @@ impl RemoteConnection for AzureConnection {
     ) -> RusmitResult<()> {
         let sess = self.require_session().await?;
         let (container, key_opt) = split_azure_path(path)?;
-        match self.mode {
-            AzureStorageMode::Blob => match key_opt {
-                None => {
-                    AzureShareParser::validate_container_name(&container)?;
-                    let c_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::PUT,
-                            &c_path,
-                            &[("restype", "container")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(())
-                }
-                Some(key) => {
-                    let marker = format!("{}/.keep", key.trim_matches('/'));
-                    self.put_block_blob_small(
+        let empty = Bytes::new();
+        match (self.mode, key_opt) {
+            (AzureStorageMode::Blob, None) => {
+                AzureShareParser::validate_container_name(&container)?;
+                let c_path = format!("/{container}");
+                let (status, _, body) = self
+                    .send_azure_request(
                         &sess,
-                        &container,
-                        &marker,
-                        Bytes::new(),
-                        "application/octet-stream",
+                        AzReq::new(Method::PUT, &c_path, &empty).query(&[("restype", "container")]),
                         cancel,
                     )
                     .await?;
-                    Ok(())
+                if !status.is_success() {
+                    return Err(map_azure_error(status, &body));
                 }
-            },
-            AzureStorageMode::FileShares => match key_opt {
-                None => {
-                    AzureShareParser::validate_container_name(&container)?;
-                    let s_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::PUT,
-                            &s_path,
-                            &[("restype", "share")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(())
+                Ok(())
+            }
+            (AzureStorageMode::Blob, Some(key)) => {
+                let marker = format!("{}/.keep", key.trim_matches('/'));
+                self.put_block_blob_small(
+                    &sess,
+                    &container,
+                    &marker,
+                    Bytes::new(),
+                    "application/octet-stream",
+                    cancel,
+                )
+                .await?;
+                Ok(())
+            }
+            (AzureStorageMode::FileShares, None) => {
+                AzureShareParser::validate_container_name(&container)?;
+                let s_path = format!("/{container}");
+                let (status, _, body) = self
+                    .send_azure_request(
+                        &sess,
+                        AzReq::new(Method::PUT, &s_path, &empty).query(&[("restype", "share")]),
+                        cancel,
+                    )
+                    .await?;
+                if !status.is_success() {
+                    return Err(map_azure_error(status, &body));
                 }
-                Some(key) => {
-                    let d_path = format!("/{container}/{key}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::PUT,
-                            &d_path,
-                            &[("restype", "directory")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(())
+                Ok(())
+            }
+            (AzureStorageMode::FileShares, Some(key)) => {
+                let d_path = format!("/{container}/{key}");
+                let (status, _, body) = self
+                    .send_azure_request(
+                        &sess,
+                        AzReq::new(Method::PUT, &d_path, &empty).query(&[("restype", "directory")]),
+                        cancel,
+                    )
+                    .await?;
+                if !status.is_success() {
+                    return Err(map_azure_error(status, &body));
                 }
-            },
+                Ok(())
+            }
         }
     }
 
@@ -1154,140 +1390,14 @@ impl RemoteConnection for AzureConnection {
         let sess = self.require_session().await?;
         let (container, key_opt) = split_azure_path(path)?;
         match self.mode {
-            AzureStorageMode::Blob => match key_opt {
-                None => {
-                    let c_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::DELETE,
-                            &c_path,
-                            &[("restype", "container")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(())
-                }
-                Some(key) => {
-                    let b_path = format!("/{container}/{key}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::DELETE,
-                            &b_path,
-                            &[],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if status.is_success() {
-                        return Ok(());
-                    }
-                    if status != StatusCode::NOT_FOUND {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    let prefix = format!("{}/", key.trim_matches('/'));
-                    let (_, raw_names) = self
-                        .list_blobs(&sess, &container, &prefix, None, path, cancel)
-                        .await?;
-                    if raw_names.is_empty() {
-                        return Err(RusmitError::not_found(format!(
-                            "Azure blob or prefix '{path}' not found"
-                        )));
-                    }
-                    for name in raw_names {
-                        let item_path = format!("/{container}/{name}");
-                        let (ds, _, db) = self
-                            .send_azure_request(
-                                &sess,
-                                Method::DELETE,
-                                &item_path,
-                                &[],
-                                &[],
-                                None,
-                                None,
-                                Bytes::new(),
-                                cancel,
-                            )
-                            .await?;
-                        if !ds.is_success() && ds != StatusCode::NOT_FOUND {
-                            return Err(map_azure_error(ds, &db));
-                        }
-                    }
-                    Ok(())
-                }
-            },
-            AzureStorageMode::FileShares => match key_opt {
-                None => {
-                    let s_path = format!("/{container}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::DELETE,
-                            &s_path,
-                            &[("restype", "share")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if !status.is_success() {
-                        return Err(map_azure_error(status, &body));
-                    }
-                    Ok(())
-                }
-                Some(key) => {
-                    let f_path = format!("/{container}/{key}");
-                    let (status, _, body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::DELETE,
-                            &f_path,
-                            &[],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if status.is_success() {
-                        return Ok(());
-                    }
-                    let (d_status, _, d_body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::DELETE,
-                            &f_path,
-                            &[("restype", "directory")],
-                            &[],
-                            None,
-                            None,
-                            Bytes::new(),
-                            cancel,
-                        )
-                        .await?;
-                    if d_status.is_success() {
-                        return Ok(());
-                    }
-                    Err(map_azure_error(
-                        status,
-                        if body.is_empty() { &d_body } else { &body },
-                    ))
-                }
-            },
+            AzureStorageMode::Blob => {
+                self.delete_blob_mode(&sess, &container, key_opt, path, cancel)
+                    .await
+            }
+            AzureStorageMode::FileShares => {
+                self.delete_file_share_mode(&sess, &container, key_opt, cancel)
+                    .await
+            }
         }
     }
 
@@ -1336,16 +1446,11 @@ impl RemoteConnection for AzureConnection {
             Self::build_request_url_and_resource(&sess, &format!("/{src_container}/{src_key}"));
         let dst_rel = format!("/{dst_container}/{dst_key}");
 
+        let empty = Bytes::new();
         let (status, headers, body) = self
             .send_azure_request(
                 &sess,
-                Method::PUT,
-                &dst_rel,
-                &[],
-                &[("x-ms-copy-source", &src_url)],
-                None,
-                None,
-                Bytes::new(),
+                AzReq::new(Method::PUT, &dst_rel, &empty).x_ms(&[("x-ms-copy-source", &src_url)]),
                 cancel,
             )
             .await?;
@@ -1366,17 +1471,7 @@ impl RemoteConnection for AzureConnection {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
             }
             let (hs, h_hdrs, h_body) = self
-                .send_azure_request(
-                    &sess,
-                    Method::HEAD,
-                    &dst_rel,
-                    &[],
-                    &[],
-                    None,
-                    None,
-                    Bytes::new(),
-                    cancel,
-                )
+                .send_azure_request(&sess, AzReq::new(Method::HEAD, &dst_rel, &empty), cancel)
                 .await?;
             if !hs.is_success() {
                 return Err(map_azure_error(hs, &h_body));
@@ -1444,16 +1539,12 @@ impl RemoteConnection for AzureConnection {
 
     async fn keep_alive(&self, cancel: &CancellationToken) -> RusmitResult<()> {
         let sess = self.require_session().await?;
+        let empty = Bytes::new();
         let (status, _, body) = self
             .send_azure_request(
                 &sess,
-                Method::GET,
-                "/",
-                &[("comp", "list"), ("maxresults", "1")],
-                &[],
-                None,
-                None,
-                Bytes::new(),
+                AzReq::new(Method::GET, "/", &empty)
+                    .query(&[("comp", "list"), ("maxresults", "1")]),
                 cancel,
             )
             .await?;
@@ -1483,22 +1574,13 @@ impl StreamingRemoteConnection for AzureConnection {
             RusmitError::invalid_path("cannot download Azure container/share root")
         })?;
         let path = format!("/{container}/{key}");
-        let range_hdr = if req.byte_offset > 0 {
-            Some(format!("bytes={}-", req.byte_offset))
-        } else {
-            None
-        };
+        let range_hdr = (req.byte_offset > 0).then(|| format!("bytes={}-", req.byte_offset));
+        let empty = Bytes::new();
 
         let mut resp = self
             .send_azure_request_raw(
                 &sess,
-                Method::GET,
-                &path,
-                &[],
-                &[],
-                None,
-                range_hdr.as_deref(),
-                Bytes::new(),
+                AzReq::new(Method::GET, &path, &empty).range_opt(range_hdr.as_deref()),
                 cancel,
             )
             .await?;
@@ -1575,147 +1657,25 @@ impl StreamingRemoteConnection for AzureConnection {
         let content_type = MimeTypeRegistry::mime_for_path(Path::new(&key));
 
         if self.mode == AzureStorageMode::FileShares {
-            let uploaded = if let Some(total_len) = req.total_size {
-                let f_path = format!("/{container}/{key}");
-                let len_str = total_len.to_string();
-                let (status, _, resp_body) = self
-                    .send_azure_request(
-                        &sess,
-                        Method::PUT,
-                        &f_path,
-                        &[],
-                        &[
-                            ("x-ms-type", "file"),
-                            ("x-ms-content-length", &len_str),
-                            ("x-ms-content-type", content_type),
-                        ],
-                        None,
-                        None,
-                        Bytes::new(),
-                        cancel,
-                    )
-                    .await?;
-                if !status.is_success() {
-                    return Err(map_azure_error(status, &resp_body));
-                }
-
-                let mut offset = 0u64;
-                loop {
-                    if cancel.is_cancelled() {
-                        return Err(RusmitError::cancelled(
-                            "Azure File Share upload_stream cancelled",
-                        ));
-                    }
-                    let chunk = read_chunk_or_eof(source, self.block_size, cancel).await?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    let chunk_len = chunk.len() as u64;
-                    let next_offset = offset.saturating_add(chunk_len);
-                    if next_offset > total_len {
-                        return Err(RusmitError::configuration_invalid(format!(
-                            "Azure File Share stream exceeded declared total_size {total_len}"
-                        )));
-                    }
-                    let range_hdr = format!("bytes={offset}-{}", next_offset - 1);
-                    let (r_status, _, r_body) = self
-                        .send_azure_request(
-                            &sess,
-                            Method::PUT,
-                            &f_path,
-                            &[("comp", "range")],
-                            &[("x-ms-write", "update"), ("x-ms-range", &range_hdr)],
-                            None,
-                            None,
-                            Bytes::from(chunk),
-                            cancel,
-                        )
-                        .await?;
-                    if !r_status.is_success() {
-                        return Err(map_azure_error(r_status, &r_body));
-                    }
-                    offset = next_offset;
-                    if let Some(cb) = progress {
-                        cb(ProgressSnapshot {
-                            bytes_transferred: offset,
-                            total_bytes: Some(total_len),
-                            items_completed: 0,
-                            total_items: Some(1),
-                            bytes_per_second: 0,
-                            current_item: Some(req.remote_path.as_str().to_string()),
-                        });
-                    }
-                }
-                if offset != total_len {
-                    return Err(RusmitError::network_io(format!(
-                        "Azure File Share stream ended at {offset} bytes before declared total_size {total_len}"
-                    )));
-                }
-                offset
-            } else {
-                let mut all = Vec::new();
-                let mut scratch = [0u8; 64 * 1024];
-                loop {
-                    let n = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(RusmitError::cancelled("Azure File Share upload_stream cancelled")),
-                        r = source.read(&mut scratch) => r?,
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    all.extend_from_slice(&scratch[..n]);
-                }
-                self.upload_file_share_from_slice(
+            return self
+                .upload_file_share_stream(
                     &sess,
-                    &container,
-                    &key,
-                    &all,
-                    content_type,
+                    (&container, &key, content_type),
+                    req,
+                    source,
+                    progress,
                     cancel,
                 )
-                .await?
-            };
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            return Ok(uploaded);
+                .await;
         }
 
         let first = read_chunk_or_eof(source, self.block_size, cancel).await?;
-        if first.len() < self.block_size {
-            let uploaded = self
-                .put_block_blob_small(
-                    &sess,
-                    &container,
-                    &key,
-                    Bytes::from(first),
-                    content_type,
-                    cancel,
-                )
-                .await?;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            return Ok(uploaded);
-        }
-
-        let second = read_chunk_or_eof(source, self.block_size, cancel).await?;
-        if second.is_empty() {
+        let second = if first.len() < self.block_size {
+            Vec::new()
+        } else {
+            read_chunk_or_eof(source, self.block_size, cancel).await?
+        };
+        if first.len() < self.block_size || second.is_empty() {
             let uploaded = self
                 .put_block_blob_small(
                     &sess,
@@ -1740,57 +1700,15 @@ impl StreamingRemoteConnection for AzureConnection {
         }
 
         let b_path = format!("/{container}/{key}");
-        let mut block_ids = Vec::new();
-        let mut total_uploaded = 0u64;
-        let mut block_idx = 0usize;
-        let mut current = first;
-        let mut next_opt = Some(second);
-
-        loop {
-            if cancel.is_cancelled() {
-                return Err(RusmitError::cancelled("Azure upload_stream cancelled"));
-            }
-            let chunk_len = current.len() as u64;
-            let block_id = self
-                .put_block(&sess, &b_path, block_idx, Bytes::from(current), cancel)
-                .await?;
-            block_ids.push(block_id);
-            total_uploaded += chunk_len;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: total_uploaded,
-                    total_bytes: req.total_size,
-                    items_completed: 0,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            block_idx += 1;
-            if let Some(n) = next_opt.take() {
-                current = n;
-            } else {
-                let buf = read_chunk_or_eof(source, self.block_size, cancel).await?;
-                if buf.is_empty() {
-                    break;
-                }
-                current = buf;
-            }
-        }
-
-        self.put_block_list(&sess, &b_path, &block_ids, content_type, cancel)
-            .await?;
-        if let Some(cb) = progress {
-            cb(ProgressSnapshot {
-                bytes_transferred: total_uploaded,
-                total_bytes: Some(total_uploaded),
-                items_completed: 1,
-                total_items: Some(1),
-                bytes_per_second: 0,
-                current_item: Some(req.remote_path.as_str().to_string()),
-            });
-        }
-        Ok(total_uploaded)
+        self.stream_block_blob_parts(
+            (&sess, &b_path, content_type),
+            (first, second),
+            req,
+            source,
+            progress,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -2243,6 +2161,36 @@ struct ParsedListBlobs {
     next_marker: Option<String>,
 }
 
+fn apply_blob_xml_text(
+    tag: &str,
+    val: String,
+    in_blob: bool,
+    in_prefix: bool,
+    current_blob: &mut ParsedAzureBlob,
+    out: &mut ParsedListBlobs,
+) -> RusmitResult<()> {
+    if in_blob {
+        match tag {
+            "Name" if current_blob.name.is_empty() => current_blob.name = val,
+            "Content-Length" => {
+                current_blob.content_length = val.parse::<u64>().map_err(|_| {
+                    RusmitError::malformed_response(format!(
+                        "invalid Azure blob Content-Length '{val}'"
+                    ))
+                })?;
+            }
+            "Last-Modified" => current_blob.last_modified = parse_http_datetime(&val),
+            "Etag" => current_blob.etag = Some(val.trim_matches('"').to_string()),
+            _ => {}
+        }
+    } else if in_prefix && tag == "Name" {
+        out.prefixes.push(val);
+    } else if tag == "NextMarker" {
+        out.next_marker = Some(val);
+    }
+    Ok(())
+}
+
 fn parse_list_blobs_xml(body: &[u8]) -> RusmitResult<ParsedListBlobs> {
     let text = std::str::from_utf8(body).map_err(|_| {
         RusmitError::malformed_response("Azure ListBlobs response is not valid UTF-8")
@@ -2272,48 +2220,30 @@ fn parse_list_blobs_xml(body: &[u8]) -> RusmitResult<ParsedListBlobs> {
                 }
             }
             Ok(Event::Text(t)) => {
-                let val = t.unescape().map_err(|e| {
-                    RusmitError::malformed_response(format!("Azure XML unescape: {e}"))
-                })?;
-                if in_blob {
-                    match current_tag.as_str() {
-                        "Name" if current_blob.name.is_empty() => {
-                            current_blob.name = val.into_owned();
-                        }
-                        "Content-Length" => {
-                            current_blob.content_length = val.parse::<u64>().map_err(|_| {
-                                RusmitError::malformed_response(format!(
-                                    "invalid Azure blob Content-Length '{val}'"
-                                ))
-                            })?;
-                        }
-                        "Last-Modified" => {
-                            current_blob.last_modified = parse_http_datetime(&val);
-                        }
-                        "Etag" => {
-                            current_blob.etag = Some(val.trim_matches('"').to_string());
-                        }
-                        _ => {}
-                    }
-                } else if in_prefix {
-                    if current_tag == "Name" {
-                        out.prefixes.push(val.into_owned());
-                    }
-                } else if current_tag == "NextMarker" {
-                    out.next_marker = Some(val.into_owned());
-                }
+                let val = t
+                    .unescape()
+                    .map_err(|e| {
+                        RusmitError::malformed_response(format!("Azure XML unescape: {e}"))
+                    })?
+                    .into_owned();
+                apply_blob_xml_text(
+                    &current_tag,
+                    val,
+                    in_blob,
+                    in_prefix,
+                    &mut current_blob,
+                    &mut out,
+                )?;
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                match local.as_str() {
-                    "Blob" if in_blob => {
-                        in_blob = false;
-                        if !current_blob.name.is_empty() {
-                            out.blobs.push(std::mem::take(&mut current_blob));
-                        }
+                if local == "Blob" && in_blob {
+                    in_blob = false;
+                    if !current_blob.name.is_empty() {
+                        out.blobs.push(std::mem::take(&mut current_blob));
                     }
-                    "BlobPrefix" => in_prefix = false,
-                    _ => {}
+                } else if local == "BlobPrefix" {
+                    in_prefix = false;
                 }
                 current_tag.clear();
             }
@@ -2370,21 +2300,43 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn shared_key_canonical_headers_sorted() {
+    fn constructors_modes_block_sizes_and_shared_key_signing_matrix() {
+        let blob_conn = AzureConnection::default();
+        assert_eq!(blob_conn.mode(), AzureStorageMode::Blob);
+        assert_eq!(blob_conn.protocol(), ProtocolKind::Azure);
+        assert!(blob_conn.as_streaming().is_some());
+
+        let share_conn = AzureConnection::new_file_shares()
+            .with_options(ConnectionOptions {
+                insecure_testbed: true,
+                ..ConnectionOptions::default()
+            })
+            .with_transcript(TranscriptSink::new("az-ut", 16))
+            .with_block_size(64 * 1024)
+            .expect("valid block size");
+        assert_eq!(share_conn.mode(), AzureStorageMode::FileShares);
+        assert!(share_conn.transcript().is_some());
+
+        for bad_size in [0usize, 100 * 1024 * 1024 + 1] {
+            assert_eq!(
+                AzureConnection::new()
+                    .with_block_size(bad_size)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
+
         let hdrs = [
             ("X-Ms-Version", "2021-08-06"),
             ("Content-Type", "text/plain"),
             ("x-ms-date", "Fri, 05 Dec 2026 00:00:00 GMT"),
         ];
-        let canonical = AzureConnection::canonicalize_x_ms_headers(&hdrs);
         assert_eq!(
-            canonical,
+            AzureConnection::canonicalize_x_ms_headers(&hdrs),
             "x-ms-date:Fri, 05 Dec 2026 00:00:00 GMT\nx-ms-version:2021-08-06"
         );
-    }
 
-    #[test]
-    fn shared_key_string_to_sign_without_x_ms_headers_has_12_newlines() {
         let sts = AzureConnection::build_string_to_sign(
             "devstoreaccount1",
             "GET",
@@ -2395,30 +2347,31 @@ mod tests {
             None,
             None,
         );
-        let before_resource = sts
-            .split("/devstoreaccount1/devstoreaccount1/")
-            .next()
-            .expect("canonical resource present");
-        assert_eq!(
-            before_resource.matches('\n').count(),
-            12,
-            "SharedKey StringToSign with empty x-ms-* headers must have exactly 12 newlines before CanonicalizedResource, got: {sts:?}"
-        );
         assert_eq!(
             sts,
             "GET\n\n\n\n\n\n\n\n\n\n\n\n/devstoreaccount1/devstoreaccount1/\ncomp:list"
         );
 
-        let key = BASE64
-            .decode("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
-            .expect("valid key");
+        let sts_put = AzureConnection::build_string_to_sign(
+            "acct1",
+            "put",
+            "/c/file.txt",
+            &[("comp", "range"), ("timeout", "30")],
+            &hdrs,
+            Some(128),
+            Some("text/plain"),
+            Some("bytes=0-127"),
+        );
+        assert!(sts_put.starts_with("PUT\n\n\n128\n\ntext/plain\n\n\n\n\n\nbytes=0-127\n"));
+        assert!(sts_put.contains("/acct1/c/file.txt\ncomp:range\ntimeout:30"));
+
         let auth = AzureConnection::build_authorization_header(
             "devstoreaccount1",
-            &key,
+            b"0123456789abcdef0123456789abcdef",
             "GET",
             "/devstoreaccount1/",
             &[("comp", "list")],
-            &[],
+            &hdrs,
             None,
             None,
             None,
@@ -2427,44 +2380,182 @@ mod tests {
     }
 
     #[test]
-    fn azure_container_name_rules() {
+    fn endpoint_resolution_error_mapping_and_xml_parsers_matrix() {
+        let mut creds = ConnectionCredentials {
+            protocol: ProtocolKind::Azure,
+            host: String::new(),
+            port: 0,
+            username: "acct".to_string(),
+            password_or_token: None,
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::default(),
+        };
+        assert_eq!(
+            resolve_azure_endpoint(&creds, "acct", AzureStorageMode::Blob).unwrap(),
+            ("https://acct.blob.core.windows.net".to_string(), false)
+        );
+        assert_eq!(
+            resolve_azure_endpoint(&creds, "acct", AzureStorageMode::FileShares).unwrap(),
+            ("https://acct.file.core.windows.net".to_string(), false)
+        );
+
+        creds.host = "http://127.0.0.1".to_string();
+        creds.port = 10000;
+        assert_eq!(
+            resolve_azure_endpoint(&creds, "acct", AzureStorageMode::Blob).unwrap(),
+            ("http://127.0.0.1:10000".to_string(), true)
+        );
+        creds.host = "127.0.0.1".to_string();
+        creds.trust_policy = TlsTrustPolicy::InsecureTestbedOnly;
+        assert_eq!(
+            resolve_azure_endpoint(&creds, "acct", AzureStorageMode::FileShares).unwrap(),
+            ("http://127.0.0.1:10000".to_string(), true)
+        );
+
+        for (status, code, msg, expected) in [
+            (
+                StatusCode::FORBIDDEN,
+                "AuthenticationFailed",
+                "bad sig",
+                ErrorKind::AuthenticationFailed,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "AuthorizationFailure",
+                "failed to authenticate",
+                ErrorKind::AuthenticationFailed,
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "AuthorizationFailure",
+                "not permitted",
+                ErrorKind::PermissionDenied,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "BlobNotFound",
+                "missing",
+                ErrorKind::NotFound,
+            ),
+            (
+                StatusCode::CONFLICT,
+                "ContainerAlreadyExists",
+                "exists",
+                ErrorKind::AlreadyExists,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "InvalidXmlDocument",
+                "bad xml",
+                ErrorKind::MalformedResponse,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServerBusy",
+                "busy",
+                ErrorKind::RateLimited {
+                    retry_after_ms: None,
+                },
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Unknown",
+                "",
+                ErrorKind::NetworkIo,
+            ),
+        ] {
+            let xml = format!("<Error><Code>{code}</Code><Message>{msg}</Message></Error>");
+            let err = map_azure_error(status, xml.as_bytes());
+            assert_eq!(err.kind, expected);
+            assert_eq!(err.protocol_code.as_deref(), Some(code));
+        }
+
         assert!(AzureShareParser::validate_container_name("smoke-container-1").is_ok());
-        let err = AzureShareParser::validate_container_name("Invalid_Name")
-            .expect_err("uppercase/underscore rejected");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        for bad in ["ab", "-lead", "trail-", "double--dash", "Invalid_Name"] {
+            assert_eq!(
+                AzureShareParser::validate_container_name(bad)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
+
+        let containers_xml = br#"<EnumerationResults><Containers><Container><Name>alpha</Name><Properties><Last-Modified>Fri, 05 Dec 2026 00:00:00 GMT</Last-Modified></Properties></Container></Containers><NextMarker>m2</NextMarker></EnumerationResults>"#;
+        let (containers, marker) = parse_blob_containers_xml(containers_xml).expect("containers");
+        assert_eq!(containers.len(), 1);
+        assert_eq!(marker.as_deref(), Some("m2"));
+
+        let blobs_xml = br#"<EnumerationResults><Blobs><BlobPrefix><Name>docs/</Name></BlobPrefix><Blob><Name>a.txt</Name><Properties><Content-Length>9</Content-Length><Etag>"e1"</Etag></Properties></Blob></Blobs><NextMarker>n1</NextMarker></EnumerationResults>"#;
+        let blobs = parse_list_blobs_xml(blobs_xml).expect("blobs");
+        assert_eq!(blobs.prefixes, vec!["docs/"]);
+        assert_eq!(blobs.blobs[0].content_length, 9);
+        assert_eq!(blobs.next_marker.as_deref(), Some("n1"));
+
+        let shares_xml = br#"<EnumerationResults><Shares><Share><Name>team-share</Name></Share></Shares></EnumerationResults>"#;
+        let shares = AzureShareParser::parse_shares_list_xml(shares_xml).expect("shares");
+        assert_eq!(shares[0].name, "team-share");
+
+        let dir_xml = br#"<EnumerationResults><Entries><Directory><Name>docs</Name></Directory><File><Name>notes.txt</Name><Properties><Content-Length>42</Content-Length></Properties></File></Entries></EnumerationResults>"#;
+        let entries = AzureShareParser::parse_directory_list_xml(
+            dir_xml,
+            &VfsPath::parse("/team-share").unwrap(),
+        )
+        .expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].size_bytes, 42);
+        assert_eq!(
+            AzureShareParser::parse_shares_list_xml(b"<EnumerationResults><Broken")
+                .unwrap_err()
+                .kind,
+            ErrorKind::MalformedResponse
+        );
     }
 
-    #[test]
-    fn azure_share_xml_parses_and_rejects_malformed() {
-        let shares_xml = br#"<?xml version="1.0" encoding="utf-8"?>
-<EnumerationResults ServiceEndpoint="http://127.0.0.1/">
-  <Shares>
-    <Share><Name>team-share</Name></Share>
-  </Shares>
-</EnumerationResults>"#;
-        let shares = AzureShareParser::parse_shares_list_xml(shares_xml).expect("shares");
-        assert_eq!(shares.len(), 1);
-        assert_eq!(shares[0].name, "team-share");
-        assert_eq!(shares[0].kind, NodeKind::Folder);
-
-        let dir_xml = br#"<?xml version="1.0" encoding="utf-8"?>
-<EnumerationResults>
-  <Entries>
-    <Directory><Name>docs</Name></Directory>
-    <File><Name>notes.txt</Name><Properties><Content-Length>42</Content-Length></Properties></File>
-  </Entries>
-</EnumerationResults>"#;
-        let base = VfsPath::parse("/team-share").unwrap();
-        let entries = AzureShareParser::parse_directory_list_xml(dir_xml, &base).expect("entries");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].kind, NodeKind::Folder);
-        assert_eq!(entries[1].kind, NodeKind::File);
-        assert_eq!(entries[1].size_bytes, 42);
-
-        let mal = AzureShareParser::parse_shares_list_xml(b"<EnumerationResults><Broken");
+    #[tokio::test]
+    async fn disconnected_and_unsupported_operation_guards() {
+        let conn = AzureConnection::new();
+        let cancel = CancellationToken::new();
+        let root = VfsPath::root();
+        let perms = FilePermissions {
+            mode: Some(0o644),
+            ..FilePermissions::default()
+        };
         assert_eq!(
-            mal.expect_err("malformed").kind,
-            ErrorKind::MalformedResponse
+            conn.pwd(&cancel).await.unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            conn.change_attributes(&root, &perms, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.resolve_symlink(&root, &cancel).await.unwrap_err().kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.create_symlink(&root, &root, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.raw_command("NOOP", &cancel).await.unwrap_err().kind,
+            ErrorKind::UnsupportedOperation
+        );
+        let pub_url = conn
+            .public_url(
+                "https://acct.blob.core.windows.net",
+                &VfsPath::parse("/c/my file.txt").unwrap(),
+            )
+            .await
+            .expect("public url");
+        assert_eq!(
+            pub_url,
+            "https://acct.blob.core.windows.net/c/my%20file.txt"
         );
     }
 }

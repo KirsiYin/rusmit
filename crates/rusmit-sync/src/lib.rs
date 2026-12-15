@@ -13,3 +13,10 @@ pub use vault::{
     MIN_ARGON2_T_COST, MIN_KDF_ROUNDS, S3VaultOptions, SyncVaultBackend, SyncVaultKey, VaultCursor,
     derive_master_key,
 };
+
+pub(crate) fn random_hex_16() -> String {
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}

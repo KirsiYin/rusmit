@@ -1,4 +1,4 @@
-use crate::pool::{ConnectionPool, EndpointKey};
+use crate::pool::{ConnectionPool, EndpointKey, PooledConnection};
 use crate::throttle::{SharedBandwidthThrottle, TransferDirection};
 use rusmit_core::{
     CancellationToken, ErrorKind, ProgressSnapshot, RusmitError, RusmitResult, SkipDecision,
@@ -7,7 +7,7 @@ use rusmit_core::{
 use rusmit_protocols::FtpConnection;
 use rusmit_protocols::connection::{
     ConnectionCredentials, ConnectionFactory, ConnectionOptions, DefaultStreamingAdapter,
-    TransferRequest,
+    RemoteConnection, TransferRequest,
 };
 use rusmit_protocols::protocol::{ProtocolFamily, ProtocolKind};
 use rusmit_vfs::{
@@ -108,7 +108,7 @@ impl RuleSet {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "preserve public API enum")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferEndpoint {
     Local(PathBuf),
@@ -271,39 +271,39 @@ impl ActivityQueueController {
         let Ok(guard) = self.controls.lock() else {
             return Vec::new();
         };
-        let mut items: Vec<(usize, LiveJobProgress)> = guard
-            .values()
-            .map(|ctrl| {
-                let mut job = ctrl.job_meta.clone();
-                if let Ok(st) = ctrl.state.lock() {
-                    job.state = *st;
-                }
-                let raw_total = ctrl.total_bytes.load(Ordering::Relaxed);
-                let total_bytes = if raw_total == UNKNOWN_TOTAL_BYTES {
-                    None
-                } else {
-                    Some(raw_total)
-                };
-                let bytes_transferred = ctrl.bytes_done.load(Ordering::Relaxed);
-                let bytes_per_second = if job.state == JobState::Running {
-                    ctrl.bytes_per_sec.load(Ordering::Relaxed)
-                } else {
-                    0
-                };
-                (
-                    ctrl.order,
-                    LiveJobProgress {
-                        job,
-                        bytes_transferred,
-                        total_bytes,
-                        bytes_per_second,
-                    },
-                )
-            })
-            .collect();
+        let mut items: Vec<(usize, LiveJobProgress)> =
+            guard.values().map(snapshot_from_control).collect();
         items.sort_by_key(|(ord, _)| *ord);
         items.into_iter().map(|(_, p)| p).collect()
     }
+}
+
+fn snapshot_from_control(ctrl: &JobRuntimeControl) -> (usize, LiveJobProgress) {
+    let mut job = ctrl.job_meta.clone();
+    if let Ok(st) = ctrl.state.lock() {
+        job.state = *st;
+    }
+    let raw_total = ctrl.total_bytes.load(Ordering::Relaxed);
+    let total_bytes = if raw_total == UNKNOWN_TOTAL_BYTES {
+        None
+    } else {
+        Some(raw_total)
+    };
+    let bytes_transferred = ctrl.bytes_done.load(Ordering::Relaxed);
+    let bytes_per_second = if job.state == JobState::Running {
+        ctrl.bytes_per_sec.load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    (
+        ctrl.order,
+        LiveJobProgress {
+            job,
+            bytes_transferred,
+            total_bytes,
+            bytes_per_second,
+        },
+    )
 }
 
 pub struct ActivityQueue {
@@ -565,8 +565,32 @@ impl ActivityQueue {
     ) -> RusmitResult<QueueRunReport> {
         let predicate = self.rules.compile()?;
         let mut report = QueueRunReport::default();
+        let pending_indices = self.sorted_pending_indices();
+        let spawn_ctx = PendingSpawnCtx {
+            sem: Arc::new(Semaphore::new(self.max_concurrency)),
+            pool: pool.clone(),
+            factory: Arc::clone(factory),
+            queue_cancel: cancel.clone(),
+        };
+        let mut join_set: JoinSet<JobExecOutcome> = JoinSet::new();
 
-        // Collect queued jobs ordered by priority desc, then FIFO order asc.
+        for idx in pending_indices {
+            self.triage_or_spawn_job(idx, &predicate, &spawn_ctx, &mut report, &mut join_set);
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(outcome) => self.record_job_outcome(outcome, &mut report),
+                Err(join_err) => {
+                    report.failed += 1;
+                    tracing::error!(%join_err, "queue worker task failed");
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn sorted_pending_indices(&self) -> Vec<usize> {
         let mut pending_indices: Vec<usize> = self
             .jobs
             .iter()
@@ -574,7 +598,6 @@ impl ActivityQueue {
             .filter(|(_, j)| j.state == JobState::Queued)
             .map(|(idx, _)| idx)
             .collect();
-
         pending_indices.sort_by(|&a, &b| {
             let ra = &self.runtime[&self.jobs[a].id];
             let rb = &self.runtime[&self.jobs[b].id];
@@ -582,169 +605,156 @@ impl ActivityQueue {
                 .cmp(&ra.priority)
                 .then_with(|| ra.order.cmp(&rb.order))
         });
-
-        let sem = Arc::new(Semaphore::new(self.max_concurrency));
-        let mut join_set: JoinSet<JobExecOutcome> = JoinSet::new();
-
-        for idx in pending_indices {
-            let job = &mut self.jobs[idx];
-            let rec = self.runtime.get_mut(&job.id).expect("runtime record");
-
-            if cancel.is_cancelled() || rec.control.cancel.is_cancelled() {
-                let _ = job.transition_to(JobState::Cancelled);
-                set_ctrl_state(&rec.control, JobState::Cancelled);
-                report.cancelled += 1;
-                continue;
-            }
-
-            let file_name = job.source_path.file_name().unwrap_or("");
-            let rel_path = job.source_path.as_str().trim_start_matches('/');
-            if predicate.matches(file_name, rel_path, 0) == SkipDecision::Skip {
-                rec.skip_decision = Some(SkipDecision::Skip);
-                let _ = job.transition_to(JobState::Running);
-                let _ = job.transition_to(JobState::Completed);
-                set_ctrl_state(&rec.control, JobState::Completed);
-                report.skipped += 1;
-                continue;
-            }
-            rec.skip_decision = Some(SkipDecision::Transfer);
-
-            let (Some(src), Some(dst)) = (rec.source.clone(), rec.destination.clone()) else {
-                let err = RusmitError::configuration_invalid(
-                    "job has no TransferEndpoint bindings for execution",
-                );
-                rec.last_error = Some(err);
-                let _ = job.transition_to(JobState::AcquiringConnection);
-                let _ = job.transition_to(JobState::Failed);
-                set_ctrl_state(&rec.control, JobState::Failed);
-                report.failed += 1;
-                continue;
-            };
-
-            let _ = &job.source_path;
-            let job_id = job.id;
-            let conflict_mode = job.conflict_mode;
-            let dest_path = job.destination_path.clone();
-            let job_cancel = rec.control.cancel.clone();
-            let queue_cancel = cancel.clone();
-            let pause_rx = rec.control.pause_tx.subscribe();
-            let ctrl_state = Arc::clone(&rec.control.state);
-            let bytes_done = Arc::clone(&rec.control.bytes_done);
-            let total_bytes = Arc::clone(&rec.control.total_bytes);
-            let bytes_per_sec = Arc::clone(&rec.control.bytes_per_sec);
-            let sem_clone = Arc::clone(&sem);
-            let pool_clone = pool.clone();
-            let factory_clone = Arc::clone(factory);
-            let throttle_clone = self.throttle.clone();
-            let resolver_clone = self.conflict_resolver.clone();
-            let progress_tx = self.progress_tx.clone();
-            let max_retries = self.max_retries;
-            let prefer_fxp = self.prefer_fxp;
-
-            join_set.spawn(async move {
-                let Ok(_permit) = sem_clone.acquire_owned().await else {
-                    return JobExecOutcome {
-                        id: job_id,
-                        final_state: JobState::Cancelled,
-                        retries: 0,
-                        bytes_transferred: 0,
-                        checksum_sha256: None,
-                        used_fxp: false,
-                        error: Some(RusmitError::cancelled("queue semaphore closed")),
-                    };
-                };
-
-                let combined_cancel = CancellationToken::new();
-                let c_q = queue_cancel.clone();
-                let c_j = job_cancel.clone();
-                let c_comb = combined_cancel.clone();
-                let cancel_bridge = tokio::spawn(async move {
-                    tokio::select! {
-                        _ = c_q.cancelled() => c_comb.cancel(),
-                        _ = c_j.cancelled() => c_comb.cancel(),
-                        _ = c_comb.cancelled() => {}
-                    }
-                });
-
-                let outcome = execute_job_with_retries(
-                    JobExecParams {
-                        id: job_id,
-                        dest_path,
-                        conflict_mode,
-                        source: src,
-                        destination: dst,
-                        pool: pool_clone,
-                        factory: factory_clone,
-                        throttle: throttle_clone,
-                        resolver: resolver_clone,
-                        progress_tx,
-                        max_retries,
-                        prefer_fxp,
-                        bytes_done,
-                        total_bytes,
-                        bytes_per_sec,
-                    },
-                    ctrl_state,
-                    pause_rx,
-                    combined_cancel.clone(),
-                )
-                .await;
-
-                combined_cancel.cancel();
-                let _ = cancel_bridge.await;
-                outcome
-            });
-        }
-
-        while let Some(res) = join_set.join_next().await {
-            match res {
-                Ok(outcome) => {
-                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == outcome.id) {
-                        apply_final_state(job, outcome.final_state);
-                    }
-                    if let Some(rec) = self.runtime.get_mut(&outcome.id) {
-                        rec.retries = outcome.retries;
-                        rec.bytes_transferred = outcome.bytes_transferred;
-                        rec.checksum_sha256 = outcome.checksum_sha256;
-                        rec.used_fxp = outcome.used_fxp;
-                        rec.last_error = outcome.error;
-                        rec.control.bytes_per_sec.store(0, Ordering::Relaxed);
-                        if outcome.final_state == JobState::Completed {
-                            let known_total = rec.control.total_bytes.load(Ordering::Relaxed);
-                            let final_done = if known_total != UNKNOWN_TOTAL_BYTES {
-                                known_total.max(outcome.bytes_transferred)
-                            } else {
-                                rec.control
-                                    .total_bytes
-                                    .store(outcome.bytes_transferred, Ordering::Relaxed);
-                                outcome.bytes_transferred
-                            };
-                            rec.control.bytes_done.store(final_done, Ordering::Relaxed);
-                        }
-                        set_ctrl_state(&rec.control, outcome.final_state);
-                    }
-                    match outcome.final_state {
-                        JobState::Completed => {
-                            report.completed += 1;
-                            report.bytes_transferred += outcome.bytes_transferred;
-                            if outcome.used_fxp {
-                                report.used_fxp_count += 1;
-                            }
-                        }
-                        JobState::Cancelled => report.cancelled += 1,
-                        JobState::Failed => report.failed += 1,
-                        _ => {}
-                    }
-                }
-                Err(join_err) => {
-                    report.failed += 1;
-                    tracing::error!(%join_err, "queue worker task failed");
-                }
-            }
-        }
-
-        Ok(report)
+        pending_indices
     }
+
+    fn triage_or_spawn_job(
+        &mut self,
+        idx: usize,
+        predicate: &SkipPredicate,
+        ctx: &PendingSpawnCtx,
+        report: &mut QueueRunReport,
+        join_set: &mut JoinSet<JobExecOutcome>,
+    ) {
+        let job = &mut self.jobs[idx];
+        let rec = self.runtime.get_mut(&job.id).expect("runtime record");
+
+        if ctx.queue_cancel.is_cancelled() || rec.control.cancel.is_cancelled() {
+            let _ = job.transition_to(JobState::Cancelled);
+            set_ctrl_state(&rec.control, JobState::Cancelled);
+            report.cancelled += 1;
+            return;
+        }
+
+        let file_name = job.source_path.file_name().unwrap_or("");
+        let rel_path = job.source_path.as_str().trim_start_matches('/');
+        if predicate.matches(file_name, rel_path, 0) == SkipDecision::Skip {
+            rec.skip_decision = Some(SkipDecision::Skip);
+            let _ = job.transition_to(JobState::Running);
+            let _ = job.transition_to(JobState::Completed);
+            set_ctrl_state(&rec.control, JobState::Completed);
+            report.skipped += 1;
+            return;
+        }
+        rec.skip_decision = Some(SkipDecision::Transfer);
+
+        let (Some(src), Some(dst)) = (rec.source.clone(), rec.destination.clone()) else {
+            rec.last_error = Some(RusmitError::configuration_invalid(
+                "job has no TransferEndpoint bindings for execution",
+            ));
+            let _ = job.transition_to(JobState::AcquiringConnection);
+            let _ = job.transition_to(JobState::Failed);
+            set_ctrl_state(&rec.control, JobState::Failed);
+            report.failed += 1;
+            return;
+        };
+
+        let params = JobExecParams {
+            id: job.id,
+            dest_path: job.destination_path.clone(),
+            conflict_mode: job.conflict_mode,
+            source: src,
+            destination: dst,
+            pool: ctx.pool.clone(),
+            factory: Arc::clone(&ctx.factory),
+            throttle: self.throttle.clone(),
+            resolver: self.conflict_resolver.clone(),
+            progress_tx: self.progress_tx.clone(),
+            max_retries: self.max_retries,
+            prefer_fxp: self.prefer_fxp,
+            bytes_done: Arc::clone(&rec.control.bytes_done),
+            total_bytes: Arc::clone(&rec.control.total_bytes),
+            bytes_per_sec: Arc::clone(&rec.control.bytes_per_sec),
+        };
+        spawn_job_worker(
+            join_set,
+            Arc::clone(&ctx.sem),
+            ctx.queue_cancel.clone(),
+            rec.control.cancel.clone(),
+            params,
+            Arc::clone(&rec.control.state),
+            rec.control.pause_tx.subscribe(),
+        );
+    }
+
+    fn record_job_outcome(&mut self, outcome: JobExecOutcome, report: &mut QueueRunReport) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == outcome.id) {
+            apply_final_state(job, outcome.final_state);
+        }
+        if let Some(rec) = self.runtime.get_mut(&outcome.id) {
+            rec.retries = outcome.retries;
+            rec.bytes_transferred = outcome.bytes_transferred;
+            rec.checksum_sha256 = outcome.checksum_sha256;
+            rec.used_fxp = outcome.used_fxp;
+            rec.last_error = outcome.error;
+            rec.control.bytes_per_sec.store(0, Ordering::Relaxed);
+            if outcome.final_state == JobState::Completed {
+                finalize_completed_counters(&rec.control, outcome.bytes_transferred);
+            }
+            set_ctrl_state(&rec.control, outcome.final_state);
+        }
+        match outcome.final_state {
+            JobState::Completed => {
+                report.completed += 1;
+                report.bytes_transferred += outcome.bytes_transferred;
+                if outcome.used_fxp {
+                    report.used_fxp_count += 1;
+                }
+            }
+            JobState::Cancelled => report.cancelled += 1,
+            JobState::Failed => report.failed += 1,
+            _ => {}
+        }
+    }
+}
+
+struct PendingSpawnCtx {
+    sem: Arc<Semaphore>,
+    pool: ConnectionPool,
+    factory: Arc<dyn ConnectionFactory>,
+    queue_cancel: CancellationToken,
+}
+
+fn finalize_completed_counters(ctrl: &JobRuntimeControl, bytes_transferred: u64) {
+    let known_total = ctrl.total_bytes.load(Ordering::Relaxed);
+    let final_done = if known_total != UNKNOWN_TOTAL_BYTES {
+        known_total.max(bytes_transferred)
+    } else {
+        ctrl.total_bytes.store(bytes_transferred, Ordering::Relaxed);
+        bytes_transferred
+    };
+    ctrl.bytes_done.store(final_done, Ordering::Relaxed);
+}
+
+fn spawn_job_worker(
+    join_set: &mut JoinSet<JobExecOutcome>,
+    sem: Arc<Semaphore>,
+    queue_cancel: CancellationToken,
+    job_cancel: CancellationToken,
+    params: JobExecParams,
+    ctrl_state: Arc<Mutex<JobState>>,
+    pause_rx: watch::Receiver<bool>,
+) {
+    join_set.spawn(async move {
+        let job_id = params.id;
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return cancelled_outcome(job_id, 0, RusmitError::cancelled("queue semaphore closed"));
+        };
+        let combined_cancel = CancellationToken::new();
+        let c_comb = combined_cancel.clone();
+        let cancel_bridge = tokio::spawn(async move {
+            tokio::select! {
+                _ = queue_cancel.cancelled() => c_comb.cancel(),
+                _ = job_cancel.cancelled() => c_comb.cancel(),
+                _ = c_comb.cancelled() => {}
+            }
+        });
+        let outcome =
+            execute_job_with_retries(params, ctrl_state, pause_rx, combined_cancel.clone()).await;
+        combined_cancel.cancel();
+        let _ = cancel_bridge.await;
+        outcome
+    });
 }
 
 fn set_ctrl_state(ctrl: &JobRuntimeControl, state: JobState) {
@@ -848,6 +858,93 @@ async fn wait_if_paused(
     Ok(())
 }
 
+fn cancelled_outcome(id: Uuid, retries: u32, err: RusmitError) -> JobExecOutcome {
+    JobExecOutcome {
+        id,
+        final_state: JobState::Cancelled,
+        retries,
+        bytes_transferred: 0,
+        checksum_sha256: None,
+        used_fxp: false,
+        error: Some(err),
+    }
+}
+
+fn completed_outcome(
+    params: &JobExecParams,
+    state_lock: &Arc<Mutex<JobState>>,
+    retries: u32,
+    bytes: u64,
+    checksum: Option<String>,
+    used_fxp: bool,
+) -> JobExecOutcome {
+    params.bytes_per_sec.store(0, Ordering::Relaxed);
+    let known_total = params.total_bytes.load(Ordering::Relaxed);
+    if known_total == UNKNOWN_TOTAL_BYTES {
+        params.total_bytes.store(bytes, Ordering::Relaxed);
+        params.bytes_done.store(bytes, Ordering::Relaxed);
+    } else {
+        params
+            .bytes_done
+            .store(known_total.max(bytes), Ordering::Relaxed);
+    }
+    if let Ok(mut st) = state_lock.lock() {
+        *st = JobState::Completed;
+    }
+    JobExecOutcome {
+        id: params.id,
+        final_state: JobState::Completed,
+        retries,
+        bytes_transferred: bytes,
+        checksum_sha256: checksum,
+        used_fxp,
+        error: None,
+    }
+}
+
+async fn handle_attempt_failure(
+    params: &JobExecParams,
+    state_lock: &Arc<Mutex<JobState>>,
+    attempts: &mut u32,
+    err: RusmitError,
+    cancel: &CancellationToken,
+) -> Option<JobExecOutcome> {
+    if err.kind == ErrorKind::Cancelled || cancel.is_cancelled() {
+        if let Ok(mut st) = state_lock.lock() {
+            *st = JobState::Cancelled;
+        }
+        return Some(cancelled_outcome(params.id, *attempts, err));
+    }
+    if err.retryable && *attempts < params.max_retries {
+        *attempts += 1;
+        let backoff_ms = 25u64 * (1u64 << (*attempts).min(6));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Some(cancelled_outcome(
+                    params.id,
+                    *attempts,
+                    RusmitError::cancelled("job cancelled during retry backoff"),
+                ));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
+        return None;
+    }
+    if let Ok(mut st) = state_lock.lock() {
+        *st = JobState::Failed;
+    }
+    Some(JobExecOutcome {
+        id: params.id,
+        final_state: JobState::Failed,
+        retries: *attempts,
+        bytes_transferred: 0,
+        checksum_sha256: None,
+        used_fxp: false,
+        error: Some(err),
+    })
+}
+
 async fn execute_job_with_retries(
     params: JobExecParams,
     state_lock: Arc<Mutex<JobState>>,
@@ -857,29 +954,15 @@ async fn execute_job_with_retries(
     let mut attempts = 0u32;
     loop {
         if cancel.is_cancelled() {
-            return JobExecOutcome {
-                id: params.id,
-                final_state: JobState::Cancelled,
-                retries: attempts,
-                bytes_transferred: 0,
-                checksum_sha256: None,
-                used_fxp: false,
-                error: Some(RusmitError::cancelled("job cancelled before start")),
-            };
+            return cancelled_outcome(
+                params.id,
+                attempts,
+                RusmitError::cancelled("job cancelled before start"),
+            );
         }
-
         if let Err(err) = wait_if_paused(&mut pause_rx, &state_lock, &cancel).await {
-            return JobExecOutcome {
-                id: params.id,
-                final_state: JobState::Cancelled,
-                retries: attempts,
-                bytes_transferred: 0,
-                checksum_sha256: None,
-                used_fxp: false,
-                error: Some(err),
-            };
+            return cancelled_outcome(params.id, attempts, err);
         }
-
         if let Ok(mut st) = state_lock.lock() {
             *st = JobState::AcquiringConnection;
         }
@@ -888,76 +971,21 @@ async fn execute_job_with_retries(
 
         match execute_single_attempt(&params, &state_lock, &mut pause_rx, &cancel).await {
             Ok((bytes, checksum, used_fxp)) => {
-                params.bytes_per_sec.store(0, Ordering::Relaxed);
-                let known_total = params.total_bytes.load(Ordering::Relaxed);
-                if known_total == UNKNOWN_TOTAL_BYTES {
-                    params.total_bytes.store(bytes, Ordering::Relaxed);
-                    params.bytes_done.store(bytes, Ordering::Relaxed);
-                } else {
-                    params
-                        .bytes_done
-                        .store(known_total.max(bytes), Ordering::Relaxed);
-                }
-                if let Ok(mut st) = state_lock.lock() {
-                    *st = JobState::Completed;
-                }
-                return JobExecOutcome {
-                    id: params.id,
-                    final_state: JobState::Completed,
-                    retries: attempts,
-                    bytes_transferred: bytes,
-                    checksum_sha256: checksum,
+                return completed_outcome(
+                    &params,
+                    &state_lock,
+                    attempts,
+                    bytes,
+                    checksum,
                     used_fxp,
-                    error: None,
-                };
+                );
             }
             Err(err) => {
-                if err.kind == ErrorKind::Cancelled || cancel.is_cancelled() {
-                    if let Ok(mut st) = state_lock.lock() {
-                        *st = JobState::Cancelled;
-                    }
-                    return JobExecOutcome {
-                        id: params.id,
-                        final_state: JobState::Cancelled,
-                        retries: attempts,
-                        bytes_transferred: 0,
-                        checksum_sha256: None,
-                        used_fxp: false,
-                        error: Some(err),
-                    };
+                if let Some(done) =
+                    handle_attempt_failure(&params, &state_lock, &mut attempts, err, &cancel).await
+                {
+                    return done;
                 }
-                if err.retryable && attempts < params.max_retries {
-                    attempts += 1;
-                    let backoff_ms = 25u64 * (1u64 << attempts.min(6));
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            return JobExecOutcome {
-                                id: params.id,
-                                final_state: JobState::Cancelled,
-                                retries: attempts,
-                                bytes_transferred: 0,
-                                checksum_sha256: None,
-                                used_fxp: false,
-                                error: Some(RusmitError::cancelled("job cancelled during retry backoff")),
-                            };
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
-                    }
-                    continue;
-                }
-                if let Ok(mut st) = state_lock.lock() {
-                    *st = JobState::Failed;
-                }
-                return JobExecOutcome {
-                    id: params.id,
-                    final_state: JobState::Failed,
-                    retries: attempts,
-                    bytes_transferred: 0,
-                    checksum_sha256: None,
-                    used_fxp: false,
-                    error: Some(err),
-                };
             }
         }
     }
@@ -968,12 +996,94 @@ fn resolve_conflict(
     path: &VfsPath,
     resolver: Option<&Arc<dyn ConflictResolver>>,
 ) -> ConflictMode {
-    if matches!(mode, ConflictMode::Ask) {
-        if let Some(r) = resolver {
-            return r.resolve(path);
-        }
+    if matches!(mode, ConflictMode::Ask)
+        && let Some(r) = resolver
+    {
+        return r.resolve(path);
     }
     mode
+}
+
+#[derive(Clone, Copy)]
+struct RemoteTarget<'a> {
+    key: &'a EndpointKey,
+    creds: &'a ConnectionCredentials,
+    path: &'a VfsPath,
+    options: &'a ConnectionOptions,
+}
+
+struct StreamPumpCtx {
+    throttle: SharedBandwidthThrottle,
+    progress_tx: broadcast::Sender<ProgressSnapshot>,
+    pause_rx: watch::Receiver<bool>,
+    state_lock: Arc<Mutex<JobState>>,
+    cancel: CancellationToken,
+    bytes_done: Arc<AtomicU64>,
+    bytes_per_sec: Arc<AtomicU64>,
+}
+
+impl StreamPumpCtx {
+    fn from_job(
+        params: &JobExecParams,
+        state_lock: &Arc<Mutex<JobState>>,
+        pause_rx: &watch::Receiver<bool>,
+        cancel: &CancellationToken,
+    ) -> Self {
+        Self {
+            throttle: params.throttle.clone(),
+            progress_tx: params.progress_tx.clone(),
+            pause_rx: pause_rx.clone(),
+            state_lock: Arc::clone(state_lock),
+            cancel: cancel.clone(),
+            bytes_done: Arc::clone(&params.bytes_done),
+            bytes_per_sec: Arc::clone(&params.bytes_per_sec),
+        }
+    }
+
+    fn emit_progress(&self, transferred: u64, total_size: u64, bps: u64, label: &str) {
+        self.bytes_done.store(transferred, Ordering::Relaxed);
+        self.bytes_per_sec.store(bps, Ordering::Relaxed);
+        let _ = self.progress_tx.send(ProgressSnapshot {
+            bytes_transferred: transferred,
+            total_bytes: Some(total_size),
+            items_completed: 0,
+            total_items: Some(1),
+            bytes_per_second: bps,
+            current_item: Some(label.to_string()),
+        });
+    }
+}
+
+async fn stream_upload_to_conn(
+    conn: &dyn RemoteConnection,
+    req: &TransferRequest,
+    reader: &mut tokio::io::DuplexStream,
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    if let Some(streaming) = conn.as_streaming() {
+        streaming.upload_stream(req, reader, None, cancel).await
+    } else {
+        DefaultStreamingAdapter(conn)
+            .upload_stream(req, reader, None, cancel)
+            .await
+    }
+}
+
+async fn stream_download_from_conn(
+    conn: &dyn RemoteConnection,
+    req: &TransferRequest,
+    writer: &mut tokio::io::DuplexStream,
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    let res = if let Some(streaming) = conn.as_streaming() {
+        streaming.download_stream(req, writer, None, cancel).await
+    } else {
+        DefaultStreamingAdapter(conn)
+            .download_stream(req, writer, None, cancel)
+            .await
+    };
+    let _ = writer.shutdown().await;
+    res
 }
 
 async fn execute_single_attempt(
@@ -984,377 +1094,41 @@ async fn execute_single_attempt(
 ) -> RusmitResult<(u64, Option<String>, bool)> {
     match (&params.source, &params.destination) {
         (TransferEndpoint::Local(src_local), TransferEndpoint::Local(dst_local)) => {
-            if let Ok(meta) = tokio::fs::metadata(src_local).await
-                && meta.is_file()
-            {
-                params.total_bytes.store(meta.len(), Ordering::Relaxed);
-            }
-            if let Ok(mut st) = state_lock.lock() {
-                *st = JobState::Running;
-            }
-            let effective_mode = resolve_conflict(
-                params.conflict_mode,
-                &params.dest_path,
-                params.resolver.as_ref(),
-            );
-            let client = LocalFsClient;
-            let copied = client
-                .copy_file_or_dir_to(src_local, dst_local, effective_mode, cancel)
-                .await?;
-            let bytes = copied.map(|n| n.size_bytes).unwrap_or(0);
-            params.bytes_done.store(bytes, Ordering::Relaxed);
-            Ok((bytes, None, false))
+            execute_local_to_local(params, state_lock, src_local, dst_local, cancel).await
         }
         (
             TransferEndpoint::Local(src_local),
             TransferEndpoint::Remote {
                 key,
                 creds,
-                path: remote_dst,
+                path,
                 options,
             },
         ) => {
-            let meta = tokio::fs::metadata(src_local).await?;
-            let total_size = meta.len();
-            params.total_bytes.store(total_size, Ordering::Relaxed);
-            let mut conn = params
-                .pool
-                .acquire_connection_with_options(
-                    key,
-                    creds,
-                    options,
-                    None,
-                    params.factory.as_ref(),
-                    cancel,
-                )
-                .await?;
-
-            if let Ok(mut st) = state_lock.lock() {
-                *st = JobState::Running;
-            }
-
-            let effective_mode =
-                resolve_conflict(params.conflict_mode, remote_dst, params.resolver.as_ref());
-            let mut target_remote = remote_dst.clone();
-            let mut byte_offset = 0u64;
-
-            if let Ok(existing) = conn.stat(remote_dst, cancel).await {
-                match effective_mode {
-                    ConflictMode::Ask => {
-                        return Err(RusmitError::already_exists(format!(
-                            "remote target exists: {remote_dst}"
-                        )));
-                    }
-                    ConflictMode::Skip => return Ok((0, None, false)),
-                    ConflictMode::KeepBoth => {
-                        let parent = remote_dst.parent().unwrap_or_else(VfsPath::root);
-                        let siblings = conn.list_dir(&parent, cancel).await.unwrap_or_default();
-                        let names = siblings.into_iter().map(|n| n.name).collect();
-                        let desired = remote_dst.file_name().unwrap_or("upload");
-                        let unique = unique_keep_both_name(desired, &names);
-                        target_remote = parent.join(&unique)?;
-                    }
-                    ConflictMode::Resume => {
-                        byte_offset = existing.size_bytes.min(total_size);
-                        if byte_offset == total_size {
-                            return Ok((0, None, false));
-                        }
-                    }
-                    ConflictMode::Overwrite => {}
-                }
-            }
-
-            let req = TransferRequest {
-                remote_path: target_remote.clone(),
-                byte_offset,
-                total_size: Some(total_size),
-                gzipped: false,
+            let dst = RemoteTarget {
+                key,
+                creds,
+                path,
+                options,
             };
-            req.validate()?;
-
-            let (duplex_writer, duplex_reader) = tokio::io::duplex(256 * 1024);
-            let src_path = src_local.clone();
-            let throttle = params.throttle.clone();
-            let progress_tx = params.progress_tx.clone();
-            let item_label = target_remote.as_str().to_string();
-            let mut pause_pump = pause_rx.clone();
-            let state_pump = Arc::clone(state_lock);
-            let cancel_pump = cancel.clone();
-            let bytes_done_pump = Arc::clone(&params.bytes_done);
-            let bps_pump = Arc::clone(&params.bytes_per_sec);
-
-            let pump_fut = async move {
-                let mut duplex_writer = duplex_writer;
-                let mut file = tokio::fs::File::open(&src_path).await?;
-                if byte_offset > 0 {
-                    file.seek(std::io::SeekFrom::Start(byte_offset)).await?;
-                }
-                bytes_done_pump.store(byte_offset, Ordering::Relaxed);
-                let started_at = Instant::now();
-                let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-                let mut buf = vec![0u8; 256 * 1024];
-                let mut transferred = byte_offset;
-                loop {
-                    wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
-                    if cancel_pump.is_cancelled() {
-                        return Err(RusmitError::cancelled("local->remote upload cancelled"));
-                    }
-                    let n = file.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    throttle
-                        .pace_chunk(TransferDirection::Upload, n, &cancel_pump)
-                        .await?;
-                    hasher.update(&buf[..n]);
-                    duplex_writer.write_all(&buf[..n]).await?;
-                    transferred += n as u64;
-                    let bps = compute_bps(
-                        transferred.saturating_sub(byte_offset),
-                        started_at.elapsed(),
-                    );
-                    bytes_done_pump.store(transferred, Ordering::Relaxed);
-                    bps_pump.store(bps, Ordering::Relaxed);
-                    let _ = progress_tx.send(ProgressSnapshot {
-                        bytes_transferred: transferred,
-                        total_bytes: Some(total_size),
-                        items_completed: 0,
-                        total_items: Some(1),
-                        bytes_per_second: bps,
-                        current_item: Some(item_label.clone()),
-                    });
-                }
-                duplex_writer.shutdown().await?;
-                Ok::<(u64, String), RusmitError>((transferred - byte_offset, hasher.finalize_hex()))
-            };
-
-            let upload_fut = async {
-                let mut duplex_reader = duplex_reader;
-                if let Some(streaming) = conn.as_streaming() {
-                    streaming
-                        .upload_stream(&req, &mut duplex_reader, None, cancel)
-                        .await
-                } else {
-                    DefaultStreamingAdapter(&*conn)
-                        .upload_stream(&req, &mut duplex_reader, None, cancel)
-                        .await
-                }
-            };
-
-            let (pump_res, upload_res) = tokio::join!(pump_fut, upload_fut);
-            let uploaded = match upload_res {
-                Ok(n) => n,
-                Err(e) => {
-                    if e.retryable || e.kind == ErrorKind::NetworkIo {
-                        conn.mark_poisoned();
-                    }
-                    return Err(e);
-                }
-            };
-            let (_, digest) = pump_res?;
-            Ok((uploaded, Some(digest), false))
+            execute_local_to_remote(params, state_lock, pause_rx, src_local, dst, cancel).await
         }
         (
             TransferEndpoint::Remote {
                 key,
                 creds,
-                path: remote_src,
+                path,
                 options,
             },
             TransferEndpoint::Local(dst_local),
         ) => {
-            let mut conn = params
-                .pool
-                .acquire_connection_with_options(
-                    key,
-                    creds,
-                    options,
-                    None,
-                    params.factory.as_ref(),
-                    cancel,
-                )
-                .await?;
-
-            if let Ok(mut st) = state_lock.lock() {
-                *st = JobState::Running;
-            }
-
-            let remote_meta = conn.stat(remote_src, cancel).await?;
-            let total_size = remote_meta.size_bytes;
-            params.total_bytes.store(total_size, Ordering::Relaxed);
-
-            let effective_mode = resolve_conflict(
-                params.conflict_mode,
-                &params.dest_path,
-                params.resolver.as_ref(),
-            );
-            let mut target_local = dst_local.clone();
-            let mut byte_offset = 0u64;
-
-            if tokio::fs::symlink_metadata(&target_local).await.is_ok() {
-                match effective_mode {
-                    ConflictMode::Ask => {
-                        return Err(RusmitError::already_exists(format!(
-                            "local target exists: {}",
-                            target_local.display()
-                        )));
-                    }
-                    ConflictMode::Skip => return Ok((0, None, false)),
-                    ConflictMode::KeepBoth => {
-                        let parent = target_local
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."));
-                        let mut existing_names = std::collections::HashSet::new();
-                        if let Ok(mut rd) = tokio::fs::read_dir(parent).await {
-                            while let Ok(Some(entry)) = rd.next_entry().await {
-                                existing_names
-                                    .insert(entry.file_name().to_string_lossy().into_owned());
-                            }
-                        }
-                        let desired = target_local
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "download".to_string());
-                        target_local =
-                            parent.join(unique_keep_both_name(&desired, &existing_names));
-                    }
-                    ConflictMode::Resume => {
-                        let local_meta = tokio::fs::metadata(&target_local).await?;
-                        byte_offset = local_meta.len().min(total_size);
-                        if byte_offset == total_size {
-                            return Ok((0, None, false));
-                        }
-                    }
-                    ConflictMode::Overwrite => {}
-                }
-            }
-
-            if let Some(parent) = target_local.parent().filter(|p| !p.as_os_str().is_empty()) {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-
-            let req = TransferRequest {
-                remote_path: remote_src.clone(),
-                byte_offset,
-                total_size: Some(total_size),
-                gzipped: false,
+            let src = RemoteTarget {
+                key,
+                creds,
+                path,
+                options,
             };
-            req.validate()?;
-
-            let is_resume = byte_offset > 0;
-            let part_path = if is_resume {
-                target_local.clone()
-            } else {
-                let parent = target_local
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                parent.join(format!(".rusmit_part_{}", Uuid::new_v4()))
-            };
-
-            let (duplex_writer, duplex_reader) = tokio::io::duplex(256 * 1024);
-            let part_path_writer = part_path.clone();
-            let throttle = params.throttle.clone();
-            let progress_tx = params.progress_tx.clone();
-            let item_label = remote_src.as_str().to_string();
-            let mut pause_pump = pause_rx.clone();
-            let state_pump = Arc::clone(state_lock);
-            let cancel_pump = cancel.clone();
-            let bytes_done_sink = Arc::clone(&params.bytes_done);
-            let bps_sink = Arc::clone(&params.bytes_per_sec);
-
-            let download_fut = async {
-                let mut duplex_writer = duplex_writer;
-                let res = if let Some(streaming) = conn.as_streaming() {
-                    streaming
-                        .download_stream(&req, &mut duplex_writer, None, cancel)
-                        .await
-                } else {
-                    DefaultStreamingAdapter(&*conn)
-                        .download_stream(&req, &mut duplex_writer, None, cancel)
-                        .await
-                };
-                let _ = duplex_writer.shutdown().await;
-                res
-            };
-
-            let sink_fut = async move {
-                let mut duplex_reader = duplex_reader;
-                let mut out_file = if is_resume {
-                    tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .append(true)
-                        .open(&part_path_writer)
-                        .await?
-                } else {
-                    tokio::fs::File::create(&part_path_writer).await?
-                };
-                bytes_done_sink.store(byte_offset, Ordering::Relaxed);
-                let started_at = Instant::now();
-                let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-                let mut buf = vec![0u8; 256 * 1024];
-                let mut received = 0u64;
-                loop {
-                    wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
-                    if cancel_pump.is_cancelled() {
-                        return Err(RusmitError::cancelled("remote->local download cancelled"));
-                    }
-                    let n = duplex_reader.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    throttle
-                        .pace_chunk(TransferDirection::Download, n, &cancel_pump)
-                        .await?;
-                    hasher.update(&buf[..n]);
-                    out_file.write_all(&buf[..n]).await?;
-                    received += n as u64;
-                    let total_done = byte_offset + received;
-                    let bps = compute_bps(received, started_at.elapsed());
-                    bytes_done_sink.store(total_done, Ordering::Relaxed);
-                    bps_sink.store(bps, Ordering::Relaxed);
-                    let _ = progress_tx.send(ProgressSnapshot {
-                        bytes_transferred: total_done,
-                        total_bytes: Some(total_size),
-                        items_completed: 0,
-                        total_items: Some(1),
-                        bytes_per_second: bps,
-                        current_item: Some(item_label.clone()),
-                    });
-                }
-                out_file.flush().await?;
-                out_file.sync_all().await?;
-                Ok::<(u64, String), RusmitError>((received, hasher.finalize_hex()))
-            };
-
-            let (dl_res, sink_res) = tokio::join!(download_fut, sink_fut);
-            let dl_bytes = match dl_res {
-                Ok(n) => n,
-                Err(e) => {
-                    if !is_resume {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
-                    if e.retryable || e.kind == ErrorKind::NetworkIo {
-                        conn.mark_poisoned();
-                    }
-                    return Err(e);
-                }
-            };
-            let (written, digest) = match sink_res {
-                Ok(res) => res,
-                Err(e) => {
-                    if !is_resume {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
-                    return Err(e);
-                }
-            };
-
-            if !is_resume {
-                tokio::fs::rename(&part_path, &target_local).await?;
-            }
-            Ok((dl_bytes.max(written), Some(digest), false))
+            execute_remote_to_local(params, state_lock, pause_rx, src, dst_local, cancel).await
         }
         (
             TransferEndpoint::Remote {
@@ -1370,47 +1144,145 @@ async fn execute_single_attempt(
                 options: dst_opts,
             },
         ) => {
-            execute_server_to_server(
-                params, state_lock, pause_rx, src_key, src_creds, src_path, src_opts, dst_key,
-                dst_creds, dst_path, dst_opts, cancel,
-            )
-            .await
+            let src = RemoteTarget {
+                key: src_key,
+                creds: src_creds,
+                path: src_path,
+                options: src_opts,
+            };
+            let dst = RemoteTarget {
+                key: dst_key,
+                creds: dst_creds,
+                path: dst_path,
+                options: dst_opts,
+            };
+            execute_server_to_server(params, state_lock, pause_rx, src, dst, cancel).await
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_server_to_server(
+async fn execute_local_to_local(
+    params: &JobExecParams,
+    state_lock: &Arc<Mutex<JobState>>,
+    src_local: &Path,
+    dst_local: &Path,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    if let Ok(meta) = tokio::fs::metadata(src_local).await
+        && meta.is_file()
+    {
+        params.total_bytes.store(meta.len(), Ordering::Relaxed);
+    }
+    if let Ok(mut st) = state_lock.lock() {
+        *st = JobState::Running;
+    }
+    let effective_mode = resolve_conflict(
+        params.conflict_mode,
+        &params.dest_path,
+        params.resolver.as_ref(),
+    );
+    let copied = LocalFsClient
+        .copy_file_or_dir_to(src_local, dst_local, effective_mode, cancel)
+        .await?;
+    let bytes = copied.map(|n| n.size_bytes).unwrap_or(0);
+    params.bytes_done.store(bytes, Ordering::Relaxed);
+    Ok((bytes, None, false))
+}
+
+async fn resolve_remote_upload_target(
+    conn: &dyn RemoteConnection,
+    remote_dst: &VfsPath,
+    total_size: u64,
+    effective_mode: ConflictMode,
+    cancel: &CancellationToken,
+) -> RusmitResult<Option<(VfsPath, u64)>> {
+    let Ok(existing) = conn.stat(remote_dst, cancel).await else {
+        return Ok(Some((remote_dst.clone(), 0)));
+    };
+    match effective_mode {
+        ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+            "remote target exists: {remote_dst}"
+        ))),
+        ConflictMode::Skip => Ok(None),
+        ConflictMode::KeepBoth => {
+            let parent = remote_dst.parent().unwrap_or_else(VfsPath::root);
+            let siblings = conn.list_dir(&parent, cancel).await.unwrap_or_default();
+            let names = siblings.into_iter().map(|n| n.name).collect();
+            let desired = remote_dst.file_name().unwrap_or("upload");
+            let unique = unique_keep_both_name(desired, &names);
+            Ok(Some((parent.join(&unique)?, 0)))
+        }
+        ConflictMode::Resume => {
+            let byte_offset = existing.size_bytes.min(total_size);
+            if byte_offset == total_size {
+                Ok(None)
+            } else {
+                Ok(Some((remote_dst.clone(), byte_offset)))
+            }
+        }
+        ConflictMode::Overwrite => Ok(Some((remote_dst.clone(), 0))),
+    }
+}
+
+async fn pump_local_file_to_writer(
+    src_path: PathBuf,
+    byte_offset: u64,
+    total_size: u64,
+    item_label: String,
+    mut duplex_writer: tokio::io::DuplexStream,
+    mut io_ctx: StreamPumpCtx,
+) -> RusmitResult<(u64, String)> {
+    let mut file = tokio::fs::File::open(&src_path).await?;
+    if byte_offset > 0 {
+        file.seek(std::io::SeekFrom::Start(byte_offset)).await?;
+    }
+    io_ctx.bytes_done.store(byte_offset, Ordering::Relaxed);
+    let started_at = Instant::now();
+    let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut transferred = byte_offset;
+    loop {
+        wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
+        if io_ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("local->remote upload cancelled"));
+        }
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        io_ctx
+            .throttle
+            .pace_chunk(TransferDirection::Upload, n, &io_ctx.cancel)
+            .await?;
+        hasher.update(&buf[..n]);
+        duplex_writer.write_all(&buf[..n]).await?;
+        transferred += n as u64;
+        let bps = compute_bps(
+            transferred.saturating_sub(byte_offset),
+            started_at.elapsed(),
+        );
+        io_ctx.emit_progress(transferred, total_size, bps, &item_label);
+    }
+    duplex_writer.shutdown().await?;
+    Ok((transferred - byte_offset, hasher.finalize_hex()))
+}
+
+async fn execute_local_to_remote(
     params: &JobExecParams,
     state_lock: &Arc<Mutex<JobState>>,
     pause_rx: &mut watch::Receiver<bool>,
-    src_key: &EndpointKey,
-    src_creds: &ConnectionCredentials,
-    src_path: &VfsPath,
-    src_opts: &ConnectionOptions,
-    dst_key: &EndpointKey,
-    dst_creds: &ConnectionCredentials,
-    dst_path: &VfsPath,
-    dst_opts: &ConnectionOptions,
+    src_local: &Path,
+    dst: RemoteTarget<'_>,
     cancel: &CancellationToken,
 ) -> RusmitResult<(u64, Option<String>, bool)> {
-    let mut src_conn = params
+    let total_size = tokio::fs::metadata(src_local).await?.len();
+    params.total_bytes.store(total_size, Ordering::Relaxed);
+    let mut conn = params
         .pool
         .acquire_connection_with_options(
-            src_key,
-            src_creds,
-            src_opts,
-            None,
-            params.factory.as_ref(),
-            cancel,
-        )
-        .await?;
-    let mut dst_conn = params
-        .pool
-        .acquire_connection_with_options(
-            dst_key,
-            dst_creds,
-            dst_opts,
+            dst.key,
+            dst.creds,
+            dst.options,
             None,
             params.factory.as_ref(),
             cancel,
@@ -1421,124 +1293,408 @@ async fn execute_server_to_server(
         *st = JobState::Running;
     }
 
-    if params.prefer_fxp
-        && src_key.protocol.family() == ProtocolFamily::Ftp
-        && dst_key.protocol.family() == ProtocolFamily::Ftp
-    {
-        if let (Some(src_fxp), Some(dst_fxp)) =
-            (src_conn.as_fxp_capable_mut(), dst_conn.as_fxp_capable_mut())
-        {
-            match src_fxp
-                .fxp_transfer_to(src_path, dst_fxp, dst_path, cancel)
-                .await
-            {
-                Ok(bytes) => return Ok((bytes, None, true)),
-                Err(err) if err.kind == ErrorKind::Cancelled => return Err(err),
-                Err(err) if err.kind != ErrorKind::UnsupportedOperation => return Err(err),
-                Err(_) => {
-                    // Fall through to stream relay if FXP unsupported by server/endpoint
-                }
+    let effective_mode = resolve_conflict(params.conflict_mode, dst.path, params.resolver.as_ref());
+    let Some((target_remote, byte_offset)) =
+        resolve_remote_upload_target(&*conn, dst.path, total_size, effective_mode, cancel).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let req = TransferRequest {
+        remote_path: target_remote.clone(),
+        byte_offset,
+        total_size: Some(total_size),
+        gzipped: false,
+    };
+    req.validate()?;
+
+    let (duplex_writer, mut duplex_reader) = tokio::io::duplex(256 * 1024);
+    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
+    let pump_fut = pump_local_file_to_writer(
+        src_local.to_path_buf(),
+        byte_offset,
+        total_size,
+        target_remote.as_str().to_string(),
+        duplex_writer,
+        io_ctx,
+    );
+    let upload_fut = stream_upload_to_conn(&*conn, &req, &mut duplex_reader, cancel);
+    let (pump_res, upload_res) = tokio::join!(pump_fut, upload_fut);
+    let uploaded = match upload_res {
+        Ok(n) => n,
+        Err(e) => {
+            if e.retryable || e.kind == ErrorKind::NetworkIo {
+                conn.mark_poisoned();
+            }
+            return Err(e);
+        }
+    };
+    let (_, digest) = pump_res?;
+    Ok((uploaded, Some(digest), false))
+}
+
+async fn collect_local_sibling_names(parent: &Path) -> std::collections::HashSet<String> {
+    let mut existing_names = std::collections::HashSet::new();
+    let Ok(mut rd) = tokio::fs::read_dir(parent).await else {
+        return existing_names;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        existing_names.insert(entry.file_name().to_string_lossy().into_owned());
+    }
+    existing_names
+}
+
+async fn resolve_local_download_target(
+    dst_local: &Path,
+    total_size: u64,
+    effective_mode: ConflictMode,
+) -> RusmitResult<Option<(PathBuf, u64)>> {
+    if tokio::fs::symlink_metadata(dst_local).await.is_err() {
+        return Ok(Some((dst_local.to_path_buf(), 0)));
+    }
+    match effective_mode {
+        ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+            "local target exists: {}",
+            dst_local.display()
+        ))),
+        ConflictMode::Skip => Ok(None),
+        ConflictMode::KeepBoth => {
+            let parent = dst_local
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let existing_names = collect_local_sibling_names(parent).await;
+            let desired = dst_local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".to_string());
+            Ok(Some((
+                parent.join(unique_keep_both_name(&desired, &existing_names)),
+                0,
+            )))
+        }
+        ConflictMode::Resume => {
+            let local_meta = tokio::fs::metadata(dst_local).await?;
+            let byte_offset = local_meta.len().min(total_size);
+            if byte_offset == total_size {
+                Ok(None)
+            } else {
+                Ok(Some((dst_local.to_path_buf(), byte_offset)))
             }
         }
+        ConflictMode::Overwrite => Ok(Some((dst_local.to_path_buf(), 0))),
+    }
+}
+
+async fn sink_reader_to_local_file(
+    part_path: PathBuf,
+    is_resume: bool,
+    byte_offset: u64,
+    total_size: u64,
+    item_label: String,
+    mut duplex_reader: tokio::io::DuplexStream,
+    mut io_ctx: StreamPumpCtx,
+) -> RusmitResult<(u64, String)> {
+    let mut out_file = if is_resume {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(&part_path)
+            .await?
+    } else {
+        tokio::fs::File::create(&part_path).await?
+    };
+    io_ctx.bytes_done.store(byte_offset, Ordering::Relaxed);
+    let started_at = Instant::now();
+    let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut received = 0u64;
+    loop {
+        wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
+        if io_ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("remote->local download cancelled"));
+        }
+        let n = duplex_reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        io_ctx
+            .throttle
+            .pace_chunk(TransferDirection::Download, n, &io_ctx.cancel)
+            .await?;
+        hasher.update(&buf[..n]);
+        out_file.write_all(&buf[..n]).await?;
+        received += n as u64;
+        let bps = compute_bps(received, started_at.elapsed());
+        io_ctx.emit_progress(byte_offset + received, total_size, bps, &item_label);
+    }
+    out_file.flush().await?;
+    out_file.sync_all().await?;
+    Ok((received, hasher.finalize_hex()))
+}
+
+async fn execute_remote_to_local(
+    params: &JobExecParams,
+    state_lock: &Arc<Mutex<JobState>>,
+    pause_rx: &mut watch::Receiver<bool>,
+    src: RemoteTarget<'_>,
+    dst_local: &Path,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let mut conn = params
+        .pool
+        .acquire_connection_with_options(
+            src.key,
+            src.creds,
+            src.options,
+            None,
+            params.factory.as_ref(),
+            cancel,
+        )
+        .await?;
+
+    if let Ok(mut st) = state_lock.lock() {
+        *st = JobState::Running;
     }
 
-    let src_stat = src_conn.stat(src_path, cancel).await?;
-    let total_size = src_stat.size_bytes;
+    let total_size = conn.stat(src.path, cancel).await?.size_bytes;
+    params.total_bytes.store(total_size, Ordering::Relaxed);
+
+    let effective_mode = resolve_conflict(
+        params.conflict_mode,
+        &params.dest_path,
+        params.resolver.as_ref(),
+    );
+    let Some((target_local, byte_offset)) =
+        resolve_local_download_target(dst_local, total_size, effective_mode).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    if let Some(parent) = target_local.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let req = TransferRequest {
+        remote_path: src.path.clone(),
+        byte_offset,
+        total_size: Some(total_size),
+        gzipped: false,
+    };
+    req.validate()?;
+
+    let is_resume = byte_offset > 0;
+    let part_path = local_part_path(&target_local, is_resume);
+    let (mut duplex_writer, duplex_reader) = tokio::io::duplex(256 * 1024);
+    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
+    let download_fut = stream_download_from_conn(&*conn, &req, &mut duplex_writer, cancel);
+    let sink_fut = sink_reader_to_local_file(
+        part_path.clone(),
+        is_resume,
+        byte_offset,
+        total_size,
+        src.path.as_str().to_string(),
+        duplex_reader,
+        io_ctx,
+    );
+
+    let (dl_res, sink_res) = tokio::join!(download_fut, sink_fut);
+    finalize_remote_to_local(
+        dl_res,
+        sink_res,
+        &mut conn,
+        &part_path,
+        &target_local,
+        is_resume,
+    )
+    .await
+}
+
+fn local_part_path(target_local: &Path, is_resume: bool) -> PathBuf {
+    if is_resume {
+        return target_local.to_path_buf();
+    }
+    let parent = target_local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".rusmit_part_{}", Uuid::new_v4()))
+}
+
+async fn finalize_remote_to_local(
+    dl_res: RusmitResult<u64>,
+    sink_res: RusmitResult<(u64, String)>,
+    conn: &mut PooledConnection,
+    part_path: &Path,
+    target_local: &Path,
+    is_resume: bool,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let dl_bytes = match dl_res {
+        Ok(n) => n,
+        Err(e) => {
+            if !is_resume {
+                let _ = tokio::fs::remove_file(part_path).await;
+            }
+            if e.retryable || e.kind == ErrorKind::NetworkIo {
+                conn.mark_poisoned();
+            }
+            return Err(e);
+        }
+    };
+    let (written, digest) = match sink_res {
+        Ok(res) => res,
+        Err(e) => {
+            if !is_resume {
+                let _ = tokio::fs::remove_file(part_path).await;
+            }
+            return Err(e);
+        }
+    };
+    if !is_resume {
+        tokio::fs::rename(part_path, target_local).await?;
+    }
+    Ok((dl_bytes.max(written), Some(digest), false))
+}
+
+async fn try_fxp_server_to_server(
+    prefer_fxp: bool,
+    src_conn: &mut PooledConnection,
+    dst_conn: &mut PooledConnection,
+    src: RemoteTarget<'_>,
+    dst: RemoteTarget<'_>,
+    cancel: &CancellationToken,
+) -> Option<RusmitResult<u64>> {
+    if !prefer_fxp
+        || src.key.protocol.family() != ProtocolFamily::Ftp
+        || dst.key.protocol.family() != ProtocolFamily::Ftp
+    {
+        return None;
+    }
+    let (Some(src_fxp), Some(dst_fxp)) =
+        (src_conn.as_fxp_capable_mut(), dst_conn.as_fxp_capable_mut())
+    else {
+        return None;
+    };
+    match src_fxp
+        .fxp_transfer_to(src.path, dst_fxp, dst.path, cancel)
+        .await
+    {
+        Ok(bytes) => Some(Ok(bytes)),
+        Err(err) if err.kind == ErrorKind::UnsupportedOperation => None,
+        Err(err) => Some(Err(err)),
+    }
+}
+
+async fn relay_duplex_streams(
+    total_size: u64,
+    item_label: String,
+    mut dl_rx: tokio::io::DuplexStream,
+    mut ul_tx: tokio::io::DuplexStream,
+    mut io_ctx: StreamPumpCtx,
+) -> RusmitResult<(u64, String)> {
+    let started_at = Instant::now();
+    let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut relayed = 0u64;
+    loop {
+        wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
+        if io_ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("server-to-server relay cancelled"));
+        }
+        let n = dl_rx.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        io_ctx
+            .throttle
+            .pace_chunk(TransferDirection::Download, n, &io_ctx.cancel)
+            .await?;
+        io_ctx
+            .throttle
+            .pace_chunk(TransferDirection::Upload, n, &io_ctx.cancel)
+            .await?;
+        hasher.update(&buf[..n]);
+        ul_tx.write_all(&buf[..n]).await?;
+        relayed += n as u64;
+        let bps = compute_bps(relayed, started_at.elapsed());
+        io_ctx.emit_progress(relayed, total_size, bps, &item_label);
+    }
+    ul_tx.shutdown().await?;
+    Ok((relayed, hasher.finalize_hex()))
+}
+
+async fn execute_server_to_server(
+    params: &JobExecParams,
+    state_lock: &Arc<Mutex<JobState>>,
+    pause_rx: &mut watch::Receiver<bool>,
+    src: RemoteTarget<'_>,
+    dst: RemoteTarget<'_>,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let mut src_conn = params
+        .pool
+        .acquire_connection_with_options(
+            src.key,
+            src.creds,
+            src.options,
+            None,
+            params.factory.as_ref(),
+            cancel,
+        )
+        .await?;
+    let mut dst_conn = params
+        .pool
+        .acquire_connection_with_options(
+            dst.key,
+            dst.creds,
+            dst.options,
+            None,
+            params.factory.as_ref(),
+            cancel,
+        )
+        .await?;
+
+    if let Ok(mut st) = state_lock.lock() {
+        *st = JobState::Running;
+    }
+
+    if let Some(fxp_res) = try_fxp_server_to_server(
+        params.prefer_fxp,
+        &mut src_conn,
+        &mut dst_conn,
+        src,
+        dst,
+        cancel,
+    )
+    .await
+    {
+        return Ok((fxp_res?, None, true));
+    }
+
+    let total_size = src_conn.stat(src.path, cancel).await?.size_bytes;
     params.total_bytes.store(total_size, Ordering::Relaxed);
 
     let dl_req = TransferRequest {
-        remote_path: src_path.clone(),
+        remote_path: src.path.clone(),
         byte_offset: 0,
         total_size: Some(total_size),
         gzipped: false,
     };
     let ul_req = TransferRequest {
-        remote_path: dst_path.clone(),
+        remote_path: dst.path.clone(),
         byte_offset: 0,
         total_size: Some(total_size),
         gzipped: false,
     };
 
-    let (dl_tx, dl_rx) = tokio::io::duplex(128 * 1024);
-    let (ul_tx, ul_rx) = tokio::io::duplex(128 * 1024);
+    let (mut dl_tx, dl_rx) = tokio::io::duplex(128 * 1024);
+    let (ul_tx, mut ul_rx) = tokio::io::duplex(128 * 1024);
+    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
+    let item_label = format!("{} -> {}", src.path, dst.path);
 
-    let throttle = params.throttle.clone();
-    let progress_tx = params.progress_tx.clone();
-    let item_label = format!("{} -> {}", src_path, dst_path);
-    let mut pause_pump = pause_rx.clone();
-    let state_pump = Arc::clone(state_lock);
-    let cancel_pump = cancel.clone();
-    let bytes_done_relay = Arc::clone(&params.bytes_done);
-    let bps_relay = Arc::clone(&params.bytes_per_sec);
-
-    let download_fut = async {
-        let mut dl_tx = dl_tx;
-        let res = if let Some(streaming) = src_conn.as_streaming() {
-            streaming
-                .download_stream(&dl_req, &mut dl_tx, None, cancel)
-                .await
-        } else {
-            DefaultStreamingAdapter(&*src_conn)
-                .download_stream(&dl_req, &mut dl_tx, None, cancel)
-                .await
-        };
-        let _ = dl_tx.shutdown().await;
-        res
-    };
-
-    let relay_fut = async move {
-        let mut dl_rx = dl_rx;
-        let mut ul_tx = ul_tx;
-        let started_at = Instant::now();
-        let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut relayed = 0u64;
-        loop {
-            wait_if_paused(&mut pause_pump, &state_pump, &cancel_pump).await?;
-            if cancel_pump.is_cancelled() {
-                return Err(RusmitError::cancelled("server-to-server relay cancelled"));
-            }
-            let n = dl_rx.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            throttle
-                .pace_chunk(TransferDirection::Download, n, &cancel_pump)
-                .await?;
-            throttle
-                .pace_chunk(TransferDirection::Upload, n, &cancel_pump)
-                .await?;
-            hasher.update(&buf[..n]);
-            ul_tx.write_all(&buf[..n]).await?;
-            relayed += n as u64;
-            let bps = compute_bps(relayed, started_at.elapsed());
-            bytes_done_relay.store(relayed, Ordering::Relaxed);
-            bps_relay.store(bps, Ordering::Relaxed);
-            let _ = progress_tx.send(ProgressSnapshot {
-                bytes_transferred: relayed,
-                total_bytes: Some(total_size),
-                items_completed: 0,
-                total_items: Some(1),
-                bytes_per_second: bps,
-                current_item: Some(item_label.clone()),
-            });
-        }
-        ul_tx.shutdown().await?;
-        Ok::<(u64, String), RusmitError>((relayed, hasher.finalize_hex()))
-    };
-
-    let upload_fut = async {
-        let mut ul_rx = ul_rx;
-        if let Some(streaming) = dst_conn.as_streaming() {
-            streaming
-                .upload_stream(&ul_req, &mut ul_rx, None, cancel)
-                .await
-        } else {
-            DefaultStreamingAdapter(&*dst_conn)
-                .upload_stream(&ul_req, &mut ul_rx, None, cancel)
-                .await
-        }
-    };
+    let download_fut = stream_download_from_conn(&*src_conn, &dl_req, &mut dl_tx, cancel);
+    let relay_fut = relay_duplex_streams(total_size, item_label, dl_rx, ul_tx, io_ctx);
+    let upload_fut = stream_upload_to_conn(&*dst_conn, &ul_req, &mut ul_rx, cancel);
 
     let (dl_res, relay_res, ul_res) = tokio::join!(download_fut, relay_fut, upload_fut);
     if let Err(e) = dl_res {
@@ -1573,13 +1729,32 @@ mod tests {
     use crate::throttle::BandwidthThrottle;
     use async_trait::async_trait;
     use rusmit_core::{SkipRuleKind, TlsTrustPolicy, TranscriptSink};
-    use rusmit_protocols::connection::{FxpCapable, RemoteConnection, escape_public_url_path};
+    use rusmit_protocols::connection::{
+        FxpCapable, ProgressCallback, RemoteConnection, StreamingRemoteConnection,
+        escape_public_url_path,
+    };
     use rusmit_vfs::{FilePermissions, NodeKind, VfsNode};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::sync::Notify;
 
     type EndpointFileStore = Arc<Mutex<HashMap<String, Vec<u8>>>>;
     type HostStoresMap = Mutex<HashMap<String, EndpointFileStore>>;
+
+    struct StreamGate {
+        entered: Notify,
+        release: Notify,
+        chunk_sleep: Duration,
+    }
+
+    struct StaticConflictResolver(ConflictMode);
+
+    impl ConflictResolver for StaticConflictResolver {
+        fn resolve(&self, _path: &VfsPath) -> ConflictMode {
+            self.0
+        }
+    }
 
     struct MemRemote {
         proto: ProtocolKind,
@@ -1587,12 +1762,22 @@ mod tests {
         fail_first_upload: Arc<AtomicUsize>,
         fxp_calls: Arc<AtomicUsize>,
         supports_fxp: bool,
+        fxp_unsupported_err: bool,
+        stream_gate: Option<Arc<StreamGate>>,
+        exec_log: Option<Arc<Mutex<Vec<String>>>>,
     }
 
     #[async_trait]
     impl RemoteConnection for MemRemote {
         fn protocol(&self) -> ProtocolKind {
             self.proto
+        }
+        fn as_streaming(&self) -> Option<&dyn StreamingRemoteConnection> {
+            if self.stream_gate.is_some() {
+                Some(self)
+            } else {
+                None
+            }
         }
         fn as_fxp_capable_mut(&mut self) -> Option<&mut dyn FxpCapable> {
             if self.supports_fxp { Some(self) } else { None }
@@ -1619,10 +1804,22 @@ mod tests {
         }
         async fn list_dir(
             &self,
-            _path: &VfsPath,
+            path: &VfsPath,
             _cancel: &CancellationToken,
         ) -> RusmitResult<Vec<VfsNode>> {
-            Ok(Vec::new())
+            let guard = self.files.lock().expect("files lock");
+            let nodes = guard
+                .iter()
+                .filter_map(|(k, v)| {
+                    let vp = VfsPath::parse(k).ok()?;
+                    if vp.parent().unwrap_or_else(VfsPath::root) != *path {
+                        return None;
+                    }
+                    let name = vp.file_name().unwrap_or("file").to_string();
+                    Some(VfsNode::new(name, vp, NodeKind::File, v.len() as u64))
+                })
+                .collect();
+            Ok(nodes)
         }
         async fn stat(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<VfsNode> {
             let guard = self.files.lock().expect("files lock");
@@ -1661,6 +1858,11 @@ mod tests {
             bytes: &[u8],
             _cancel: &CancellationToken,
         ) -> RusmitResult<u64> {
+            if let Some(log) = &self.exec_log {
+                log.lock()
+                    .expect("log")
+                    .push(req.remote_path.as_str().to_string());
+            }
             if self.fail_first_upload.load(Ordering::SeqCst) > 0 {
                 let prev = self.fail_first_upload.fetch_sub(1, Ordering::SeqCst);
                 if prev > 0 {
@@ -1668,7 +1870,14 @@ mod tests {
                 }
             }
             let mut guard = self.files.lock().expect("files lock");
-            guard.insert(req.remote_path.as_str().to_string(), bytes.to_vec());
+            if req.byte_offset > 0
+                && let Some(existing) = guard.get_mut(req.remote_path.as_str())
+            {
+                existing.truncate(req.byte_offset as usize);
+                existing.extend_from_slice(bytes);
+            } else {
+                guard.insert(req.remote_path.as_str().to_string(), bytes.to_vec());
+            }
             Ok(bytes.len() as u64)
         }
         async fn delete(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<()> {
@@ -1740,6 +1949,65 @@ mod tests {
     }
 
     #[async_trait]
+    impl StreamingRemoteConnection for MemRemote {
+        async fn download_stream(
+            &self,
+            req: &TransferRequest,
+            sink: &mut (dyn AsyncWrite + Send + Unpin),
+            _progress: Option<&ProgressCallback>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            let data = self.download(req, cancel).await?;
+            let Some(gate) = &self.stream_gate else {
+                sink.write_all(&data).await?;
+                sink.flush().await?;
+                return Ok(data.len() as u64);
+            };
+            let split = (data.len() / 2).max(1);
+            tokio::time::sleep(gate.chunk_sleep).await;
+            sink.write_all(&data[..split]).await?;
+            sink.flush().await?;
+            gate.entered.notify_waiters();
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(RusmitError::cancelled("gated stream cancelled")),
+                _ = gate.release.notified() => {}
+            }
+            if split < data.len() {
+                sink.write_all(&data[split..]).await?;
+            }
+            sink.flush().await?;
+            Ok(data.len() as u64)
+        }
+
+        async fn upload_stream(
+            &self,
+            req: &TransferRequest,
+            source: &mut (dyn AsyncRead + Send + Unpin),
+            _progress: Option<&ProgressCallback>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 32 * 1024];
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(RusmitError::cancelled("gated upload cancelled"));
+                }
+                let n = source.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(gate) = &self.stream_gate
+                    && buf.is_empty()
+                {
+                    tokio::time::sleep(gate.chunk_sleep).await;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            self.upload(req, &buf, cancel).await
+        }
+    }
+
+    #[async_trait]
     impl FxpCapable for MemRemote {
         async fn fxp_transfer_to(
             &mut self,
@@ -1749,6 +2017,12 @@ mod tests {
             cancel: &CancellationToken,
         ) -> RusmitResult<u64> {
             self.fxp_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fxp_unsupported_err {
+                return Err(RusmitError::new(
+                    ErrorKind::UnsupportedOperation,
+                    "server disabled FXP",
+                ));
+            }
             let bytes = self
                 .download(
                     &TransferRequest {
@@ -1775,10 +2049,29 @@ mod tests {
     }
 
     struct MemFactory {
-        stores: HostStoresMap,
+        stores: Arc<HostStoresMap>,
         fail_first_upload: Arc<AtomicUsize>,
         fxp_calls: Arc<AtomicUsize>,
         supports_fxp: bool,
+        fxp_unsupported_err: bool,
+        stream_gate: Option<Arc<StreamGate>>,
+        exec_log: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    impl MemFactory {
+        fn basic(fail_uploads: usize, supports_fxp: bool) -> (Arc<Self>, Arc<HostStoresMap>) {
+            let stores = Arc::new(Mutex::new(HashMap::new()));
+            let fac = Arc::new(Self {
+                stores: Arc::clone(&stores),
+                fail_first_upload: Arc::new(AtomicUsize::new(fail_uploads)),
+                fxp_calls: Arc::new(AtomicUsize::new(0)),
+                supports_fxp,
+                fxp_unsupported_err: false,
+                stream_gate: None,
+                exec_log: None,
+            });
+            (fac, stores)
+        }
     }
 
     #[async_trait]
@@ -1800,37 +2093,196 @@ mod tests {
                 fail_first_upload: Arc::clone(&self.fail_first_upload),
                 fxp_calls: Arc::clone(&self.fxp_calls),
                 supports_fxp: self.supports_fxp,
+                fxp_unsupported_err: self.fxp_unsupported_err,
+                stream_gate: self.stream_gate.clone(),
+                exec_log: self.exec_log.clone(),
             }))
         }
     }
 
+    fn make_creds(protocol: ProtocolKind, host: &str, port: u16) -> ConnectionCredentials {
+        ConnectionCredentials {
+            protocol,
+            host: host.to_string(),
+            port,
+            username: "u".to_string(),
+            password_or_token: None,
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        }
+    }
+
+    fn remote_ep(creds: &ConnectionCredentials, path: &str) -> TransferEndpoint {
+        TransferEndpoint::Remote {
+            key: EndpointKey::from_credentials(creds),
+            creds: creds.clone(),
+            path: VfsPath::parse(path).expect("valid vfs path"),
+            options: ConnectionOptions::default(),
+        }
+    }
+
+    fn seed_remote_file(stores: &Arc<HostStoresMap>, host_port: &str, path: &str, data: &[u8]) {
+        let mut guard = stores.lock().expect("stores lock");
+        let host_map = guard
+            .entry(host_port.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())));
+        host_map
+            .lock()
+            .expect("host lock")
+            .insert(path.to_string(), data.to_vec());
+    }
+
+    fn read_remote_file(
+        stores: &Arc<HostStoresMap>,
+        host_port: &str,
+        path: &str,
+    ) -> Option<Vec<u8>> {
+        let guard = stores.lock().expect("stores lock");
+        let host_map = guard.get(host_port)?;
+        let files = host_map.lock().expect("host lock");
+        files.get(path).cloned()
+    }
+
     #[test]
-    fn job_state_machine_transitions() {
+    fn job_state_machine_full_matrix_and_bps_helpers() {
+        use JobState::{
+            AcquiringConnection, Cancelled, Completed, Failed, Paused, Queued, Running,
+        };
+        let all = [
+            Queued,
+            AcquiringConnection,
+            Running,
+            Paused,
+            Completed,
+            Failed,
+            Cancelled,
+        ];
+        for src in all {
+            let expected_terminal = matches!(src, Completed | Failed | Cancelled);
+            assert_eq!(src.is_terminal(), expected_terminal);
+            for dst in all {
+                let expected = matches!(
+                    (src, dst),
+                    (Queued, AcquiringConnection | Running | Cancelled)
+                        | (AcquiringConnection, Running | Failed | Cancelled)
+                        | (Running, Paused | Completed | Failed | Cancelled)
+                        | (Paused, Running | Cancelled)
+                );
+                assert_eq!(
+                    src.can_transition_to(dst),
+                    expected,
+                    "transition {src:?} -> {dst:?}"
+                );
+            }
+        }
+
         let mut job = TransferJob::new(
             VfsPath::parse("/local/a.txt").expect("path"),
             VfsPath::parse("/remote/a.txt").expect("path"),
         );
-        assert!(job.transition_to(JobState::AcquiringConnection).is_ok());
-        assert!(job.transition_to(JobState::Running).is_ok());
-        assert!(job.transition_to(JobState::Completed).is_ok());
-        assert!(job.state.is_terminal());
+        assert!(job.transition_to(Completed).is_err());
+        assert!(job.transition_to(AcquiringConnection).is_ok());
+        assert!(job.transition_to(Running).is_ok());
+        assert!(job.transition_to(Paused).is_ok());
+        assert!(job.transition_to(Running).is_ok());
+        assert!(job.transition_to(Completed).is_ok());
+        assert_eq!(
+            job.transition_to(Running).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-        let err = job
-            .transition_to(JobState::Running)
-            .expect_err("post-terminal transition must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-    }
-
-    #[test]
-    fn fxp_planner_routes_compatible_protocols() {
+        assert_eq!(compute_bps(0, Duration::from_secs(1)), 0);
+        assert_eq!(compute_bps(4096, Duration::from_millis(10)), 0);
+        assert_eq!(compute_bps(1000, Duration::from_millis(100)), 10_000);
         assert!(FxpTransferPlanner::plan(ProtocolKind::Ftp, ProtocolKind::FtpExplicitTls).is_ok());
-        let err = FxpTransferPlanner::plan(ProtocolKind::Sftp, ProtocolKind::S3)
-            .expect_err("non-FTP FXP must reject");
-        assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
+        assert_eq!(
+            FxpTransferPlanner::plan(ProtocolKind::Sftp, ProtocolKind::S3)
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
     }
 
     #[tokio::test]
-    async fn activity_queue_executes_rules_retries_pause_resume_and_heterogeneous_relay() {
+    async fn activity_queue_lifecycle_priority_errors_and_cleanup() {
+        let (fac, stores) = MemFactory::basic(0, false);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let factory: Arc<dyn ConnectionFactory> = Arc::new(MemFactory {
+            stores: Arc::clone(&stores),
+            fail_first_upload: Arc::new(AtomicUsize::new(0)),
+            fxp_calls: Arc::new(AtomicUsize::new(0)),
+            supports_fxp: false,
+            fxp_unsupported_err: false,
+            stream_gate: None,
+            exec_log: Some(Arc::clone(&log)),
+        });
+        let _ = fac;
+        let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
+        let mut queue = ActivityQueue::with_config(0, 0, false);
+        assert!(format!("{queue:?}").contains("ActivityQueue"));
+        assert!(format!("{:?}", queue.controller()).contains("ActivityQueueController"));
+
+        let tmp = std::env::temp_dir().join(format!("rusmit_q_prio_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let src_file = tmp.join("item.txt");
+        std::fs::write(&src_file, b"prio-payload").expect("write");
+        let sftp = make_creds(ProtocolKind::Sftp, "prio.local", 22);
+
+        let unbound_id = queue.enqueue(TransferJob::new(
+            VfsPath::parse("/unbound/a.bin").expect("p"),
+            VfsPath::parse("/unbound/b.bin").expect("p"),
+        ));
+        let low_id = queue.enqueue_with_priority(
+            TransferJob::new(
+                VfsPath::parse("/src/low").expect("p"),
+                VfsPath::parse("/low.bin").expect("p"),
+            ),
+            TransferEndpoint::Local(src_file.clone()),
+            remote_ep(&sftp, "/low.bin"),
+            10,
+        );
+        let high_id = queue.enqueue_with_priority(
+            TransferJob::new(
+                VfsPath::parse("/src/high").expect("p"),
+                VfsPath::parse("/high.bin").expect("p"),
+            ),
+            TransferEndpoint::Local(src_file.clone()),
+            remote_ep(&sftp, "/high.bin"),
+            240,
+        );
+
+        let report = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("run priority + unbound");
+        assert_eq!(report.completed, 2);
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            *log.lock().expect("log"),
+            vec!["/high.bin".to_string(), "/low.bin".to_string()]
+        );
+        assert_eq!(
+            queue.job_error(unbound_id).expect("err").kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert!(queue.job_errors_map().contains_key(&unbound_id));
+        assert!(queue.job_error(low_id).is_none());
+        assert!(queue.job_checksum_sha256(high_id).is_some());
+
+        let pending_keep = queue.enqueue(TransferJob::new(
+            VfsPath::parse("/keep/a").expect("p"),
+            VfsPath::parse("/keep/b").expect("p"),
+        ));
+        assert_eq!(queue.clear_finished(), 3);
+        assert_eq!(queue.jobs().len(), 1);
+        assert!(!queue.remove_job(Uuid::new_v4()));
+        assert!(queue.remove_job(pending_keep));
+        assert!(queue.jobs().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn activity_queue_executes_rules_retries_and_heterogeneous_relay() {
         let tmp = std::env::temp_dir().join(format!("rusmit_queue_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).expect("create temp");
         let local_src = tmp.join("payload.bin");
@@ -1838,31 +2290,10 @@ mod tests {
         let payload = vec![b'X'; 96 * 1024];
         std::fs::write(&local_src, &payload).expect("write payload");
 
-        let sftp_creds = ConnectionCredentials {
-            protocol: ProtocolKind::Sftp,
-            host: "sftp.local".to_string(),
-            port: 22,
-            username: "u".to_string(),
-            password_or_token: None,
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-        let s3_creds = ConnectionCredentials {
-            protocol: ProtocolKind::S3,
-            host: "s3.local".to_string(),
-            port: 9000,
-            username: "u".to_string(),
-            password_or_token: None,
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-
-        let factory: Arc<dyn ConnectionFactory> = Arc::new(MemFactory {
-            stores: Mutex::new(HashMap::new()),
-            fail_first_upload: Arc::new(AtomicUsize::new(1)),
-            fxp_calls: Arc::new(AtomicUsize::new(0)),
-            supports_fxp: false,
-        });
+        let sftp_creds = make_creds(ProtocolKind::Sftp, "sftp.local", 22);
+        let s3_creds = make_creds(ProtocolKind::S3, "s3.local", 9000);
+        let (fac, _) = MemFactory::basic(1, false);
+        let factory: Arc<dyn ConnectionFactory> = fac;
         let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
 
         let mut queue = ActivityQueue::with_config(1, 2, true);
@@ -1874,14 +2305,12 @@ mod tests {
             }],
         });
         queue.set_throttle(SharedBandwidthThrottle::new(BandwidthThrottle::unlimited()));
+        let mut q_progress = queue.subscribe_progress();
 
-        // Skipped dotfile job
         let skipped_id = queue.enqueue(TransferJob::new(
             VfsPath::parse("/local/.DS_Store").expect("p"),
             VfsPath::parse("/remote/.DS_Store").expect("p"),
         ));
-
-        // Upload Local -> SFTP (triggers 1 transient retry and succeeds)
         let mut up_job = TransferJob::new(
             VfsPath::parse(&local_src.to_string_lossy()).expect("p"),
             VfsPath::parse("/upload/payload.bin").expect("p"),
@@ -1890,27 +2319,21 @@ mod tests {
         let up_id = queue.enqueue_with_endpoints(
             up_job,
             TransferEndpoint::Local(local_src.clone()),
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&sftp_creds),
-                creds: sftp_creds.clone(),
-                path: VfsPath::parse("/upload/payload.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
+            remote_ep(&sftp_creds, "/upload/payload.bin"),
         );
 
         let report = queue
             .run_pending(&pool, &factory, &CancellationToken::new())
             .await
             .expect("run upload + skip");
-        assert_eq!(report.skipped, 1);
-        assert_eq!(report.completed, 1);
+        assert_eq!((report.skipped, report.completed), (1, 1));
         assert_eq!(
             queue.job_skip_decision(skipped_id),
             Some(SkipDecision::Skip)
         );
         assert!(queue.job_checksum_sha256(up_id).is_some());
+        assert!(q_progress.try_recv().is_ok());
 
-        // Heterogeneous Server-to-Server Relay: SFTP -> S3
         let mut relay_job = TransferJob::new(
             VfsPath::parse("/upload/payload.bin").expect("p"),
             VfsPath::parse("/bucket/payload.bin").expect("p"),
@@ -1918,231 +2341,341 @@ mod tests {
         relay_job.conflict_mode = ConflictMode::Overwrite;
         queue.enqueue_with_endpoints(
             relay_job,
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&sftp_creds),
-                creds: sftp_creds.clone(),
-                path: VfsPath::parse("/upload/payload.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&s3_creds),
-                creds: s3_creds.clone(),
-                path: VfsPath::parse("/bucket/payload.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
+            remote_ep(&sftp_creds, "/upload/payload.bin"),
+            remote_ep(&s3_creds, "/bucket/payload.bin"),
         );
 
-        // Download S3 -> Local with pause/resume check via controller
         let mut dl_job = TransferJob::new(
             VfsPath::parse("/bucket/payload.bin").expect("p"),
             VfsPath::parse(&local_dst.to_string_lossy()).expect("p"),
         );
         dl_job.conflict_mode = ConflictMode::Overwrite;
-        let dl_id = queue.enqueue_with_endpoints(
+        queue.enqueue_with_endpoints(
             dl_job,
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&s3_creds),
-                creds: s3_creds.clone(),
-                path: VfsPath::parse("/bucket/payload.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
+            remote_ep(&s3_creds, "/bucket/payload.bin"),
             TransferEndpoint::Local(local_dst.clone()),
         );
-
-        let ctrl = queue.controller();
-        ctrl.pause_job(dl_id).expect("pause dl");
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let _ = ctrl.resume_job(dl_id);
-        });
 
         let report2 = queue
             .run_pending(&pool, &factory, &CancellationToken::new())
             .await
             .expect("relay + download");
-        assert_eq!(report2.completed, 2);
-        assert_eq!(report2.used_fxp_count, 0);
+        assert_eq!((report2.completed, report2.used_fxp_count), (2, 0));
         assert_eq!(std::fs::read(&local_dst).expect("read dst"), payload);
-
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
-    async fn activity_queue_dispatches_fxp_for_two_ftp_endpoints_and_cancels_cleanly() {
-        let ftp_a = ConnectionCredentials {
-            protocol: ProtocolKind::Ftp,
-            host: "ftp-a.local".to_string(),
-            port: 21,
-            username: "u".to_string(),
-            password_or_token: None,
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-        let ftp_b = ConnectionCredentials {
-            protocol: ProtocolKind::FtpExplicitTls,
-            host: "ftp-b.local".to_string(),
-            port: 21,
-            username: "u".to_string(),
-            password_or_token: None,
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-
-        let fxp_calls = Arc::new(AtomicUsize::new(0));
-        let stores = Arc::new(Mutex::new(HashMap::new()));
-        {
-            let mut m = HashMap::new();
-            m.insert("/src.bin".to_string(), b"fxp-data".to_vec());
-            stores
-                .lock()
-                .expect("lock")
-                .insert("ftp-a.local:21".to_string(), Arc::new(Mutex::new(m)));
-        }
-
-        struct SharedStoreFactory {
-            stores: Arc<HostStoresMap>,
-            fxp_calls: Arc<AtomicUsize>,
-        }
-
-        #[async_trait]
-        impl ConnectionFactory for SharedStoreFactory {
-            async fn open(
-                &self,
-                creds: &ConnectionCredentials,
-                _transcript: Option<TranscriptSink>,
-                _cancel: &CancellationToken,
-            ) -> RusmitResult<Box<dyn RemoteConnection>> {
-                let mut guard = self.stores.lock().expect("lock");
-                let store = guard
-                    .entry(format!("{}:{}", creds.host, creds.port))
-                    .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
-                    .clone();
-                Ok(Box::new(MemRemote {
-                    proto: creds.protocol,
-                    files: store,
-                    fail_first_upload: Arc::new(AtomicUsize::new(0)),
-                    fxp_calls: Arc::clone(&self.fxp_calls),
-                    supports_fxp: true,
-                }))
-            }
-        }
-
-        let factory: Arc<dyn ConnectionFactory> = Arc::new(SharedStoreFactory {
-            stores: Arc::clone(&stores),
-            fxp_calls: Arc::clone(&fxp_calls),
-        });
+    async fn activity_queue_fxp_fallback_and_cancellation_controls() {
+        let ftp_a = make_creds(ProtocolKind::Ftp, "ftp-a.local", 21);
+        let ftp_b = make_creds(ProtocolKind::FtpExplicitTls, "ftp-b.local", 21);
+        let (fac, stores) = MemFactory::basic(0, true);
+        seed_remote_file(&stores, "ftp-a.local:21", "/src.bin", b"fxp-data");
+        let fxp_calls = Arc::clone(&fac.fxp_calls);
+        let factory: Arc<dyn ConnectionFactory> = fac;
         let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
         let mut queue = ActivityQueue::with_config(2, 1, true);
 
-        let fxp_job = TransferJob::new(
-            VfsPath::parse("/src.bin").expect("p"),
-            VfsPath::parse("/dst.bin").expect("p"),
-        );
         queue.enqueue_with_endpoints(
-            fxp_job,
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&ftp_a),
-                creds: ftp_a.clone(),
-                path: VfsPath::parse("/src.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&ftp_b),
-                creds: ftp_b.clone(),
-                path: VfsPath::parse("/dst.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
+            TransferJob::new(
+                VfsPath::parse("/src.bin").expect("p"),
+                VfsPath::parse("/dst.bin").expect("p"),
+            ),
+            remote_ep(&ftp_a, "/src.bin"),
+            remote_ep(&ftp_b, "/dst.bin"),
         );
-
         let report = queue
             .run_pending(&pool, &factory, &CancellationToken::new())
             .await
             .expect("fxp run");
-        assert_eq!(report.completed, 1);
-        assert_eq!(report.used_fxp_count, 1);
+        assert_eq!((report.completed, report.used_fxp_count), (1, 1));
         assert_eq!(fxp_calls.load(Ordering::SeqCst), 1);
 
-        // Cancelled job transitions to Cancelled
-        let cancelled_job = TransferJob::new(
-            VfsPath::parse("/src.bin").expect("p"),
-            VfsPath::parse("/dst2.bin").expect("p"),
+        let fallback_fac: Arc<dyn ConnectionFactory> = Arc::new(MemFactory {
+            stores: Arc::clone(&stores),
+            fail_first_upload: Arc::new(AtomicUsize::new(0)),
+            fxp_calls: Arc::clone(&fxp_calls),
+            supports_fxp: true,
+            fxp_unsupported_err: true,
+            stream_gate: None,
+            exec_log: None,
+        });
+        let pool_fb =
+            ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
+        queue.enqueue_with_endpoints(
+            TransferJob::new(
+                VfsPath::parse("/src.bin").expect("p"),
+                VfsPath::parse("/dst_fb.bin").expect("p"),
+            ),
+            remote_ep(&ftp_a, "/src.bin"),
+            remote_ep(&ftp_b, "/dst_fb.bin"),
         );
-        let cancel_id = queue.enqueue_with_endpoints(
-            cancelled_job,
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&ftp_a),
-                creds: ftp_a,
-                path: VfsPath::parse("/src.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
-            TransferEndpoint::Remote {
-                key: EndpointKey::from_credentials(&ftp_b),
-                creds: ftp_b,
-                path: VfsPath::parse("/dst2.bin").expect("p"),
-                options: ConnectionOptions::default(),
-            },
-        );
-        queue.cancel_job(cancel_id).expect("cancel job");
-        let report_c = queue
-            .run_pending(&pool, &factory, &CancellationToken::new())
+        let fb_rep = queue
+            .run_pending(&pool_fb, &fallback_fac, &CancellationToken::new())
             .await
-            .expect("run");
-        assert_eq!(report_c.completed, 0);
+            .expect("fallback relay");
+        assert_eq!((fb_rep.completed, fb_rep.used_fxp_count), (1, 0));
+
+        let c1 = queue.enqueue_with_endpoints(
+            TransferJob::new(
+                VfsPath::parse("/src.bin").expect("p"),
+                VfsPath::parse("/c1.bin").expect("p"),
+            ),
+            remote_ep(&ftp_a, "/src.bin"),
+            remote_ep(&ftp_b, "/c1.bin"),
+        );
+        let c2 = queue.enqueue_with_endpoints(
+            TransferJob::new(
+                VfsPath::parse("/src.bin").expect("p"),
+                VfsPath::parse("/c2.bin").expect("p"),
+            ),
+            remote_ep(&ftp_a, "/src.bin"),
+            remote_ep(&ftp_b, "/c2.bin"),
+        );
         assert_eq!(
             queue
-                .jobs()
-                .iter()
-                .find(|j| j.id == cancel_id)
-                .expect("job")
-                .state,
-            JobState::Cancelled
+                .controller()
+                .pause_job(Uuid::new_v4())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
         );
+        assert_eq!(
+            queue
+                .controller()
+                .resume_job(Uuid::new_v4())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            queue
+                .controller()
+                .cancel_job(Uuid::new_v4())
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        queue.pause_job(c1).expect("pause queued");
+        queue.resume_job(c1).expect("resume queued");
+        queue.cancel_job(c1).expect("cancel c1");
+        queue.cancel_all();
+        assert_eq!(queue.controller().job_state(c1), Some(JobState::Cancelled));
+        assert_eq!(queue.controller().job_state(c2), Some(JobState::Cancelled));
+        assert_eq!(queue.controller().job_state(Uuid::new_v4()), None);
     }
 
     #[tokio::test]
-    async fn activity_queue_local_to_local_respects_renamed_destination_path() {
-        let tmp = std::env::temp_dir().join(format!("rusmit_l2l_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).expect("create temp");
-        let src_a = tmp.join("src_a.txt");
-        let renamed_b = tmp.join("nested").join("renamed_b.txt");
-        std::fs::write(&src_a, b"exact-local-copy-payload").expect("write src");
+    async fn activity_queue_conflict_resolver_upload_and_local_matrix() {
+        let tmp = std::env::temp_dir().join(format!("rusmit_conf_up_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let src_full = tmp.join("src.bin");
+        std::fs::write(&src_full, b"0123456789").expect("write");
+        let l2l_dst = tmp.join("nested").join("renamed.bin");
 
+        let sftp = make_creds(ProtocolKind::Sftp, "conf-up.local", 22);
+        let (fac, stores) = MemFactory::basic(0, false);
+        seed_remote_file(&stores, "conf-up.local:22", "/dir/file.bin", b"0123");
+        let factory: Arc<dyn ConnectionFactory> = fac;
+        let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
+
+        // 1. Ask without resolver -> fails with AlreadyExists; Local->Local copies to renamed path
+        let mut q = ActivityQueue::default();
+        let ask_fail = q.enqueue_with_endpoints(
+            TransferJob::new(
+                VfsPath::parse("/src.bin").expect("p"),
+                VfsPath::parse("/dir/file.bin").expect("p"),
+            ),
+            TransferEndpoint::Local(src_full.clone()),
+            remote_ep(&sftp, "/dir/file.bin"),
+        );
+        let mut l2l_job = TransferJob::new(
+            VfsPath::parse(&src_full.to_string_lossy()).expect("p"),
+            VfsPath::parse(&l2l_dst.to_string_lossy()).expect("p"),
+        );
+        l2l_job.conflict_mode = ConflictMode::Overwrite;
+        q.enqueue_with_endpoints(
+            l2l_job,
+            TransferEndpoint::Local(src_full.clone()),
+            TransferEndpoint::Local(l2l_dst.clone()),
+        );
+        let rep0 = q
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("run");
+        assert_eq!((rep0.completed, rep0.failed), (1, 1));
+        assert_eq!(
+            q.job_error(ask_fail).expect("err").kind,
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&l2l_dst).expect("l2l"), b"0123456789");
+
+        // 2. Ask resolved to Skip, Resume, and KeepBoth on Local -> Remote
+        for (mode, expected_bytes) in [
+            (ConflictMode::Skip, 0u64),
+            (ConflictMode::Resume, 6u64),
+            (ConflictMode::KeepBoth, 10u64),
+        ] {
+            q.set_conflict_resolver(Arc::new(StaticConflictResolver(mode)));
+            q.enqueue_with_endpoints(
+                TransferJob::new(
+                    VfsPath::parse("/src.bin").expect("p"),
+                    VfsPath::parse("/dir/file.bin").expect("p"),
+                ),
+                TransferEndpoint::Local(src_full.clone()),
+                remote_ep(&sftp, "/dir/file.bin"),
+            );
+            let r = q
+                .run_pending(&pool, &factory, &CancellationToken::new())
+                .await
+                .expect("resolved upload");
+            assert_eq!(r.bytes_transferred, expected_bytes);
+        }
+        assert_eq!(
+            read_remote_file(&stores, "conf-up.local:22", "/dir/file.bin").as_deref(),
+            Some(&b"0123456789"[..])
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn activity_queue_conflict_resolver_download_matrix() {
+        let tmp = std::env::temp_dir().join(format!("rusmit_conf_dl_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let dst_file = tmp.join("dl.bin");
+        std::fs::write(&dst_file, b"ABCD").expect("seed partial local");
+
+        let sftp = make_creds(ProtocolKind::Sftp, "conf-dl.local", 22);
+        let (fac, stores) = MemFactory::basic(0, false);
+        seed_remote_file(&stores, "conf-dl.local:22", "/remote/dl.bin", b"ABCDEFGHIJ");
+        let factory: Arc<dyn ConnectionFactory> = fac;
+        let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(30)).expect("cfg"));
+
+        let mut q = ActivityQueue::with_config(1, 0, false);
+        let fail_id = q.enqueue_with_endpoints(
+            TransferJob::new(
+                VfsPath::parse("/remote/dl.bin").expect("p"),
+                VfsPath::parse("/local/dl.bin").expect("p"),
+            ),
+            remote_ep(&sftp, "/remote/dl.bin"),
+            TransferEndpoint::Local(dst_file.clone()),
+        );
+        let rep_fail = q
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("ask fail");
+        assert_eq!(rep_fail.failed, 1);
+        assert_eq!(
+            q.job_error(fail_id).expect("err").kind,
+            ErrorKind::AlreadyExists
+        );
+
+        for (mode, expected_bytes) in [
+            (ConflictMode::Skip, 0u64),
+            (ConflictMode::Resume, 6u64),
+            (ConflictMode::Resume, 0u64),
+            (ConflictMode::KeepBoth, 10u64),
+        ] {
+            q.set_conflict_resolver(Arc::new(StaticConflictResolver(mode)));
+            q.enqueue_with_endpoints(
+                TransferJob::new(
+                    VfsPath::parse("/remote/dl.bin").expect("p"),
+                    VfsPath::parse("/local/dl.bin").expect("p"),
+                ),
+                remote_ep(&sftp, "/remote/dl.bin"),
+                TransferEndpoint::Local(dst_file.clone()),
+            );
+            let rep = q
+                .run_pending(&pool, &factory, &CancellationToken::new())
+                .await
+                .expect("resolved download");
+            assert_eq!(rep.bytes_transferred, expected_bytes);
+        }
+        assert_eq!(std::fs::read(&dst_file).expect("resumed"), b"ABCDEFGHIJ");
+        let dir_count = std::fs::read_dir(&tmp).expect("rd").count();
+        assert_eq!(dir_count, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn activity_queue_live_jobs_snapshot_tracks_atomic_streaming_progress() {
+        let tmp = std::env::temp_dir().join(format!("rusmit_live_snap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let dst_file = tmp.join("streamed.bin");
+        let payload = vec![b'Z'; 128 * 1024];
+
+        let gate = Arc::new(StreamGate {
+            entered: Notify::new(),
+            release: Notify::new(),
+            chunk_sleep: Duration::from_millis(40),
+        });
+        let stores: Arc<HostStoresMap> = Arc::new(Mutex::new(HashMap::new()));
+        seed_remote_file(&stores, "stream.local:22", "/big.bin", &payload);
         let factory: Arc<dyn ConnectionFactory> = Arc::new(MemFactory {
-            stores: Mutex::new(HashMap::new()),
+            stores: Arc::clone(&stores),
             fail_first_upload: Arc::new(AtomicUsize::new(0)),
             fxp_calls: Arc::new(AtomicUsize::new(0)),
             supports_fxp: false,
+            fxp_unsupported_err: false,
+            stream_gate: Some(Arc::clone(&gate)),
+            exec_log: None,
         });
         let pool = ConnectionPool::new(PoolConfig::new(1, Duration::from_secs(30)).expect("cfg"));
         let mut queue = ActivityQueue::with_config(1, 0, false);
+        let sftp = make_creds(ProtocolKind::Sftp, "stream.local", 22);
 
         let mut job = TransferJob::new(
-            VfsPath::parse(&src_a.to_string_lossy()).expect("src vfs"),
-            VfsPath::parse(&renamed_b.to_string_lossy()).expect("dst vfs"),
+            VfsPath::parse("/big.bin").expect("p"),
+            VfsPath::parse("/local/streamed.bin").expect("p"),
         );
         job.conflict_mode = ConflictMode::Overwrite;
-        queue.enqueue_with_endpoints(
+        let job_id = queue.enqueue_with_endpoints(
             job,
-            TransferEndpoint::Local(src_a.clone()),
-            TransferEndpoint::Local(renamed_b.clone()),
+            remote_ep(&sftp, "/big.bin"),
+            TransferEndpoint::Local(dst_file.clone()),
         );
+        let ctrl = queue.controller();
+        let mut prog_rx = ctrl.subscribe_progress();
 
-        let report = queue
-            .run_pending(&pool, &factory, &CancellationToken::new())
-            .await
-            .expect("local-to-local run succeeds");
-        assert_eq!(report.completed, 1);
-        assert_eq!(report.bytes_transferred, 24);
-        assert!(renamed_b.exists(), "renamed destination file must exist");
-        assert!(
-            !tmp.join("nested").join("src_a.txt").exists(),
-            "must not copy to original filename in dest_dir"
-        );
+        let pre = ctrl.live_jobs_snapshot();
+        assert_eq!(pre.len(), 1);
         assert_eq!(
-            std::fs::read(&renamed_b).expect("read renamed"),
-            b"exact-local-copy-payload"
+            (pre[0].job.state, pre[0].total_bytes),
+            (JobState::Queued, None)
         );
 
+        let entered_fut = gate.entered.notified();
+        let run_handle = tokio::spawn(async move {
+            let report = queue
+                .run_pending(&pool, &factory, &CancellationToken::new())
+                .await
+                .expect("gated run");
+            (queue, report)
+        });
+
+        entered_fut.await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let mid = ctrl.live_jobs_snapshot();
+        assert_eq!(mid[0].job.state, JobState::Running);
+        assert_eq!(mid[0].total_bytes, Some(payload.len() as u64));
+        assert!(mid[0].bytes_transferred > 0 && mid[0].bytes_transferred < payload.len() as u64);
+        assert!(mid[0].bytes_per_second > 0);
+
+        ctrl.pause_job(job_id).expect("pause mid-stream");
+        assert_eq!(ctrl.job_state(job_id), Some(JobState::Paused));
+        assert_eq!(ctrl.live_jobs_snapshot()[0].bytes_per_second, 0);
+        ctrl.resume_job(job_id).expect("resume mid-stream");
+        assert_eq!(ctrl.job_state(job_id), Some(JobState::Running));
+
+        gate.release.notify_waiters();
+        let (_queue, report) = run_handle.await.expect("join queue");
+        assert_eq!(report.completed, 1);
+        assert!(prog_rx.try_recv().is_ok());
+
+        let post = ctrl.live_jobs_snapshot();
+        assert_eq!(post[0].job.state, JobState::Completed);
+        assert_eq!(post[0].bytes_transferred, payload.len() as u64);
+        assert_eq!(post[0].bytes_per_second, 0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

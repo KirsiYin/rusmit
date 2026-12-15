@@ -86,6 +86,9 @@ pub struct ProtocolInfo {
 }
 
 impl ProtocolKind {
+    pub const LABEL_SFTP: &'static str = "SFTP";
+    pub const LABEL_FTP: &'static str = "FTP";
+
     pub const ALL_FAMILIES: [ProtocolFamily; 11] = [
         ProtocolFamily::Ftp,
         ProtocolFamily::Sftp,
@@ -255,75 +258,181 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_eleven_protocol_families_registered() {
+    fn protocol_matrix_covers_all_families_variants_ports_tls_and_sdef() {
         let families = ProtocolKind::all_families();
-        assert_eq!(families.len(), 11);
-
         let info = ProtocolKind::registry_info();
+        assert_eq!(families.len(), 11);
         assert_eq!(info.len(), 11);
 
-        let unique_ids: HashSet<&str> = families.iter().map(|f| f.canonical_id()).collect();
-        assert_eq!(unique_ids.len(), 11);
-
-        for variant in ProtocolKind::all_variants() {
-            let roundtrip =
-                ProtocolKind::from_sdef_code(variant.sdef_code()).expect("SDEF code resolves");
-            assert_eq!(roundtrip, *variant);
+        let expected_families = [
+            (ProtocolFamily::Ftp, "ftp", "FTP / FTPS", 21, true, 3),
+            (ProtocolFamily::Sftp, "sftp", "SFTP", 22, true, 1),
+            (ProtocolFamily::WebDav, "webdav", "WebDAV", 80, true, 2),
+            (ProtocolFamily::S3, "s3", "Amazon S3", 443, true, 3),
+            (ProtocolFamily::B2, "b2", "Backblaze B2", 443, true, 1),
+            (
+                ProtocolFamily::Azure,
+                "azure",
+                "Microsoft Azure",
+                443,
+                true,
+                1,
+            ),
+            (
+                ProtocolFamily::OpenStackSwift,
+                "swift",
+                "OpenStack Swift",
+                443,
+                true,
+                2,
+            ),
+            (
+                ProtocolFamily::GoogleDrive,
+                "google_drive",
+                "Google Drive",
+                443,
+                true,
+                1,
+            ),
+            (ProtocolFamily::Dropbox, "dropbox", "Dropbox", 443, true, 1),
+            (ProtocolFamily::Box, "box", "Box", 443, true, 1),
+            (
+                ProtocolFamily::OneDrive,
+                "onedrive",
+                "Microsoft OneDrive",
+                443,
+                true,
+                2,
+            ),
+        ];
+        for (idx, (fam, id, disp, port, tls, count)) in expected_families.into_iter().enumerate() {
+            assert_eq!(fam.canonical_id(), id);
+            assert_eq!(fam.display_name(), disp);
+            assert_eq!(info[idx].family, fam);
+            assert_eq!(info[idx].family_id, id);
+            assert_eq!(info[idx].display_name, disp);
+            assert_eq!(info[idx].default_port, port);
+            assert_eq!(info[idx].supports_tls, tls);
+            assert_eq!(info[idx].variants.len(), count);
         }
 
-        let azcd = ProtocolKind::from_sdef_code("AZCD").expect_err("AZCD is excluded");
-        assert_eq!(azcd.kind, ErrorKind::UnsupportedOperation);
+        let variant_matrix = [
+            (ProtocolKind::Ftp, ProtocolFamily::Ftp, 21, false, "FTP "),
+            (
+                ProtocolKind::FtpImplicitTls,
+                ProtocolFamily::Ftp,
+                990,
+                true,
+                "FSSL",
+            ),
+            (
+                ProtocolKind::FtpExplicitTls,
+                ProtocolFamily::Ftp,
+                21,
+                true,
+                "FTPS",
+            ),
+            (ProtocolKind::Sftp, ProtocolFamily::Sftp, 22, true, "SFTP"),
+            (
+                ProtocolKind::WebDav,
+                ProtocolFamily::WebDav,
+                80,
+                false,
+                "WDAV",
+            ),
+            (
+                ProtocolKind::WebDavHttps,
+                ProtocolFamily::WebDav,
+                443,
+                true,
+                "SDAV",
+            ),
+            (ProtocolKind::S3, ProtocolFamily::S3, 443, true, "S3  "),
+            (
+                ProtocolKind::S3IamRole,
+                ProtocolFamily::S3,
+                443,
+                true,
+                "IAM ",
+            ),
+            (
+                ProtocolKind::DreamObjects,
+                ProtocolFamily::S3,
+                443,
+                true,
+                "DMOB",
+            ),
+            (ProtocolKind::B2, ProtocolFamily::B2, 443, true, "BBB2"),
+            (
+                ProtocolKind::Azure,
+                ProtocolFamily::Azure,
+                443,
+                true,
+                "AZUR",
+            ),
+            (
+                ProtocolKind::OpenStackSwift,
+                ProtocolFamily::OpenStackSwift,
+                443,
+                true,
+                "SWFT",
+            ),
+            (
+                ProtocolKind::RackspaceCloudFiles,
+                ProtocolFamily::OpenStackSwift,
+                443,
+                true,
+                "RSCF",
+            ),
+            (
+                ProtocolKind::GoogleDrive,
+                ProtocolFamily::GoogleDrive,
+                443,
+                true,
+                "GDRV",
+            ),
+            (
+                ProtocolKind::Dropbox,
+                ProtocolFamily::Dropbox,
+                443,
+                true,
+                "DBX ",
+            ),
+            (ProtocolKind::Box, ProtocolFamily::Box, 443, true, "BOX "),
+            (
+                ProtocolKind::OneDrive,
+                ProtocolFamily::OneDrive,
+                443,
+                true,
+                "1DRV",
+            ),
+            (
+                ProtocolKind::OneDriveForBusiness,
+                ProtocolFamily::OneDrive,
+                443,
+                true,
+                "1DRB",
+            ),
+        ];
+        assert_eq!(variant_matrix.len(), ProtocolKind::all_variants().len());
+        let unique_codes: HashSet<&str> = variant_matrix.iter().map(|r| r.4).collect();
+        assert_eq!(unique_codes.len(), 18);
+
+        for (kind, fam, port, tls, code) in variant_matrix {
+            assert_eq!(kind.family(), fam);
+            assert_eq!(kind.default_port(), port);
+            assert_eq!(kind.uses_tls(), tls);
+            assert_eq!(kind.sdef_code(), code);
+            assert_eq!(ProtocolKind::from_sdef_code(code).unwrap(), kind);
+            assert_eq!(
+                ProtocolKind::from_sdef_code(&code.trim().to_ascii_lowercase()).unwrap(),
+                kind
+            );
+        }
     }
 
     #[test]
-    fn sdef_protocol_codes_match_shipped_sdef_one_to_one() {
-        let canonical = [
-            (ProtocolKind::Ftp, "FTP "),
-            (ProtocolKind::FtpImplicitTls, "FSSL"),
-            (ProtocolKind::FtpExplicitTls, "FTPS"),
-            (ProtocolKind::S3, "S3  "),
-            (ProtocolKind::S3IamRole, "IAM "),
-            (ProtocolKind::Sftp, "SFTP"),
-            (ProtocolKind::WebDav, "WDAV"),
-            (ProtocolKind::WebDavHttps, "SDAV"),
-            (ProtocolKind::Azure, "AZUR"),
-            (ProtocolKind::B2, "BBB2"),
-            (ProtocolKind::Box, "BOX "),
-            (ProtocolKind::RackspaceCloudFiles, "RSCF"),
-            (ProtocolKind::DreamObjects, "DMOB"),
-            (ProtocolKind::Dropbox, "DBX "),
-            (ProtocolKind::GoogleDrive, "GDRV"),
-            (ProtocolKind::OneDrive, "1DRV"),
-            (ProtocolKind::OneDriveForBusiness, "1DRB"),
-            (ProtocolKind::OpenStackSwift, "SWFT"),
-        ];
-
-        assert_eq!(canonical.len(), ProtocolKind::all_variants().len());
-        let unique_codes: HashSet<&str> = canonical.iter().map(|(_, code)| *code).collect();
-        assert_eq!(unique_codes.len(), 18);
-
-        for (kind, code) in canonical {
-            assert_eq!(code.len(), 4, "SDEF code '{code}' must be 4 chars");
-            assert_eq!(kind.sdef_code(), code);
-            assert_eq!(
-                ProtocolKind::from_sdef_code(code).expect("canonical SDEF code resolves"),
-                kind
-            );
-            assert_eq!(
-                ProtocolKind::from_sdef_code(&code.trim().to_ascii_lowercase())
-                    .expect("case-insensitive trimmed SDEF code resolves"),
-                kind
-            );
-        }
-
-        // Discontinued Amazon Cloud Drive ("AZCD") 4-char code is rejected
-        for azcd_input in ["AZCD", "azcd", " AZCD "] {
-            let err = ProtocolKind::from_sdef_code(azcd_input)
-                .expect_err("AZCD must be rejected as unsupported");
-            assert_eq!(err.kind, ErrorKind::UnsupportedOperation);
-        }
-
-        // Non-conflicting legacy aliases accepted by from_sdef_code()
+    fn sdef_legacy_aliases_and_rejections_matrix() {
         let legacy_aliases = [
             ("FTPE", ProtocolKind::FtpExplicitTls),
             ("WDVS", ProtocolKind::WebDavHttps),
@@ -335,18 +444,20 @@ mod tests {
             ("ONED", ProtocolKind::OneDrive),
             ("ONEB", ProtocolKind::OneDriveForBusiness),
         ];
+        assert_eq!(legacy_aliases.len(), 9);
         for (alias, expected) in legacy_aliases {
+            assert_eq!(ProtocolKind::from_sdef_code(alias).unwrap(), expected);
             assert_eq!(
-                ProtocolKind::from_sdef_code(alias).expect("legacy alias resolves"),
-                expected
-            );
-            assert_eq!(
-                ProtocolKind::from_sdef_code(&alias.to_ascii_lowercase())
-                    .expect("lowercase legacy alias resolves"),
+                ProtocolKind::from_sdef_code(&alias.to_ascii_lowercase()).unwrap(),
                 expected
             );
         }
-
+        for azcd in ["AZCD", "azcd", " AZCD "] {
+            assert_eq!(
+                ProtocolKind::from_sdef_code(azcd).unwrap_err().kind,
+                ErrorKind::UnsupportedOperation
+            );
+        }
         let unknown = ProtocolKind::from_sdef_code("NOPE").expect_err("unknown code fails");
         assert_eq!(unknown.kind, ErrorKind::ConfigurationInvalid);
     }

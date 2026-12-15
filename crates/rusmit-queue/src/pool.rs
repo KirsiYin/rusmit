@@ -105,57 +105,63 @@ impl PooledConnection {
     }
 
     pub async fn release(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            if self.poisoned {
-                let _ = conn.disconnect().await;
+        let Some(mut conn) = self.conn.take() else {
+            drop(self.permit.take());
+            return;
+        };
+        if self.poisoned {
+            let _ = conn.disconnect().await;
+            drop(self.permit.take());
+            return;
+        }
+        let overflow = {
+            let mut guard = self.slots.lock().expect("pool slots lock poisoned");
+            let queue = guard.entry(self.key.clone()).or_default();
+            if queue.len() < self.max_connections {
+                queue.push_back(IdleSlot {
+                    conn,
+                    idle_since: Instant::now(),
+                });
+                None
             } else {
-                let overflow = {
-                    let mut guard = self.slots.lock().expect("pool slots lock poisoned");
-                    let queue = guard.entry(self.key.clone()).or_default();
-                    if queue.len() < self.max_connections {
-                        queue.push_back(IdleSlot {
-                            conn,
-                            idle_since: Instant::now(),
-                        });
-                        None
-                    } else {
-                        Some(conn)
-                    }
-                };
-                if let Some(mut extra) = overflow {
-                    let _ = extra.disconnect().await;
-                }
+                Some(conn)
             }
+        };
+        if let Some(mut extra) = overflow {
+            let _ = extra.disconnect().await;
         }
         drop(self.permit.take());
     }
 }
 
+fn spawn_disconnect(mut conn: Box<dyn RemoteConnection>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = conn.disconnect().await;
+        });
+    }
+}
+
 impl Drop for PooledConnection {
     fn drop(&mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            if self.poisoned {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        let _ = conn.disconnect().await;
-                    });
-                }
+        let Some(conn) = self.conn.take() else {
+            drop(self.permit.take());
+            return;
+        };
+        if self.poisoned {
+            spawn_disconnect(conn);
+            drop(self.permit.take());
+            return;
+        }
+        if let Ok(mut guard) = self.slots.lock() {
+            let queue = guard.entry(self.key.clone()).or_default();
+            if queue.len() < self.max_connections {
+                queue.push_back(IdleSlot {
+                    conn,
+                    idle_since: Instant::now(),
+                });
             } else {
-                if let Ok(mut guard) = self.slots.lock() {
-                    let queue = guard.entry(self.key.clone()).or_default();
-                    if queue.len() < self.max_connections {
-                        queue.push_back(IdleSlot {
-                            conn,
-                            idle_since: Instant::now(),
-                        });
-                    } else {
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move {
-                                let _ = conn.disconnect().await;
-                            });
-                        }
-                    }
-                }
+                spawn_disconnect(conn);
             }
         }
         drop(self.permit.take());
@@ -544,6 +550,20 @@ mod tests {
         opens: Arc<AtomicUsize>,
         healthy: Arc<AtomicBool>,
         disconnects: Arc<AtomicUsize>,
+        seen_insecure_opt: Arc<AtomicBool>,
+        seen_transcript: Arc<AtomicBool>,
+    }
+
+    impl MockFactory {
+        fn new() -> Self {
+            Self {
+                opens: Arc::new(AtomicUsize::new(0)),
+                healthy: Arc::new(AtomicBool::new(true)),
+                disconnects: Arc::new(AtomicUsize::new(0)),
+                seen_insecure_opt: Arc::new(AtomicBool::new(false)),
+                seen_transcript: Arc::new(AtomicBool::new(false)),
+            }
+        }
     }
 
     #[async_trait]
@@ -551,11 +571,14 @@ mod tests {
         async fn open(
             &self,
             _creds: &ConnectionCredentials,
-            _transcript: Option<TranscriptSink>,
+            transcript: Option<TranscriptSink>,
             cancel: &CancellationToken,
         ) -> RusmitResult<Box<dyn RemoteConnection>> {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("factory open cancelled"));
+            }
+            if transcript.is_some() {
+                self.seen_transcript.store(true, Ordering::SeqCst);
             }
             let id = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(Box::new(MockPoolConn {
@@ -564,147 +587,185 @@ mod tests {
                 disconnects: Arc::clone(&self.disconnects),
             }))
         }
+
+        async fn open_with_options(
+            &self,
+            creds: &ConnectionCredentials,
+            options: &ConnectionOptions,
+            transcript: Option<TranscriptSink>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<Box<dyn RemoteConnection>> {
+            if options.insecure_testbed {
+                self.seen_insecure_opt.store(true, Ordering::SeqCst);
+            }
+            self.open(creds, transcript, cancel).await
+        }
     }
 
-    #[test]
-    fn pool_config_enforces_max_connections() {
-        let err = PoolConfig::new(0, Duration::from_secs(30))
-            .expect_err("zero max_connections must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-
-        let cfg = PoolConfig::new(4, Duration::from_secs(60)).expect("valid config");
-        let pool = ConnectionPool::new(cfg);
-        assert_eq!(pool.available_permits(), 4);
-    }
-
-    #[test]
-    fn idle_ttl_policy_detects_expired() {
-        let cfg = PoolConfig::new(2, Duration::from_secs(30)).expect("valid");
-        let now = Instant::now();
-        let fresh = now - Duration::from_secs(5);
-        let stale = now - Duration::from_secs(45);
-        assert!(!cfg.is_idle_expired(fresh, now));
-        assert!(cfg.is_idle_expired(stale, now));
-
-        let pool = ConnectionPool::new(cfg);
-        assert_eq!(pool.expire_idle(&[fresh, stale], now), 1);
-    }
-
-    #[tokio::test]
-    async fn pool_reuses_healthy_evicts_unhealthy_poisoned_and_expired() {
-        let creds = ConnectionCredentials {
+    fn sftp_creds(host: &str) -> ConnectionCredentials {
+        ConnectionCredentials {
             protocol: ProtocolKind::Sftp,
-            host: "127.0.0.1".to_string(),
+            host: host.to_string(),
             port: 2222,
             username: "testuser".to_string(),
             password_or_token: Some("pw".to_string()),
             initial_path: None,
             trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-        let key = EndpointKey::from_credentials(&creds);
-        let opens = Arc::new(AtomicUsize::new(0));
-        let healthy = Arc::new(AtomicBool::new(true));
-        let disconnects = Arc::new(AtomicUsize::new(0));
-        let factory = MockFactory {
-            opens: Arc::clone(&opens),
-            healthy: Arc::clone(&healthy),
-            disconnects: Arc::clone(&disconnects),
-        };
+        }
+    }
 
-        let pool = ConnectionPool::new(PoolConfig::new(1, Duration::from_millis(80)).expect("cfg"));
+    #[test]
+    fn pool_config_accessors_and_idle_ttl_policy() {
+        assert_eq!(
+            PoolConfig::new(0, Duration::from_secs(30))
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let cfg = PoolConfig::new(4, Duration::from_secs(30)).expect("valid config");
+        let pool = ConnectionPool::new(cfg.clone());
+        assert_eq!(pool.config(), &cfg);
+        assert_eq!(pool.available_permits(), 4);
+        assert!(format!("{pool:?}").contains("ConnectionPool"));
+
+        let now = Instant::now();
+        let fresh = now - Duration::from_secs(5);
+        let stale = now - Duration::from_secs(45);
+        assert!(!cfg.is_idle_expired(fresh, now));
+        assert!(cfg.is_idle_expired(stale, now));
+        assert_eq!(pool.expire_idle(&[fresh, stale], now), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_healthy_options_poison_recovery_and_idle_eviction() {
+        let creds = sftp_creds("127.0.0.1");
+        let key = EndpointKey::from_credentials(&creds);
+        let factory = MockFactory::new();
+        let pool = ConnectionPool::new(PoolConfig::new(1, Duration::from_millis(60)).expect("cfg"));
         let cancel = CancellationToken::new();
 
-        // 1. Open first connection and release back to pool
         {
-            let c1 = pool
-                .acquire_connection(&key, &creds, &factory, &cancel)
+            let opts = ConnectionOptions {
+                insecure_testbed: true,
+                ..ConnectionOptions::default()
+            };
+            let mut c1 = pool
+                .acquire_connection_with_options(
+                    &key,
+                    &creds,
+                    &opts,
+                    Some(TranscriptSink::new("pool-ut", 8)),
+                    &factory,
+                    &cancel,
+                )
                 .await
                 .expect("acquire 1");
+            assert!(!c1.is_poisoned());
+            assert!(format!("{c1:?}").contains("PooledConnection"));
+            c1.change_dir(&VfsPath::root(), &cancel)
+                .await
+                .expect("deref_mut");
             assert_eq!(c1.raw_command("", &cancel).await.expect("cmd"), "conn-1");
             c1.release().await;
         }
-        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(factory.seen_insecure_opt.load(Ordering::SeqCst));
+        assert!(factory.seen_transcript.load(Ordering::SeqCst));
+        assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
         assert_eq!(pool.idle_count(&key), 1);
 
-        // 2. Reuse existing healthy connection
         {
             let c2 = pool
                 .acquire_connection(&key, &creds, &factory, &cancel)
                 .await
-                .expect("acquire 2");
-            assert_eq!(c2.raw_command("", &cancel).await.expect("cmd"), "conn-1");
-            assert_eq!(opens.load(Ordering::SeqCst), 1);
+                .unwrap();
+            assert_eq!(c2.raw_command("", &cancel).await.unwrap(), "conn-1");
+            assert_eq!(factory.opens.load(Ordering::SeqCst), 1);
         }
 
-        // 3. Unhealthy keep_alive triggers eviction and opens fresh connection
-        healthy.store(false, Ordering::SeqCst);
+        factory.healthy.store(false, Ordering::SeqCst);
         {
             let mut c3 = pool
                 .acquire_connection(&key, &creds, &factory, &cancel)
                 .await
-                .expect("acquire 3");
-            assert_eq!(opens.load(Ordering::SeqCst), 2);
-            assert_eq!(disconnects.load(Ordering::SeqCst), 1);
-            // Mark poisoned -> disconnected instead of pooled
+                .unwrap();
+            assert_eq!(factory.opens.load(Ordering::SeqCst), 2);
+            assert_eq!(factory.disconnects.load(Ordering::SeqCst), 1);
             c3.mark_poisoned();
+            assert!(c3.is_poisoned());
             c3.release().await;
         }
-        assert_eq!(disconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(factory.disconnects.load(Ordering::SeqCst), 2);
         assert_eq!(pool.idle_count(&key), 0);
 
-        // 4. TTL expiration drains stale idle connections
-        healthy.store(true, Ordering::SeqCst);
-        {
-            let c4 = pool
-                .acquire_connection(&key, &creds, &factory, &cancel)
-                .await
-                .expect("acquire 4");
-            c4.release().await;
-        }
+        factory.healthy.store(true, Ordering::SeqCst);
+        let c4 = pool
+            .acquire_connection(&key, &creds, &factory, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(c4.raw_command("", &cancel).await.unwrap(), "conn-3");
+        c4.release().await;
         assert_eq!(pool.idle_count(&key), 1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let evicted = pool.expire_idle_connections().await;
-        assert_eq!(evicted, 1);
-        assert_eq!(pool.idle_count(&key), 0);
 
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(pool.expire_idle_connections().await, 1);
+        assert_eq!(pool.idle_count(&key), 0);
         pool.drain_all().await;
     }
 
     #[tokio::test]
-    async fn pool_acquire_respects_cancellation_when_saturated() {
-        let creds = ConnectionCredentials {
-            protocol: ProtocolKind::Sftp,
-            host: "127.0.0.1".to_string(),
-            port: 2222,
-            username: "testuser".to_string(),
-            password_or_token: None,
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        };
-        let key = EndpointKey::from_credentials(&creds);
-        let factory = MockFactory {
-            opens: Arc::new(AtomicUsize::new(0)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            disconnects: Arc::new(AtomicUsize::new(0)),
-        };
+    async fn per_host_concurrency_and_acquire_cancellation_matrix() {
+        let creds_a = sftp_creds("host-a.local");
+        let creds_b = sftp_creds("host-b.local");
+        let key_a = EndpointKey::from_credentials(&creds_a);
+        let key_b = EndpointKey::from_credentials(&creds_b);
+        let factory = MockFactory::new();
+        let cancel = CancellationToken::new();
 
         let pool = ConnectionPool::new(PoolConfig::new(1, Duration::from_secs(30)).expect("cfg"));
-        let _held = pool
-            .acquire_connection(&key, &creds, &factory, &CancellationToken::new())
+        let permit = pool
+            .acquire_with_cancellation(&cancel)
             .await
-            .expect("held connection");
+            .expect("global permit");
+        assert_eq!(pool.available_permits(), 0);
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        assert_eq!(
+            pool.acquire_with_cancellation(&pre_cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        drop(permit);
+        assert_eq!(pool.available_permits(), 1);
 
-        let cancel = CancellationToken::new();
-        let trigger = cancel.clone();
+        let held_a = pool
+            .acquire_connection(&key_a, &creds_a, &factory, &cancel)
+            .await
+            .unwrap();
+        // Different host can acquire concurrently even while host-a is saturated at max=1
+        let held_b = pool
+            .acquire_connection(&key_b, &creds_b, &factory, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(held_b.protocol(), ProtocolKind::Sftp);
+        held_b.release().await;
+
+        let sat_cancel = CancellationToken::new();
+        let trigger = sat_cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             trigger.cancel();
         });
-
-        let err = pool
-            .acquire_connection(&key, &creds, &factory, &cancel)
-            .await
-            .expect_err("saturated acquire must cancel");
-        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(
+            pool.acquire_connection(&key_a, &creds_a, &factory, &sat_cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        drop(held_a);
+        pool.drain_all().await;
     }
 }

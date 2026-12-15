@@ -675,8 +675,8 @@ pub fn render_favorites_editor_sheet(
 
 pub fn protocol_short_label(pk: ProtocolKind) -> &'static str {
     match pk {
-        ProtocolKind::Sftp => "SFTP",
-        ProtocolKind::Ftp => "FTP",
+        ProtocolKind::Sftp => ProtocolKind::LABEL_SFTP,
+        ProtocolKind::Ftp => ProtocolKind::LABEL_FTP,
         ProtocolKind::FtpExplicitTls => "FTPS Explicit",
         ProtocolKind::FtpImplicitTls => "FTPS Implicit",
         ProtocolKind::WebDav => "WebDAV",
@@ -779,5 +779,46 @@ impl RootWindowView {
                 Err(e) => this.set_status(format!("Delete favorite failed: {e}"), true),
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn protocol_short_label_covers_all_variants_uniquely() {
+        let expected = [
+            (ProtocolKind::Sftp, "SFTP"),
+            (ProtocolKind::Ftp, "FTP"),
+            (ProtocolKind::FtpExplicitTls, "FTPS Explicit"),
+            (ProtocolKind::FtpImplicitTls, "FTPS Implicit"),
+            (ProtocolKind::WebDav, "WebDAV"),
+            (ProtocolKind::WebDavHttps, "WebDAV HTTPS"),
+            (ProtocolKind::S3, "Amazon S3"),
+            (ProtocolKind::S3IamRole, "S3 IAM Role"),
+            (ProtocolKind::DreamObjects, "DreamObjects"),
+            (ProtocolKind::B2, "Backblaze B2"),
+            (ProtocolKind::Azure, "Azure"),
+            (ProtocolKind::OpenStackSwift, "Swift"),
+            (ProtocolKind::RackspaceCloudFiles, "Rackspace"),
+            (ProtocolKind::GoogleDrive, "Google Drive"),
+            (ProtocolKind::Dropbox, "Dropbox"),
+            (ProtocolKind::Box, "Box"),
+            (ProtocolKind::OneDrive, "OneDrive"),
+            (ProtocolKind::OneDriveForBusiness, "OneDrive Biz"),
+        ];
+        assert_eq!(expected.len(), ProtocolKind::all_variants().len());
+
+        let actual: Vec<&str> = expected
+            .iter()
+            .map(|(pk, _)| protocol_short_label(*pk))
+            .collect();
+        let wanted: Vec<&str> = expected.iter().map(|(_, lbl)| *lbl).collect();
+        assert_eq!(actual, wanted);
+
+        let unique: HashSet<&str> = actual.iter().copied().collect();
+        assert_eq!(unique.len(), ProtocolKind::all_variants().len());
     }
 }

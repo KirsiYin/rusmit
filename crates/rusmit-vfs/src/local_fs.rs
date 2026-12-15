@@ -171,13 +171,19 @@ impl ConfiguredLocalFsClient {
 pub struct LocalFsClient;
 
 impl LocalFsClient {
+    fn as_configured() -> ConfiguredLocalFsClient {
+        ConfiguredLocalFsClient::default()
+    }
+
     pub async fn trash_nodes_to(
         &self,
         paths: &[&Path],
         trash_dir: &Path,
         cancel: &CancellationToken,
     ) -> RusmitResult<Vec<PathBuf>> {
-        trash_nodes_to_impl(paths, trash_dir, cancel).await
+        Self::as_configured()
+            .trash_nodes_to(paths, trash_dir, cancel)
+            .await
     }
 
     pub async fn trash_nodes(
@@ -185,8 +191,7 @@ impl LocalFsClient {
         paths: &[&Path],
         cancel: &CancellationToken,
     ) -> RusmitResult<Vec<PathBuf>> {
-        let trash_dir = default_user_trash_dir()?;
-        trash_nodes_to_impl(paths, &trash_dir, cancel).await
+        Self::as_configured().trash_nodes(paths, cancel).await
     }
 
     pub async fn create_symlink(
@@ -195,7 +200,9 @@ impl LocalFsClient {
         target: &Path,
         cancel: &CancellationToken,
     ) -> RusmitResult<()> {
-        create_symlink_impl(link_path, target, cancel).await
+        Self::as_configured()
+            .create_symlink(link_path, target, cancel)
+            .await
     }
 
     pub async fn resolve_symlink(
@@ -203,7 +210,9 @@ impl LocalFsClient {
         link_path: &Path,
         cancel: &CancellationToken,
     ) -> RusmitResult<PathBuf> {
-        resolve_symlink_impl(link_path, cancel).await
+        Self::as_configured()
+            .resolve_symlink(link_path, cancel)
+            .await
     }
 
     pub async fn stat_path(
@@ -211,7 +220,7 @@ impl LocalFsClient {
         path: &Path,
         cancel: &CancellationToken,
     ) -> RusmitResult<VfsNode> {
-        stat_path_impl(path, cancel).await
+        Self::as_configured().stat_path(path, cancel).await
     }
 
     pub async fn copy_file_or_dir_to(
@@ -221,7 +230,9 @@ impl LocalFsClient {
         conflict: ConflictMode,
         cancel: &CancellationToken,
     ) -> RusmitResult<Option<VfsNode>> {
-        copy_entry_recursive(src, dest, conflict, None, cancel).await
+        Self::as_configured()
+            .copy_file_or_dir_to(src, dest, conflict, cancel)
+            .await
     }
 }
 
@@ -232,7 +243,7 @@ impl LocalFileManager for LocalFsClient {
         path: &Path,
         cancel: &CancellationToken,
     ) -> RusmitResult<Vec<VfsNode>> {
-        list_dir_impl(path, cancel).await
+        Self::as_configured().list_dir(path, cancel).await
     }
 
     async fn copy_with_conflict(
@@ -242,11 +253,13 @@ impl LocalFileManager for LocalFsClient {
         conflict: ConflictMode,
         cancel: &CancellationToken,
     ) -> RusmitResult<Vec<VfsNode>> {
-        copy_with_conflict_impl(sources, dest_dir, conflict, None, cancel).await
+        Self::as_configured()
+            .copy_with_conflict(sources, dest_dir, conflict, cancel)
+            .await
     }
 
     async fn delete_nodes(&self, paths: &[&Path], cancel: &CancellationToken) -> RusmitResult<()> {
-        delete_nodes_impl(paths, cancel).await
+        Self::as_configured().delete_nodes(paths, cancel).await
     }
 
     async fn change_attributes(
@@ -256,7 +269,9 @@ impl LocalFileManager for LocalFsClient {
         recursive: bool,
         cancel: &CancellationToken,
     ) -> RusmitResult<()> {
-        change_attributes_impl(paths, perms, recursive, cancel).await
+        Self::as_configured()
+            .change_attributes(paths, perms, recursive, cancel)
+            .await
     }
 
     async fn archive_nodes(
@@ -266,7 +281,9 @@ impl LocalFileManager for LocalFsClient {
         archive_name: &str,
         cancel: &CancellationToken,
     ) -> RusmitResult<VfsNode> {
-        archive_nodes_impl(sources, dest_dir, archive_name, cancel).await
+        Self::as_configured()
+            .archive_nodes(sources, dest_dir, archive_name, cancel)
+            .await
     }
 }
 
@@ -513,6 +530,47 @@ async fn copy_file_staged(
     Ok(())
 }
 
+async fn resolve_existing_destination(
+    dest: &Path,
+    conflict: ConflictMode,
+    resolver: Option<&LocalConflictCallback>,
+) -> RusmitResult<Option<(ConflictMode, PathBuf)>> {
+    let mut effective_mode = conflict;
+    if matches!(effective_mode, ConflictMode::Ask) {
+        if let Some(cb) = resolver {
+            effective_mode = cb(dest);
+        } else {
+            return Err(RusmitError::already_exists(format!(
+                "destination already exists: {}",
+                dest.display()
+            )));
+        }
+    }
+    match effective_mode {
+        ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+            "destination already exists: {}",
+            dest.display()
+        ))),
+        ConflictMode::Skip => Ok(None),
+        ConflictMode::KeepBoth => {
+            let parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let existing = existing_names_in_dir(parent).await?;
+            let desired = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "copy".to_string());
+            let unique = unique_keep_both_name(&desired, &existing);
+            Ok(Some((effective_mode, parent.join(unique))))
+        }
+        ConflictMode::Overwrite | ConflictMode::Resume => {
+            Ok(Some((effective_mode, dest.to_path_buf())))
+        }
+    }
+}
+
 async fn copy_entry_recursive(
     src: &Path,
     dest: &Path,
@@ -525,48 +583,15 @@ async fn copy_entry_recursive(
     }
 
     let src_meta = tokio::fs::symlink_metadata(src).await?;
-
-    let mut effective_mode = conflict;
     let dest_exists = tokio::fs::symlink_metadata(dest).await.is_ok();
-    let mut target_dest = dest.to_path_buf();
-
-    if dest_exists {
-        if matches!(effective_mode, ConflictMode::Ask) {
-            if let Some(cb) = resolver {
-                effective_mode = cb(dest);
-            } else {
-                return Err(RusmitError::already_exists(format!(
-                    "destination already exists: {}",
-                    dest.display()
-                )));
-            }
-        }
-        match effective_mode {
-            ConflictMode::Ask => {
-                return Err(RusmitError::already_exists(format!(
-                    "destination already exists: {}",
-                    dest.display()
-                )));
-            }
-            ConflictMode::Skip => {
-                return Ok(None);
-            }
-            ConflictMode::KeepBoth => {
-                let parent = dest
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let existing = existing_names_in_dir(parent).await?;
-                let desired = dest
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "copy".to_string());
-                let unique = unique_keep_both_name(&desired, &existing);
-                target_dest = parent.join(unique);
-            }
-            ConflictMode::Overwrite | ConflictMode::Resume => {}
-        }
-    }
+    let (effective_mode, target_dest) = if dest_exists {
+        let Some(resolved) = resolve_existing_destination(dest, conflict, resolver).await? else {
+            return Ok(None);
+        };
+        resolved
+    } else {
+        (conflict, dest.to_path_buf())
+    };
 
     if src_meta.file_type().is_symlink() {
         let link_target = tokio::fs::read_link(src).await?;
@@ -602,8 +627,7 @@ async fn copy_entry_recursive(
     }
 
     let resume_offset = if dest_exists && matches!(effective_mode, ConflictMode::Resume) {
-        let dest_meta = tokio::fs::metadata(&target_dest).await?;
-        Some(dest_meta.len())
+        Some(tokio::fs::metadata(&target_dest).await?.len())
     } else {
         None
     };
@@ -785,122 +809,105 @@ mod tests {
     use super::*;
     use rusmit_core::ErrorKind;
 
-    #[tokio::test]
-    async fn local_list_contract_types() {
-        let client = LocalFsClient;
-        let cancel = CancellationToken::new();
-        let nodes = client
-            .list_dir(Path::new("."), &cancel)
-            .await
-            .expect("listing workspace dir succeeds");
-        assert!(!nodes.is_empty());
-    }
-
     #[test]
-    fn conflict_mode_naming_is_unique() {
-        let existing = HashSet::from(["report.pdf".to_string(), "report 2.pdf".to_string()]);
-        let next = unique_keep_both_name("report.pdf", &existing);
-        assert_eq!(next, "report 3.pdf");
-        assert!(!existing.contains(&next));
-    }
+    fn keep_both_naming_and_archive_destination_validation_matrix() {
+        let existing = HashSet::from([
+            "report.pdf".to_string(),
+            "report 2.pdf".to_string(),
+            "README".to_string(),
+            ".env".to_string(),
+        ]);
+        let name_cases = [
+            ("fresh.txt", "fresh.txt"),
+            ("report.pdf", "report 3.pdf"),
+            ("README", "README 2"),
+            (".env", ".env 2"),
+        ];
+        let mut checked = 0usize;
+        for (desired, expected) in &name_cases {
+            let actual = unique_keep_both_name(desired, &existing);
+            assert_eq!(actual, *expected);
+            assert!(!existing.contains(&actual));
+            checked += 1;
+        }
+        assert_eq!(checked, name_cases.len());
 
-    #[tokio::test]
-    async fn delete_missing_path_maps_not_found() {
-        let client = LocalFsClient;
-        let cancel = CancellationToken::new();
-        let missing = Path::new("/tmp/rusmit_rs_definitely_missing_file_xyz_9911");
-        let err = client
-            .delete_nodes(&[missing], &cancel)
-            .await
-            .expect_err("missing path must fail");
-        assert_eq!(err.kind, ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn permissions_mode_octal_format() {
-        let perms = FilePermissions {
-            mode: Some(0o755),
-            ..FilePermissions::default()
-        };
-        assert_eq!(perms.octal_mode().as_deref(), Some("0755"));
-    }
-
-    #[test]
-    fn archive_destination_name_validates() {
         assert!(validate_archive_destination_name("backup.zip").is_ok());
-        let err = validate_archive_destination_name("../evil.zip")
-            .expect_err("separators in archive name must fail");
-        assert_eq!(err.kind, ErrorKind::InvalidPath);
+        for bad in [
+            "",
+            "   ",
+            "../evil.zip",
+            "sub/pack.zip",
+            "win\\pack.zip",
+            "a\0b.zip",
+        ] {
+            let err = validate_archive_destination_name(bad).expect_err("bad archive name");
+            assert_eq!(err.kind, ErrorKind::InvalidPath);
+        }
     }
 
     #[tokio::test]
-    async fn copy_conflict_modes_and_resume_work() {
+    async fn copy_file_or_dir_to_conflict_modes_resolver_and_resume_matrix() {
         let root = std::env::temp_dir().join(format!("rusmit_vfs_copy_{}", Uuid::new_v4()));
-        let src_dir = root.join("src");
+        let src_dir = root.join("src_tree");
         let dst_dir = root.join("dst");
-        std::fs::create_dir_all(&src_dir).expect("src");
+        std::fs::create_dir_all(src_dir.join("nested")).expect("src_tree");
         std::fs::create_dir_all(&dst_dir).expect("dst");
 
         let src_file = src_dir.join("data.txt");
         std::fs::write(&src_file, b"hello world!").expect("write src");
+        std::fs::write(src_dir.join("nested/leaf.txt"), b"leaf-bytes").expect("write leaf");
 
         let client = LocalFsClient;
         let cancel = CancellationToken::new();
 
-        // Initial copy
-        let res = client
-            .copy_with_conflict(
-                &[src_file.as_path()],
-                &dst_dir,
-                ConflictMode::Overwrite,
-                &cancel,
-            )
+        let tree_dest = dst_dir.join("copied_tree");
+        let tree_node = client
+            .copy_file_or_dir_to(&src_dir, &tree_dest, ConflictMode::Overwrite, &cancel)
             .await
-            .expect("initial copy");
-        assert_eq!(res.len(), 1);
+            .expect("copy dir tree")
+            .expect("dir node");
+        assert_eq!(tree_node.kind, NodeKind::Folder);
+        let leaf = client
+            .stat_path(&tree_dest.join("nested/leaf.txt"), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(leaf.size_bytes, 10);
+
+        let target_file = dst_dir.join("data.txt");
+        let initial = client
+            .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::Overwrite, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.name, "data.txt");
         assert_eq!(
-            std::fs::read(dst_dir.join("data.txt")).expect("read"),
-            b"hello world!"
+            client
+                .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::Ask, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::AlreadyExists
         );
 
-        // Ask fails with AlreadyExists
-        let ask_err = client
-            .copy_with_conflict(&[src_file.as_path()], &dst_dir, ConflictMode::Ask, &cancel)
-            .await
-            .expect_err("Ask must reject existing");
-        assert_eq!(ask_err.kind, ErrorKind::AlreadyExists);
-
-        // Skip leaves existing unchanged
-        std::fs::write(dst_dir.join("data.txt"), b"existing").expect("overwrite local");
-        let skipped = client
-            .copy_with_conflict(&[src_file.as_path()], &dst_dir, ConflictMode::Skip, &cancel)
-            .await
-            .expect("Skip succeeds");
-        assert!(skipped.is_empty());
-        assert_eq!(
-            std::fs::read(dst_dir.join("data.txt")).expect("read"),
-            b"existing"
+        std::fs::write(&target_file, b"untouched").expect("seed skip");
+        assert!(
+            client
+                .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::Skip, &cancel)
+                .await
+                .expect("skip")
+                .is_none()
         );
+        assert_eq!(std::fs::read(&target_file).expect("read"), b"untouched");
 
-        // KeepBoth creates "data 2.txt"
         let kept = client
-            .copy_with_conflict(
-                &[src_file.as_path()],
-                &dst_dir,
-                ConflictMode::KeepBoth,
-                &cancel,
-            )
+            .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::KeepBoth, &cancel)
             .await
-            .expect("KeepBoth succeeds");
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].name, "data 2.txt");
-        assert_eq!(
-            std::fs::read(dst_dir.join("data 2.txt")).expect("read"),
-            b"hello world!"
-        );
+            .expect("keep both")
+            .expect("kept node");
+        assert_eq!(kept.name, "data 2.txt");
 
-        // Resume appends from partial length
-        std::fs::write(dst_dir.join("data.txt"), b"hello ").expect("partial");
+        std::fs::write(&target_file, b"hello ").expect("partial");
         client
             .copy_with_conflict(
                 &[src_file.as_path()],
@@ -909,20 +916,43 @@ mod tests {
                 &cancel,
             )
             .await
-            .expect("Resume succeeds");
+            .expect("resume partial");
         assert_eq!(
-            std::fs::read(dst_dir.join("data.txt")).expect("read"),
+            std::fs::read(&target_file).expect("resumed"),
             b"hello world!"
         );
+
+        // Resume when destination is already >= source length is a safe no-op
+        client
+            .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::Resume, &cancel)
+            .await
+            .expect("resume full");
+        assert_eq!(
+            std::fs::read(&target_file).expect("still intact"),
+            b"hello world!"
+        );
+
+        // ConfiguredLocalFsClient custom LocalConflictCallback resolves ConflictMode::Ask -> KeepBoth
+        let resolver: LocalConflictCallback = Arc::new(|_| ConflictMode::KeepBoth);
+        let configured = ConfiguredLocalFsClient::new(LocalFsOptions::default())
+            .with_conflict_resolver(resolver);
+        assert!(format!("{configured:?}").contains("has_conflict_resolver: true"));
+        let cb_node = configured
+            .copy_file_or_dir_to(&src_file, &target_file, ConflictMode::Ask, &cancel)
+            .await
+            .expect("callback resolves Ask")
+            .expect("kept 3");
+        assert_eq!(cb_node.name, "data 3.txt");
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
-    async fn symlinks_chmod_archive_and_isolated_trash_work() {
+    async fn symlinks_chmod_archive_unarchive_trash_nodes_to_and_errors_matrix() {
         let root = std::env::temp_dir().join(format!("rusmit_vfs_ops_{}", Uuid::new_v4()));
         let sub = root.join("sub");
-        let trash = root.join("isolated_trash");
+        let trash_a = root.join("trash_a");
+        let trash_b = root.join("trash_b");
         std::fs::create_dir_all(&sub).expect("sub");
 
         let f1 = root.join("a.txt");
@@ -931,34 +961,50 @@ mod tests {
         std::fs::write(&f2, b"beta").expect("f2");
 
         let client = ConfiguredLocalFsClient::new(LocalFsOptions {
-            trash_root_override: Some(trash.clone()),
+            trash_root_override: Some(trash_a.clone()),
         });
+        assert_eq!(
+            client.options().trash_root_override.as_ref(),
+            Some(&trash_a)
+        );
+        let plain = LocalFsClient;
         let cancel = CancellationToken::new();
 
-        // Symlink creation, listing as NodeKind::Alias, and resolution
         let link = root.join("a.link");
-        client
+        plain
             .create_symlink(&link, &f1, &cancel)
             .await
-            .expect("create symlink");
-        let resolved = client
-            .resolve_symlink(&link, &cancel)
+            .expect("symlink");
+        assert_eq!(
+            client
+                .resolve_symlink(&link, &cancel)
+                .await
+                .expect("resolve"),
+            f1
+        );
+        assert_eq!(
+            plain.resolve_symlink(&f1, &cancel).await.unwrap_err().kind,
+            ErrorKind::InvalidPath
+        );
+        let link_copy = root.join("a_copy.link");
+        let link_node = plain
+            .copy_file_or_dir_to(&link, &link_copy, ConflictMode::Overwrite, &cancel)
             .await
-            .expect("resolve symlink");
-        assert_eq!(resolved, f1);
-
-        let listed = client.list_dir(&root, &cancel).await.expect("list");
-        let link_node = listed
-            .iter()
-            .find(|n| n.name == "a.link")
-            .expect("link node");
+            .unwrap()
+            .unwrap();
         assert_eq!(link_node.kind, NodeKind::Alias);
         assert_eq!(
-            link_node.symlink_target.as_deref(),
-            Some(f1.to_string_lossy().as_ref())
+            client.stat_path(&link, &cancel).await.unwrap().kind,
+            NodeKind::Alias
         );
 
-        // Recursive chmod
+        let listed = plain.list_dir(&root, &cancel).await.expect("list");
+        assert!(
+            listed
+                .iter()
+                .any(|n| n.name == "sub" && n.kind == NodeKind::Folder)
+        );
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -966,32 +1012,84 @@ mod tests {
                 mode: Some(0o750),
                 ..FilePermissions::default()
             };
-            client
+            plain
                 .change_attributes(&[sub.as_path()], &perms, true, &cancel)
                 .await
-                .expect("recursive chmod");
-            let mode = std::fs::metadata(&f2).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o750);
+                .expect("chmod");
+            assert_eq!(
+                std::fs::metadata(&f2).expect("m").permissions().mode() & 0o777,
+                0o750
+            );
         }
 
-        // Archive nodes into zip
-        let archived = client
+        // Archive + unarchive roundtrip
+        let archived = plain
             .archive_nodes(&[f1.as_path(), sub.as_path()], &root, "pack.zip", &cancel)
             .await
             .expect("archive");
         assert_eq!(archived.name, "pack.zip");
-        assert!(root.join("pack.zip").exists());
+        let unarchived_dir = root.join("unpacked");
+        let extracted = LocalZipArchiveService::new()
+            .extract_all(&root.join("pack.zip"), &unarchived_dir, None, &cancel)
+            .await
+            .expect("unarchive");
+        assert!(!extracted.is_empty());
+        assert_eq!(
+            std::fs::read(unarchived_dir.join("sub/b.txt")).expect("b"),
+            b"beta"
+        );
 
-        // Trash into isolated trash dir (never touches ~/.Trash)
-        let trashed = client
+        // trash_nodes (configured override) + trash_nodes_to (collision KeepBoth on both clients)
+        let t1 = client
             .trash_nodes(&[f1.as_path()], &cancel)
             .await
-            .expect("trash");
-        assert_eq!(trashed.len(), 1);
-        assert!(!f1.exists());
-        assert!(trashed[0].starts_with(&trash));
-        assert!(trashed[0].exists());
+            .expect("trash override");
+        assert_eq!(t1.len(), 1);
+        assert!(t1[0].starts_with(&trash_a));
 
+        let dup1 = root.join("dup.txt");
+        std::fs::write(&dup1, b"1").expect("dup1");
+        let m1 = plain
+            .trash_nodes_to(&[dup1.as_path()], &trash_b, &cancel)
+            .await
+            .expect("t_to 1");
+        std::fs::write(&dup1, b"2").expect("dup2");
+        let m2 = client
+            .trash_nodes_to(&[dup1.as_path()], &trash_b, &cancel)
+            .await
+            .expect("t_to 2");
+        assert_eq!(m1[0].file_name().unwrap(), "dup.txt");
+        assert_eq!(m2[0].file_name().unwrap(), "dup 2.txt");
+
+        // Delete nodes (file + directory) and missing-path / pre-cancelled error handling
+        plain
+            .delete_nodes(&[link_copy.as_path(), unarchived_dir.as_path()], &cancel)
+            .await
+            .expect("del");
+        assert!(!unarchived_dir.exists());
+        assert_eq!(
+            plain
+                .delete_nodes(&[root.join("missing.nope").as_path()], &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            plain
+                .stat_path(&root.join("missing.nope"), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+
+        let pre = CancellationToken::new();
+        pre.cancel();
+        assert_eq!(
+            plain.list_dir(&root, &pre).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

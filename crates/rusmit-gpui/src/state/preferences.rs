@@ -472,3 +472,139 @@ impl Default for AboutModel {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_defaults_tabs_themes_curves_and_transfer_options() {
+        let titles: Vec<&str> = PreferenceTab::ALL.into_iter().map(|t| t.title()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "General",
+                "Files",
+                "Keys",
+                "Transfers",
+                "Cloud",
+                "Rules",
+                "Advanced",
+                "Sync Vault",
+            ]
+        );
+
+        let mut prefs = PreferencesModel::default();
+        assert_eq!(prefs.theme, ThemeMode::System);
+        assert_eq!(prefs.double_click_action, DoubleClickAction::Transfer);
+        assert_eq!(prefs.max_concurrent_transfers, 4);
+        assert_eq!(prefs.max_retries, 2);
+        assert!(prefs.prefer_fxp && prefs.rules_enabled && !prefs.throttle_enabled);
+        assert_eq!(prefs.default_conflict_mode, ConflictMode::Ask);
+        assert_eq!(prefs.skip_rules.len(), 1);
+
+        prefs.theme = ThemeMode::Light;
+        assert_eq!(prefs.theme, ThemeMode::Light);
+        prefs.theme = ThemeMode::Dark;
+        assert_eq!(prefs.theme, ThemeMode::Dark);
+
+        let curves: Vec<EcdsaCurveKind> = [256u16, 384, 521]
+            .into_iter()
+            .map(|bits| {
+                KeyGenerationDraft {
+                    ecdsa_curve_bits: bits,
+                    ..Default::default()
+                }
+                .ecdsa_curve()
+            })
+            .collect();
+        assert_eq!(
+            curves,
+            vec![
+                EcdsaCurveKind::NistP256,
+                EcdsaCurveKind::NistP384,
+                EcdsaCurveKind::NistP384,
+            ]
+        );
+
+        prefs.connect_timeout_secs = 0;
+        prefs.io_timeout_secs = 0;
+        let clamped_dp = prefs.deadline_policy();
+        assert_eq!(clamped_dp.connect_timeout, Duration::from_secs(1));
+        assert_eq!(clamped_dp.io_timeout, Duration::from_secs(1));
+
+        prefs.ssh_config_path = Some("  /etc/ssh/custom_config  ".to_string());
+        assert_eq!(
+            prefs.to_connection_options().ssh_config_path,
+            Some(PathBuf::from("/etc/ssh/custom_config"))
+        );
+        prefs.ssh_config_path = Some("   ".to_string());
+        assert_eq!(prefs.to_connection_options().ssh_config_path, None);
+
+        assert_eq!(FirstLaunchModel::default().total_steps, 3);
+        assert_eq!(AboutModel::default().app_name, "Rusmit");
+        assert_eq!(AboutModel::default().acknowledgments.len(), 4);
+    }
+
+    #[test]
+    fn preferences_proxy_vault_validation_and_redacted_serde_roundtrip() {
+        let mut prefs = PreferencesModel::default();
+        assert!(prefs.proxy_settings().validate().is_ok());
+
+        prefs.proxy_enabled = true;
+        prefs.proxy_host = "   ".to_string();
+        assert!(prefs.proxy_settings().validate().is_err());
+
+        prefs.proxy_host = "  proxy.example.test  ".to_string();
+        prefs.proxy_port = Some(8080);
+        prefs.proxy_username = "svc".to_string();
+        prefs.proxy_password = Some("SYNTHETIC_PROXY_PW".to_string());
+        let proxy = prefs.proxy_settings();
+        assert!(proxy.validate().is_ok());
+        assert_eq!(proxy.host, "proxy.example.test");
+        assert!(!format!("{proxy:?}").contains("SYNTHETIC_PROXY_PW"));
+
+        assert!(prefs.validate_vault().is_ok());
+        prefs.vault_backend = SyncVaultBackend::GitRepository {
+            remote_url: "https://sync.invalid.example/repo.git".to_string(),
+        };
+        assert!(prefs.validate_vault().is_err());
+        prefs.vault_backend = SyncVaultBackend::LocalVault {
+            path: "/tmp/rusmit_test_vault".to_string(),
+        };
+
+        prefs.theme = ThemeMode::Dark;
+        prefs.max_concurrent_transfers = 6;
+        prefs.throttle_enabled = true;
+        prefs.upload_limit_kbps = 512;
+        prefs.download_limit_kbps = 2048;
+        prefs.default_conflict_mode = ConflictMode::Resume;
+        prefs.vault_passphrase = Some("SYNTHETIC_VAULT_PW".to_string());
+        prefs.vault_s3_secret_key = Some("SYNTHETIC_VAULT_S3".to_string());
+        prefs.key_gen_draft.passphrase = "SYNTHETIC_KEY_PW".to_string();
+        prefs.key_gen_draft.output_filename = "id_test_custom".to_string();
+
+        let dbg = format!("{prefs:?}");
+        let json = serde_json::to_string(&prefs).expect("serialize prefs");
+        for secret in [
+            "SYNTHETIC_PROXY_PW",
+            "SYNTHETIC_VAULT_PW",
+            "SYNTHETIC_VAULT_S3",
+            "SYNTHETIC_KEY_PW",
+        ] {
+            assert!(!dbg.contains(secret), "debug leaked {secret}");
+            assert!(!json.contains(secret), "json leaked {secret}");
+        }
+
+        let roundtrip: PreferencesModel = serde_json::from_str(&json).expect("deserialize prefs");
+        assert_eq!(roundtrip.theme, ThemeMode::Dark);
+        assert_eq!(roundtrip.max_concurrent_transfers, 6);
+        assert_eq!(roundtrip.upload_limit_kbps, 512);
+        assert_eq!(roundtrip.download_limit_kbps, 2048);
+        assert_eq!(roundtrip.default_conflict_mode, ConflictMode::Resume);
+        assert_eq!(roundtrip.key_gen_draft.output_filename, "id_test_custom");
+        assert!(roundtrip.proxy_password.is_none());
+        assert!(roundtrip.vault_passphrase.is_none());
+        assert!(roundtrip.key_gen_draft.passphrase.is_empty());
+    }
+}

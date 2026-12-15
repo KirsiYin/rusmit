@@ -132,35 +132,15 @@ impl TextInput {
     }
 
     fn display_string(&self) -> String {
-        if self.password_masked {
-            let count = self.content.chars().count();
-            "•".repeat(count)
-        } else {
-            self.content.clone()
-        }
+        format_masked_display(&self.content, self.password_masked)
     }
 
     fn display_offset_for_raw(&self, raw_offset: usize) -> usize {
-        if !self.password_masked {
-            return raw_offset.min(self.content.len());
-        }
-        let char_idx = self.content[..raw_offset.min(self.content.len())]
-            .chars()
-            .count();
-        char_idx * '•'.len_utf8()
+        display_offset_for_raw_text(&self.content, raw_offset, self.password_masked)
     }
 
     fn raw_offset_for_display(&self, display_offset: usize) -> usize {
-        if !self.password_masked {
-            return clamp_char_boundary(&self.content, display_offset);
-        }
-        let bullet_len = '•'.len_utf8();
-        let char_idx = display_offset / bullet_len;
-        self.content
-            .char_indices()
-            .nth(char_idx)
-            .map(|(i, _)| i)
-            .unwrap_or(self.content.len())
+        raw_offset_for_display_text(&self.content, display_offset, self.password_masked)
     }
 
     fn cursor_offset(&self) -> usize {
@@ -193,24 +173,11 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        let clamped = clamp_char_boundary(&self.content, offset);
-        self.content[..clamped]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        prev_char_boundary(&self.content, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let clamped = clamp_char_boundary(&self.content, offset);
-        if clamped >= self.content.len() {
-            return self.content.len();
-        }
-        self.content[clamped..]
-            .chars()
-            .next()
-            .map(|c| clamped + c.len_utf8())
-            .unwrap_or(self.content.len())
+        next_char_boundary(&self.content, offset)
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -817,27 +784,11 @@ impl CodeEditorInput {
     }
 
     pub fn cursor_line_col(&self) -> (usize, usize) {
-        let offset = clamp_char_boundary(&self.content, self.cursor_offset());
-        let prefix = &self.content[..offset];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let col = prefix[last_nl..].chars().count() + 1;
-        (line, col)
+        compute_cursor_line_col(&self.content, self.cursor_offset())
     }
 
     pub fn line_slices(&self) -> Vec<(usize, Range<usize>)> {
-        let mut lines = Vec::new();
-        let mut start = 0usize;
-        let mut idx = 0usize;
-        for (pos, ch) in self.content.char_indices() {
-            if ch == '\n' {
-                lines.push((idx, start..pos));
-                start = pos + 1;
-                idx += 1;
-            }
-        }
-        lines.push((idx, start..self.content.len()));
-        lines
+        compute_line_slices(&self.content)
     }
 
     fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -869,24 +820,11 @@ impl CodeEditorInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        let clamped = clamp_char_boundary(&self.content, offset);
-        self.content[..clamped]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        prev_char_boundary(&self.content, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let clamped = clamp_char_boundary(&self.content, offset);
-        if clamped >= self.content.len() {
-            return self.content.len();
-        }
-        self.content[clamped..]
-            .chars()
-            .next()
-            .map(|c| clamped + c.len_utf8())
-            .unwrap_or(self.content.len())
+        next_char_boundary(&self.content, offset)
     }
 
     fn move_vertical(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1576,17 +1514,6 @@ pub fn render_checkbox(
         .into_any_element()
 }
 
-pub fn render_scroll_container(id: impl Into<ElementId>, content: impl IntoElement) -> AnyElement {
-    div()
-        .id(id)
-        .size_full()
-        .min_w_0()
-        .min_h_0()
-        .overflow_scroll()
-        .child(content)
-        .into_any_element()
-}
-
 pub struct DropdownOption {
     pub id: String,
     pub label: String,
@@ -2133,6 +2060,79 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     clamped
 }
 
+fn prev_char_boundary(content: &str, offset: usize) -> usize {
+    let clamped = clamp_char_boundary(content, offset);
+    content[..clamped]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(content: &str, offset: usize) -> usize {
+    let clamped = clamp_char_boundary(content, offset);
+    if clamped >= content.len() {
+        return content.len();
+    }
+    content[clamped..]
+        .chars()
+        .next()
+        .map(|c| clamped + c.len_utf8())
+        .unwrap_or(content.len())
+}
+
+fn format_masked_display(content: &str, masked: bool) -> String {
+    if masked {
+        "•".repeat(content.chars().count())
+    } else {
+        content.to_string()
+    }
+}
+
+fn display_offset_for_raw_text(content: &str, raw_offset: usize, masked: bool) -> usize {
+    let clamped = clamp_char_boundary(content, raw_offset);
+    if !masked {
+        return clamped;
+    }
+    content[..clamped].chars().count() * '•'.len_utf8()
+}
+
+fn raw_offset_for_display_text(content: &str, display_offset: usize, masked: bool) -> usize {
+    if !masked {
+        return clamp_char_boundary(content, display_offset);
+    }
+    let char_idx = display_offset / '•'.len_utf8();
+    content
+        .char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(content.len())
+}
+
+fn compute_cursor_line_col(content: &str, cursor_offset: usize) -> (usize, usize) {
+    let offset = clamp_char_boundary(content, cursor_offset);
+    let prefix = &content[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let last_nl = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col = prefix[last_nl..].chars().count() + 1;
+    (line, col)
+}
+
+fn compute_line_slices(content: &str) -> Vec<(usize, Range<usize>)> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    for (pos, ch) in content.char_indices() {
+        if ch == '\n' {
+            lines.push((idx, start..pos));
+            start = pos + 1;
+            idx += 1;
+        }
+    }
+    lines.push((idx, start..content.len()));
+    lines
+}
+
 fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
     let mut utf8 = 0;
     let mut u16 = 0;
@@ -2149,4 +2149,122 @@ fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
 fn utf8_to_utf16_offset(s: &str, utf8_offset: usize) -> usize {
     let clamped = clamp_char_boundary(s, utf8_offset);
     s[..clamped].chars().map(|c| c.len_utf16()).sum()
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_transfer_bytes_and_eta_seconds_matrix() {
+        let byte_cases = [
+            (0u64, "0 B"),
+            (512, "512 B"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            (1024 * 1024, "1.0 MiB"),
+            (5 * 1024 * 1024 + 512 * 1024, "5.5 MiB"),
+            (1024 * 1024 * 1024, "1.00 GiB"),
+            (5 * 1024 * 1024 * 1024 / 2, "2.50 GiB"),
+        ];
+        let actual_bytes: Vec<String> = byte_cases
+            .into_iter()
+            .map(|(b, _)| format_transfer_bytes(b))
+            .collect();
+        let expected_bytes: Vec<String> =
+            byte_cases.into_iter().map(|(_, s)| s.to_string()).collect();
+        assert_eq!(actual_bytes, expected_bytes);
+
+        let eta_cases = [
+            (0u64, 1000u64, None),
+            (1000, 0, None),
+            (1, 1000, Some("~1s left")),
+            (45_000, 1000, Some("~45s left")),
+            (125_000, 1000, Some("~2m 5s left")),
+            (3_720_000, 1000, Some("~1h 2m left")),
+        ];
+        let actual_eta: Vec<Option<String>> = eta_cases
+            .into_iter()
+            .map(|(rem, bps, _)| format_eta_seconds(rem, bps))
+            .collect();
+        let expected_eta: Vec<Option<String>> = eta_cases
+            .into_iter()
+            .map(|(_, _, e)| e.map(ToString::to_string))
+            .collect();
+        assert_eq!(actual_eta, expected_eta);
+    }
+
+    #[test]
+    fn context_menu_bounds_clamping_across_corners_and_compact_viewports() {
+        let vp = size(px(1000.0), px(700.0));
+        let (x_in, y_in, w_in, max_h) =
+            compute_context_menu_bounds(point(px(200.0), px(150.0)), vp, 6, 2);
+        assert_eq!(
+            (x_in, y_in, w_in, max_h),
+            (200.0, 150.0, CONTEXT_MENU_WIDTH_PX, 676.0)
+        );
+
+        let (x_tl, y_tl, _, _) = compute_context_menu_bounds(point(px(2.0), px(3.0)), vp, 6, 2);
+        assert_eq!(
+            (x_tl, y_tl),
+            (
+                CONTEXT_MENU_VIEWPORT_MARGIN_PX,
+                CONTEXT_MENU_VIEWPORT_MARGIN_PX
+            )
+        );
+
+        let (x_br, y_br, _, _) = compute_context_menu_bounds(point(px(980.0), px(690.0)), vp, 8, 2);
+        assert!(x_br + CONTEXT_MENU_WIDTH_PX <= 1000.0 - CONTEXT_MENU_VIEWPORT_MARGIN_PX + 1e-3);
+        assert!(y_br < 690.0);
+
+        let compact_vp = size(px(210.0), px(150.0));
+        let (cx_x, cx_y, cx_w, cx_max_h) =
+            compute_context_menu_bounds(point(px(180.0), px(140.0)), compact_vp, 12, 3);
+        assert_eq!(cx_w, CONTEXT_MENU_WIDTH_PX);
+        assert_eq!(cx_max_h, 126.0);
+        assert!(cx_x >= 0.0 && cx_y >= 0.0);
+    }
+
+    #[test]
+    fn text_buffer_unicode_utf16_masking_and_multiline_cursor_helpers() {
+        let sample = "aé🦀z";
+        assert_eq!(clamp_char_boundary(sample, 2), 1);
+        assert_eq!(clamp_char_boundary(sample, 5), 3);
+
+        let mut forward_stops = vec![0usize];
+        let mut cur = 0;
+        while cur < sample.len() {
+            cur = next_char_boundary(sample, cur);
+            forward_stops.push(cur);
+        }
+        assert_eq!(forward_stops, vec![0, 1, 3, 7, 8]);
+        assert_eq!(prev_char_boundary(sample, 7), 3);
+        assert_eq!(prev_char_boundary(sample, 0), 0);
+
+        for &byte_off in &forward_stops {
+            let u16_off = utf8_to_utf16_offset(sample, byte_off);
+            assert_eq!(utf16_to_utf8_offset(sample, u16_off), byte_off);
+        }
+        assert_eq!(utf8_to_utf16_offset(sample, sample.len()), 5);
+
+        assert_eq!(format_masked_display(sample, false), "aé🦀z");
+        assert_eq!(format_masked_display(sample, true), "••••");
+        let bullet_bytes = '•'.len_utf8();
+        assert_eq!(
+            display_offset_for_raw_text(sample, 7, true),
+            3 * bullet_bytes
+        );
+        assert_eq!(
+            raw_offset_for_display_text(sample, 3 * bullet_bytes, true),
+            7
+        );
+
+        let multi = "first\nsécond\nthird";
+        let slices = compute_line_slices(multi);
+        assert_eq!(slices.len(), 3);
+        assert_eq!(&multi[slices[1].1.clone()], "sécond");
+        assert_eq!(compute_cursor_line_col(multi, 0), (1, 1));
+        assert_eq!(compute_cursor_line_col(multi, 9), (2, 3));
+        assert_eq!(compute_cursor_line_col(multi, multi.len()), (3, 6));
+    }
 }

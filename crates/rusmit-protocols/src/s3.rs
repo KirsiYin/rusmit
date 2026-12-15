@@ -154,7 +154,7 @@ impl SigV4Signer {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "preserve public API signature")]
     pub fn sign_request(
         method: &str,
         canonical_uri: &str,
@@ -209,7 +209,7 @@ impl SigV4Signer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "preserve public API signature")]
     pub fn presign_url(
         base_url: &str,
         method: &str,
@@ -479,6 +479,43 @@ pub struct StsTemporaryCredentials {
     pub expiration: Option<String>,
 }
 
+struct S3Req<'a> {
+    method: Method,
+    bucket: Option<&'a str>,
+    key: Option<&'a str>,
+    query: &'a [(String, String)],
+    extra_headers: &'a BTreeMap<String, String>,
+    body: Bytes,
+}
+
+impl<'a> S3Req<'a> {
+    fn new(method: Method, bucket: Option<&'a str>, key: Option<&'a str>) -> Self {
+        static EMPTY_HDRS: BTreeMap<String, String> = BTreeMap::new();
+        Self {
+            method,
+            bucket,
+            key,
+            query: &[],
+            extra_headers: &EMPTY_HDRS,
+            body: Bytes::new(),
+        }
+    }
+
+    fn query(mut self, query: &'a [(String, String)]) -> Self {
+        self.query = query;
+        self
+    }
+
+    fn headers(mut self, headers: &'a BTreeMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    fn body(mut self, body: Bytes) -> Self {
+        self.body = body;
+        self
+    }
+}
 #[derive(Debug, Clone)]
 struct S3Session {
     client: Client,
@@ -662,30 +699,13 @@ impl S3Connection {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_s3_request(
         &self,
         sess: &S3Session,
-        method: Method,
-        bucket: Option<&str>,
-        key: Option<&str>,
-        query: &[(String, String)],
-        extra_headers: &BTreeMap<String, String>,
-        body: Bytes,
+        req_spec: S3Req<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<(StatusCode, reqwest::header::HeaderMap, Vec<u8>)> {
-        let resp = self
-            .send_s3_request_raw(
-                sess,
-                method,
-                bucket,
-                key,
-                query,
-                extra_headers,
-                body,
-                cancel,
-            )
-            .await?;
+        let resp = self.send_s3_request_raw(sess, req_spec, cancel).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = tokio::select! {
@@ -696,29 +716,23 @@ impl S3Connection {
         Ok((status, headers, bytes.to_vec()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_s3_request_raw(
         &self,
         sess: &S3Session,
-        method: Method,
-        bucket: Option<&str>,
-        key: Option<&str>,
-        query: &[(String, String)],
-        extra_headers: &BTreeMap<String, String>,
-        body: Bytes,
+        spec: S3Req<'_>,
         cancel: &CancellationToken,
     ) -> RusmitResult<reqwest::Response> {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("S3 request cancelled"));
         }
-        let (base_target_url, canonical_uri, host_hdr) = Self::build_target(sess, bucket, key)?;
-        let payload_hash = hex::encode(Sha256::digest(&body));
-
+        let (base_target_url, canonical_uri, host_hdr) =
+            Self::build_target(sess, spec.bucket, spec.key)?;
+        let payload_hash = hex::encode(Sha256::digest(&spec.body));
         let signed = SigV4Signer::sign_request(
-            method.as_str(),
+            spec.method.as_str(),
             &canonical_uri,
-            query,
-            extra_headers,
+            spec.query,
+            spec.extra_headers,
             &host_hdr,
             &payload_hash,
             &sess.access_key,
@@ -729,19 +743,12 @@ impl S3Connection {
             Utc::now(),
         );
 
-        let full_url = if query.is_empty() {
+        let full_url = if spec.query.is_empty() {
             base_target_url
         } else {
-            let encoded_map = SigV4Signer::canonical_query_map(query);
-            let qs = encoded_map
-                .iter()
-                .map(|(k, v)| {
-                    if v.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{k}={v}")
-                    }
-                })
+            let qs = SigV4Signer::canonical_query_map(spec.query)
+                .into_iter()
+                .map(|(k, v)| if v.is_empty() { k } else { format!("{k}={v}") })
                 .collect::<Vec<_>>()
                 .join("&");
             format!("{base_target_url}?{qs}")
@@ -749,7 +756,7 @@ impl S3Connection {
 
         self.log_transcript(
             TranscriptDirection::Outgoing,
-            &format!("{} {}", method.as_str(), full_url),
+            &format!("{} {}", spec.method.as_str(), full_url),
         );
         self.log_transcript(
             TranscriptDirection::Outgoing,
@@ -764,7 +771,7 @@ impl S3Connection {
 
         let mut req = sess
             .client
-            .request(method, &full_url)
+            .request(spec.method, &full_url)
             .header("Host", &host_hdr)
             .header("x-amz-date", &signed.amz_date)
             .header("x-amz-content-sha256", &signed.payload_hash)
@@ -772,11 +779,11 @@ impl S3Connection {
         if let Some(ref tok) = signed.security_token {
             req = req.header("x-amz-security-token", tok);
         }
-        for (k, v) in extra_headers {
+        for (k, v) in spec.extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        if !body.is_empty() {
-            req = req.body(body);
+        if !spec.body.is_empty() {
+            req = req.body(spec.body);
         }
 
         let resp = tokio::select! {
@@ -789,6 +796,59 @@ impl S3Connection {
             &format!("HTTP {}", resp.status().as_u16()),
         );
         Ok(resp)
+    }
+
+    fn append_listed_s3_page(
+        parsed: ParsedListObjectsV2,
+        prefix: &str,
+        base_dir: &VfsPath,
+        nodes: &mut Vec<VfsNode>,
+        raw_keys: &mut Vec<String>,
+    ) -> RusmitResult<Option<String>> {
+        for cp in parsed.common_prefixes {
+            let stripped = cp.strip_prefix(prefix).unwrap_or(&cp).trim_end_matches('/');
+            if !stripped.is_empty() {
+                nodes.push(VfsNode::new(
+                    stripped,
+                    base_dir.join(stripped)?,
+                    NodeKind::Folder,
+                    0,
+                ));
+            }
+        }
+        for obj in parsed.contents {
+            raw_keys.push(obj.key.clone());
+            if obj.key == prefix {
+                continue;
+            }
+            let rel = obj.key.strip_prefix(prefix).unwrap_or(&obj.key);
+            if rel.is_empty() {
+                continue;
+            }
+            if rel.ends_with('/') {
+                let name = rel.trim_end_matches('/');
+                if !name.is_empty() && !nodes.iter().any(|n| n.name == name) {
+                    nodes.push(VfsNode::new(
+                        name,
+                        base_dir.join(name)?,
+                        NodeKind::Folder,
+                        0,
+                    ));
+                }
+                continue;
+            }
+            let mut node = VfsNode::new(rel, base_dir.join(rel)?, NodeKind::File, obj.size);
+            node.modified_at = obj.last_modified;
+            if let Some(etag) = obj.etag {
+                node.extended_attributes.insert("etag".to_string(), etag);
+            }
+            nodes.push(node);
+        }
+        Ok(if parsed.is_truncated {
+            parsed.next_continuation_token
+        } else {
+            None
+        })
     }
 
     async fn list_objects_prefix(
@@ -822,63 +882,19 @@ impl S3Connection {
             let (status, _, body) = self
                 .send_s3_request(
                     sess,
-                    Method::GET,
-                    Some(bucket),
-                    None,
-                    &query,
-                    &BTreeMap::new(),
-                    Bytes::new(),
+                    S3Req::new(Method::GET, Some(bucket), None).query(&query),
                     cancel,
                 )
                 .await?;
-
             if !status.is_success() {
                 return Err(map_s3_error_response(status, &body));
             }
-
             let parsed = parse_list_objects_v2_xml(&body)?;
-            for cp in parsed.common_prefixes {
-                let stripped = cp.strip_prefix(prefix).unwrap_or(&cp).trim_end_matches('/');
-                if stripped.is_empty() {
-                    continue;
-                }
-                let node_path = base_dir.join(stripped)?;
-                nodes.push(VfsNode::new(stripped, node_path, NodeKind::Folder, 0));
+            match Self::append_listed_s3_page(parsed, prefix, base_dir, &mut nodes, &mut raw_keys)?
+            {
+                Some(next_tok) => continuation = Some(next_tok),
+                None => break,
             }
-
-            for obj in parsed.contents {
-                raw_keys.push(obj.key.clone());
-                if obj.key == prefix {
-                    continue;
-                }
-                let rel = obj.key.strip_prefix(prefix).unwrap_or(&obj.key);
-                if rel.is_empty() {
-                    continue;
-                }
-                if rel.ends_with('/') {
-                    let name = rel.trim_end_matches('/');
-                    if !name.is_empty() && !nodes.iter().any(|n| n.name == name) {
-                        let node_path = base_dir.join(name)?;
-                        nodes.push(VfsNode::new(name, node_path, NodeKind::Folder, 0));
-                    }
-                    continue;
-                }
-                let node_path = base_dir.join(rel)?;
-                let mut node = VfsNode::new(rel, node_path, NodeKind::File, obj.size);
-                node.modified_at = obj.last_modified;
-                if let Some(etag) = obj.etag {
-                    node.extended_attributes.insert("etag".to_string(), etag);
-                }
-                nodes.push(node);
-            }
-
-            if parsed.is_truncated {
-                if let Some(next_tok) = parsed.next_continuation_token {
-                    continuation = Some(next_tok);
-                    continue;
-                }
-            }
-            break;
         }
 
         nodes.sort_by(VfsNode::compare_folders_first);
@@ -898,12 +914,7 @@ impl S3Connection {
             std::time::Duration::from_secs(5),
             self.send_s3_request(
                 sess,
-                Method::DELETE,
-                Some(bucket),
-                Some(key),
-                &query,
-                &BTreeMap::new(),
-                Bytes::new(),
+                S3Req::new(Method::DELETE, Some(bucket), Some(key)).query(&query),
                 &fresh_cancel,
             ),
         )
@@ -936,7 +947,7 @@ impl S3Connection {
             let end = (offset + self.part_size as usize).min(bytes.len());
             let chunk = Bytes::copy_from_slice(&bytes[offset..end]);
             match self
-                .upload_part(sess, bucket, key, &upload_id, part_number, chunk, cancel)
+                .upload_part(sess, (bucket, key, &upload_id), part_number, chunk, cancel)
                 .await
             {
                 Ok(etag) => completed_parts.push((part_number, etag)),
@@ -976,12 +987,9 @@ impl S3Connection {
         let (status, _, body) = self
             .send_s3_request(
                 sess,
-                Method::POST,
-                Some(bucket),
-                Some(key),
-                &query,
-                &hdrs,
-                Bytes::new(),
+                S3Req::new(Method::POST, Some(bucket), Some(key))
+                    .query(&query)
+                    .headers(&hdrs),
                 cancel,
             )
             .await?;
@@ -991,17 +999,15 @@ impl S3Connection {
         parse_initiate_multipart_xml(&body)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn upload_part(
         &self,
         sess: &S3Session,
-        bucket: &str,
-        key: &str,
-        upload_id: &str,
+        target: (&str, &str, &str),
         part_number: u32,
         chunk: Bytes,
         cancel: &CancellationToken,
     ) -> RusmitResult<String> {
+        let (bucket, key, upload_id) = target;
         let query = vec![
             ("partNumber".to_string(), part_number.to_string()),
             ("uploadId".to_string(), upload_id.to_string()),
@@ -1009,26 +1015,22 @@ impl S3Connection {
         let (status, headers, body) = self
             .send_s3_request(
                 sess,
-                Method::PUT,
-                Some(bucket),
-                Some(key),
-                &query,
-                &BTreeMap::new(),
-                chunk,
+                S3Req::new(Method::PUT, Some(bucket), Some(key))
+                    .query(&query)
+                    .body(chunk),
                 cancel,
             )
             .await?;
         if !status.is_success() {
             return Err(map_s3_error_response(status, &body));
         }
-        let etag = headers
+        headers
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string())
             .ok_or_else(|| {
                 RusmitError::malformed_response("S3 UploadPart response missing ETag header")
-            })?;
-        Ok(etag)
+            })
     }
 
     async fn complete_multipart_upload(
@@ -1055,12 +1057,10 @@ impl S3Connection {
         let (status, _, body) = self
             .send_s3_request(
                 sess,
-                Method::POST,
-                Some(bucket),
-                Some(key),
-                &query,
-                &hdrs,
-                Bytes::from(xml),
+                S3Req::new(Method::POST, Some(bucket), Some(key))
+                    .query(&query)
+                    .headers(&hdrs)
+                    .body(Bytes::from(xml)),
                 cancel,
             )
             .await?;
@@ -1091,12 +1091,9 @@ impl S3Connection {
         let (status, _, body) = self
             .send_s3_request(
                 sess,
-                Method::PUT,
-                Some(bucket),
-                Some(key),
-                &[],
-                &hdrs,
-                bytes,
+                S3Req::new(Method::PUT, Some(bucket), Some(key))
+                    .headers(&hdrs)
+                    .body(bytes),
                 cancel,
             )
             .await?;
@@ -1133,12 +1130,10 @@ impl S3Connection {
             let (status, _, body) = self
                 .send_s3_request(
                     sess,
-                    Method::POST,
-                    Some(bucket),
-                    None,
-                    &query,
-                    &hdrs,
-                    Bytes::from(xml),
+                    S3Req::new(Method::POST, Some(bucket), None)
+                        .query(&query)
+                        .headers(&hdrs)
+                        .body(Bytes::from(xml)),
                     cancel,
                 )
                 .await?;
@@ -1150,6 +1145,204 @@ impl S3Connection {
             }
         }
         Ok(())
+    }
+
+    fn resolve_s3_credentials(
+        &self,
+        creds: &ConnectionCredentials,
+        inferred_region: Option<String>,
+    ) -> RusmitResult<(String, String, Option<String>, String)> {
+        let mut access_key = creds.username.trim().to_string();
+        let mut secret_key = creds.password_or_token.clone().unwrap_or_default();
+        let mut session_token = self.session_token_override.clone();
+        let mut region = self
+            .region_override
+            .clone()
+            .or(inferred_region)
+            .unwrap_or_else(|| "us-east-1".to_string());
+
+        if (access_key.is_empty() || secret_key.is_empty())
+            && let Some(profile_name) = &self.options.aws_profile
+        {
+            let prof = AwsCredentialsLoader::load_default_profile(profile_name)?;
+            if access_key.is_empty() {
+                access_key = prof.access_key_id.unwrap_or_default();
+            }
+            if secret_key.is_empty() {
+                secret_key = prof.secret_access_key.unwrap_or_default();
+            }
+            if session_token.is_none() {
+                session_token = prof.session_token;
+            }
+            if self.region_override.is_none()
+                && let Some(r) = prof.region
+            {
+                region = r;
+            }
+        }
+
+        if access_key.is_empty() || secret_key.is_empty() {
+            return Err(RusmitError::auth_failed(
+                "S3 requires access key ID and secret access key",
+            ));
+        }
+        Ok((access_key, secret_key, session_token, region))
+    }
+
+    async fn stat_s3_key(
+        &self,
+        sess: &S3Session,
+        bucket: &str,
+        key: &str,
+        path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<VfsNode> {
+        let (status, headers, _) = self
+            .send_s3_request(
+                sess,
+                S3Req::new(Method::HEAD, Some(bucket), Some(key)),
+                cancel,
+            )
+            .await?;
+        if status.is_success() {
+            let size = headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut node = VfsNode::new(
+                path.file_name().unwrap_or(key),
+                path.clone(),
+                NodeKind::File,
+                size,
+            );
+            if let Some(lm) = headers
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_datetime)
+            {
+                node.modified_at = Some(lm);
+            }
+            if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
+                node.extended_attributes
+                    .insert("etag".to_string(), etag.trim_matches('"').to_string());
+            }
+            return Ok(node);
+        }
+
+        let prefix = format!("{}/", key.trim_matches('/'));
+        let query = vec![
+            ("list-type".to_string(), "2".to_string()),
+            ("delimiter".to_string(), "/".to_string()),
+            ("prefix".to_string(), prefix),
+            ("max-keys".to_string(), "1".to_string()),
+        ];
+        let (l_status, _, l_body) = self
+            .send_s3_request(
+                sess,
+                S3Req::new(Method::GET, Some(bucket), None).query(&query),
+                cancel,
+            )
+            .await?;
+        if !l_status.is_success() {
+            return Err(map_s3_error_response(l_status, &l_body));
+        }
+        let parsed = parse_list_objects_v2_xml(&l_body)?;
+        if !parsed.contents.is_empty() || !parsed.common_prefixes.is_empty() {
+            return Ok(VfsNode::new(
+                path.file_name().unwrap_or(key),
+                path.clone(),
+                NodeKind::Folder,
+                0,
+            ));
+        }
+        Err(RusmitError::not_found(format!(
+            "S3 object '{path}' not found"
+        )))
+    }
+
+    async fn stream_multipart_parts(
+        &self,
+        sess_and_target: (&S3Session, &str, &str, &str),
+        initial: (Vec<u8>, Vec<u8>),
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let (sess, bucket, key, content_type) = sess_and_target;
+        let part_cap = self.part_size as usize;
+        let upload_id = self
+            .create_multipart_upload(sess, bucket, key, content_type, cancel)
+            .await?;
+
+        let mut parts: Vec<(u32, String)> = Vec::new();
+        let mut total_uploaded = 0u64;
+        let mut part_number = 1u32;
+        let mut current = initial.0;
+        let mut next_opt = Some(initial.1);
+
+        loop {
+            if cancel.is_cancelled() {
+                self.abort_multipart_upload_best_effort(sess, bucket, key, &upload_id)
+                    .await;
+                return Err(RusmitError::cancelled("S3 upload_stream cancelled"));
+            }
+            let chunk_len = current.len() as u64;
+            let etag = match self
+                .upload_part(
+                    sess,
+                    (bucket, key, &upload_id),
+                    part_number,
+                    Bytes::from(current),
+                    cancel,
+                )
+                .await
+            {
+                Ok(etag) => etag,
+                Err(err) => {
+                    self.abort_multipart_upload_best_effort(sess, bucket, key, &upload_id)
+                        .await;
+                    return Err(err);
+                }
+            };
+            parts.push((part_number, etag));
+            total_uploaded += chunk_len;
+            if let Some(cb) = progress {
+                cb(ProgressSnapshot {
+                    bytes_transferred: total_uploaded,
+                    total_bytes: req.total_size,
+                    items_completed: 0,
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+            part_number += 1;
+            if let Some(next_buf) = next_opt.take() {
+                current = next_buf;
+            } else {
+                match read_exact_or_eof(source, part_cap, cancel).await {
+                    Ok(buf) if buf.is_empty() => break,
+                    Ok(buf) => current = buf,
+                    Err(err) => {
+                        self.abort_multipart_upload_best_effort(sess, bucket, key, &upload_id)
+                            .await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        if let Err(err) = self
+            .complete_multipart_upload(sess, bucket, key, &upload_id, &parts, cancel)
+            .await
+        {
+            self.abort_multipart_upload_best_effort(sess, bucket, key, &upload_id)
+                .await;
+            return Err(err);
+        }
+        Ok(total_uploaded)
     }
 }
 
@@ -1178,41 +1371,8 @@ impl RemoteConnection for S3Connection {
 
         let (base_url, host_header, inferred_region, is_loopback_or_custom) =
             resolve_s3_endpoint(creds)?;
-
-        let mut access_key = creds.username.trim().to_string();
-        let mut secret_key = creds.password_or_token.clone().unwrap_or_default();
-        let mut session_token = self.session_token_override.clone();
-        let mut region = self
-            .region_override
-            .clone()
-            .or(inferred_region)
-            .unwrap_or_else(|| "us-east-1".to_string());
-
-        if access_key.is_empty() || secret_key.is_empty() {
-            if let Some(profile_name) = &self.options.aws_profile {
-                let prof = AwsCredentialsLoader::load_default_profile(profile_name)?;
-                if access_key.is_empty() {
-                    access_key = prof.access_key_id.unwrap_or_default();
-                }
-                if secret_key.is_empty() {
-                    secret_key = prof.secret_access_key.unwrap_or_default();
-                }
-                if session_token.is_none() {
-                    session_token = prof.session_token;
-                }
-                if self.region_override.is_none() {
-                    if let Some(r) = prof.region {
-                        region = r;
-                    }
-                }
-            }
-        }
-
-        if access_key.is_empty() || secret_key.is_empty() {
-            return Err(RusmitError::auth_failed(
-                "S3 requires access key ID and secret access key",
-            ));
-        }
+        let (access_key, secret_key, session_token, region) =
+            self.resolve_s3_credentials(creds, inferred_region)?;
 
         let trust_policy = if self.options.insecure_testbed {
             TlsTrustPolicy::InsecureTestbedOnly
@@ -1227,8 +1387,6 @@ impl RemoteConnection for S3Connection {
             .use_path_style_override
             .unwrap_or(is_loopback_or_custom || self.protocol == ProtocolKind::DreamObjects);
 
-        let pwd = creds.initial_path.clone().unwrap_or_else(VfsPath::root);
-
         let sess = S3Session {
             client,
             base_url,
@@ -1238,26 +1396,15 @@ impl RemoteConnection for S3Connection {
             session_token,
             region,
             use_path_style,
-            pwd,
+            pwd: creds.initial_path.clone().unwrap_or_else(VfsPath::root),
         };
 
         let (status, _, body) = self
-            .send_s3_request(
-                &sess,
-                Method::GET,
-                None,
-                None,
-                &[],
-                &BTreeMap::new(),
-                Bytes::new(),
-                cancel,
-            )
+            .send_s3_request(&sess, S3Req::new(Method::GET, None, None), cancel)
             .await?;
-
         if !status.is_success() {
             return Err(map_s3_error_response(status, &body));
         }
-        // Validate XML structure on ListAllMyBuckets so truncated/malformed payloads fail closed.
         let _ = parse_list_buckets_xml(&body)?;
 
         *self.session.write().await = Some(sess);
@@ -1299,16 +1446,7 @@ impl RemoteConnection for S3Connection {
         let sess = self.require_session().await?;
         if path.is_root() {
             let (status, _, body) = self
-                .send_s3_request(
-                    &sess,
-                    Method::GET,
-                    None,
-                    None,
-                    &[],
-                    &BTreeMap::new(),
-                    Bytes::new(),
-                    cancel,
-                )
+                .send_s3_request(&sess, S3Req::new(Method::GET, None, None), cancel)
                 .await?;
             if !status.is_success() {
                 return Err(map_s3_error_response(status, &body));
@@ -1339,97 +1477,14 @@ impl RemoteConnection for S3Connection {
         match key_opt {
             None => {
                 let (status, _, body) = self
-                    .send_s3_request(
-                        &sess,
-                        Method::HEAD,
-                        Some(&bucket),
-                        None,
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
-                        cancel,
-                    )
+                    .send_s3_request(&sess, S3Req::new(Method::HEAD, Some(&bucket), None), cancel)
                     .await?;
                 if !status.is_success() {
                     return Err(map_s3_error_response(status, &body));
                 }
                 Ok(VfsNode::new(&bucket, path.clone(), NodeKind::Folder, 0))
             }
-            Some(key) => {
-                let (status, headers, _) = self
-                    .send_s3_request(
-                        &sess,
-                        Method::HEAD,
-                        Some(&bucket),
-                        Some(&key),
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
-                        cancel,
-                    )
-                    .await?;
-                if status.is_success() {
-                    let size = headers
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let mut node = VfsNode::new(
-                        path.file_name().unwrap_or(&key),
-                        path.clone(),
-                        NodeKind::File,
-                        size,
-                    );
-                    if let Some(lm) = headers
-                        .get("last-modified")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(parse_http_datetime)
-                    {
-                        node.modified_at = Some(lm);
-                    }
-                    if let Some(etag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
-                        node.extended_attributes
-                            .insert("etag".to_string(), etag.trim_matches('"').to_string());
-                    }
-                    return Ok(node);
-                }
-
-                // Check if key represents a folder prefix.
-                let prefix = format!("{}/", key.trim_matches('/'));
-                let query = vec![
-                    ("list-type".to_string(), "2".to_string()),
-                    ("delimiter".to_string(), "/".to_string()),
-                    ("prefix".to_string(), prefix),
-                    ("max-keys".to_string(), "1".to_string()),
-                ];
-                let (l_status, _, l_body) = self
-                    .send_s3_request(
-                        &sess,
-                        Method::GET,
-                        Some(&bucket),
-                        None,
-                        &query,
-                        &BTreeMap::new(),
-                        Bytes::new(),
-                        cancel,
-                    )
-                    .await?;
-                if !l_status.is_success() {
-                    return Err(map_s3_error_response(l_status, &l_body));
-                }
-                let parsed = parse_list_objects_v2_xml(&l_body)?;
-                if !parsed.contents.is_empty() || !parsed.common_prefixes.is_empty() {
-                    return Ok(VfsNode::new(
-                        path.file_name().unwrap_or(&key),
-                        path.clone(),
-                        NodeKind::Folder,
-                        0,
-                    ));
-                }
-                Err(RusmitError::not_found(format!(
-                    "S3 object '{path}' not found"
-                )))
-            }
+            Some(key) => self.stat_s3_key(&sess, &bucket, &key, path, cancel).await,
         }
     }
 
@@ -1454,12 +1509,7 @@ impl RemoteConnection for S3Connection {
                 let (status, _, resp_body) = self
                     .send_s3_request(
                         &sess,
-                        Method::PUT,
-                        Some(&bucket),
-                        None,
-                        &[],
-                        &BTreeMap::new(),
-                        body,
+                        S3Req::new(Method::PUT, Some(&bucket), None).body(body),
                         cancel,
                     )
                     .await?;
@@ -1473,12 +1523,7 @@ impl RemoteConnection for S3Connection {
                 let (status, _, resp_body) = self
                     .send_s3_request(
                         &sess,
-                        Method::PUT,
-                        Some(&bucket),
-                        Some(&marker),
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
+                        S3Req::new(Method::PUT, Some(&bucket), Some(&marker)),
                         cancel,
                     )
                     .await?;
@@ -1541,12 +1586,7 @@ impl RemoteConnection for S3Connection {
                 let (status, _, body) = self
                     .send_s3_request(
                         &sess,
-                        Method::DELETE,
-                        Some(&bucket),
-                        None,
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
+                        S3Req::new(Method::DELETE, Some(&bucket), None),
                         cancel,
                     )
                     .await?;
@@ -1559,12 +1599,7 @@ impl RemoteConnection for S3Connection {
                 let (head_status, _, _) = self
                     .send_s3_request(
                         &sess,
-                        Method::HEAD,
-                        Some(&bucket),
-                        Some(&key),
-                        &[],
-                        &BTreeMap::new(),
-                        Bytes::new(),
+                        S3Req::new(Method::HEAD, Some(&bucket), Some(&key)),
                         cancel,
                     )
                     .await?;
@@ -1572,12 +1607,7 @@ impl RemoteConnection for S3Connection {
                     let (d_status, _, d_body) = self
                         .send_s3_request(
                             &sess,
-                            Method::DELETE,
-                            Some(&bucket),
-                            Some(&key),
-                            &[],
-                            &BTreeMap::new(),
-                            Bytes::new(),
+                            S3Req::new(Method::DELETE, Some(&bucket), Some(&key)),
                             cancel,
                         )
                         .await?;
@@ -1654,12 +1684,7 @@ impl RemoteConnection for S3Connection {
         let (status, _, body) = self
             .send_s3_request(
                 &sess,
-                Method::PUT,
-                Some(&dst_bucket),
-                Some(&dst_key),
-                &[],
-                &hdrs,
-                Bytes::new(),
+                S3Req::new(Method::PUT, Some(&dst_bucket), Some(&dst_key)).headers(&hdrs),
                 cancel,
             )
             .await?;
@@ -1703,12 +1728,9 @@ impl RemoteConnection for S3Connection {
         let (status, _, body) = self
             .send_s3_request(
                 &sess,
-                Method::PUT,
-                Some(&bucket),
-                Some(&key),
-                &query,
-                &hdrs,
-                Bytes::new(),
+                S3Req::new(Method::PUT, Some(&bucket), Some(&key))
+                    .query(&query)
+                    .headers(&hdrs),
                 cancel,
             )
             .await?;
@@ -1756,16 +1778,7 @@ impl RemoteConnection for S3Connection {
     async fn keep_alive(&self, cancel: &CancellationToken) -> RusmitResult<()> {
         let sess = self.require_session().await?;
         let (status, _, body) = self
-            .send_s3_request(
-                &sess,
-                Method::GET,
-                None,
-                None,
-                &[],
-                &BTreeMap::new(),
-                Bytes::new(),
-                cancel,
-            )
+            .send_s3_request(&sess, S3Req::new(Method::GET, None, None), cancel)
             .await?;
         if !status.is_success() {
             return Err(map_s3_error_response(status, &body));
@@ -1800,12 +1813,7 @@ impl StreamingRemoteConnection for S3Connection {
         let mut resp = self
             .send_s3_request_raw(
                 &sess,
-                Method::GET,
-                Some(&bucket),
-                Some(&key),
-                &[],
-                &hdrs,
-                Bytes::new(),
+                S3Req::new(Method::GET, Some(&bucket), Some(&key)).headers(&hdrs),
                 cancel,
             )
             .await?;
@@ -1882,132 +1890,33 @@ impl StreamingRemoteConnection for S3Connection {
         let part_cap = self.part_size as usize;
 
         let first_chunk = read_exact_or_eof(source, part_cap, cancel).await?;
-        if first_chunk.len() < part_cap {
-            let uploaded = self
-                .put_single_object(
-                    &sess,
-                    &bucket,
-                    &key,
-                    Bytes::from(first_chunk),
-                    content_type,
-                    cancel,
-                )
-                .await?;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            return Ok(uploaded);
-        }
+        let second_chunk = if first_chunk.len() < part_cap {
+            Vec::new()
+        } else {
+            read_exact_or_eof(source, part_cap, cancel).await?
+        };
 
-        // Probe whether more bytes remain before initiating multipart upload.
-        let second_chunk = read_exact_or_eof(source, part_cap, cancel).await?;
-        if second_chunk.is_empty() {
-            let uploaded = self
-                .put_single_object(
-                    &sess,
-                    &bucket,
-                    &key,
-                    Bytes::from(first_chunk),
-                    content_type,
-                    cancel,
-                )
-                .await?;
-            if let Some(cb) = progress {
-                cb(ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            return Ok(uploaded);
-        }
-
-        let upload_id = self
-            .create_multipart_upload(&sess, &bucket, &key, content_type, cancel)
-            .await?;
-
-        let mut parts: Vec<(u32, String)> = Vec::new();
-        let mut total_uploaded = 0u64;
-        let mut part_number = 1u32;
-
-        let mut current = first_chunk;
-        let mut next_opt = Some(second_chunk);
-
-        loop {
-            if cancel.is_cancelled() {
-                self.abort_multipart_upload_best_effort(&sess, &bucket, &key, &upload_id)
-                    .await;
-                return Err(RusmitError::cancelled("S3 upload_stream cancelled"));
-            }
-
-            let chunk_len = current.len() as u64;
-            match self
-                .upload_part(
-                    &sess,
-                    &bucket,
-                    &key,
-                    &upload_id,
-                    part_number,
-                    Bytes::from(current),
-                    cancel,
-                )
-                .await
-            {
-                Ok(etag) => {
-                    parts.push((part_number, etag));
-                    total_uploaded += chunk_len;
-                    if let Some(cb) = progress {
-                        cb(ProgressSnapshot {
-                            bytes_transferred: total_uploaded,
-                            total_bytes: req.total_size,
-                            items_completed: 0,
-                            total_items: Some(1),
-                            bytes_per_second: 0,
-                            current_item: Some(req.remote_path.as_str().to_string()),
-                        });
-                    }
-                }
-                Err(err) => {
-                    self.abort_multipart_upload_best_effort(&sess, &bucket, &key, &upload_id)
-                        .await;
-                    return Err(err);
-                }
-            }
-
-            part_number += 1;
-            if let Some(next_buf) = next_opt.take() {
-                current = next_buf;
-            } else {
-                match read_exact_or_eof(source, part_cap, cancel).await {
-                    Ok(buf) if buf.is_empty() => break,
-                    Ok(buf) => current = buf,
-                    Err(err) => {
-                        self.abort_multipart_upload_best_effort(&sess, &bucket, &key, &upload_id)
-                            .await;
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        if let Err(err) = self
-            .complete_multipart_upload(&sess, &bucket, &key, &upload_id, &parts, cancel)
-            .await
-        {
-            self.abort_multipart_upload_best_effort(&sess, &bucket, &key, &upload_id)
-                .await;
-            return Err(err);
-        }
+        let total_uploaded = if second_chunk.is_empty() {
+            self.put_single_object(
+                &sess,
+                &bucket,
+                &key,
+                Bytes::from(first_chunk),
+                content_type,
+                cancel,
+            )
+            .await?
+        } else {
+            self.stream_multipart_parts(
+                (&sess, &bucket, &key, content_type),
+                (first_chunk, second_chunk),
+                req,
+                source,
+                progress,
+                cancel,
+            )
+            .await?
+        };
 
         if let Some(cb) = progress {
             cb(ProgressSnapshot {
@@ -2089,7 +1998,7 @@ impl S3IamConnection {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "preserve public API signature")]
     pub async fn assume_role(
         sts_endpoint: &str,
         role_arn: &str,
@@ -2687,6 +2596,59 @@ struct ParsedListObjectsV2 {
     contents: Vec<ParsedS3Object>,
 }
 
+fn apply_list_objects_text(
+    tag: &str,
+    val: String,
+    in_contents: bool,
+    in_common_prefixes: bool,
+    current_obj: &mut ParsedS3Object,
+    result: &mut ParsedListObjectsV2,
+) -> RusmitResult<()> {
+    if in_contents {
+        match tag {
+            "Key" => current_obj.key = val,
+            "Size" => {
+                current_obj.size = val.parse::<u64>().map_err(|_| {
+                    RusmitError::malformed_response(format!("invalid S3 object size '{val}'"))
+                })?;
+            }
+            "LastModified" => {
+                current_obj.last_modified = DateTime::parse_from_rfc3339(&val)
+                    .ok()
+                    .map(|d| d.with_timezone(&Utc));
+            }
+            "ETag" => current_obj.etag = Some(val.trim_matches('"').to_string()),
+            _ => {}
+        }
+    } else if in_common_prefixes {
+        if tag == "Prefix" {
+            result.common_prefixes.push(val);
+        }
+    } else if tag == "IsTruncated" {
+        result.is_truncated = val.eq_ignore_ascii_case("true");
+    } else if tag == "NextContinuationToken" {
+        result.next_continuation_token = Some(val);
+    }
+    Ok(())
+}
+
+fn close_list_objects_tag(
+    local: &str,
+    in_contents: &mut bool,
+    in_common_prefixes: &mut bool,
+    current_obj: &mut ParsedS3Object,
+    result: &mut ParsedListObjectsV2,
+) {
+    if local == "Contents" && *in_contents {
+        *in_contents = false;
+        if !current_obj.key.is_empty() {
+            result.contents.push(std::mem::take(current_obj));
+        }
+    } else if local == "CommonPrefixes" {
+        *in_common_prefixes = false;
+    }
+}
+
 fn parse_list_objects_v2_xml(body: &[u8]) -> RusmitResult<ParsedListObjectsV2> {
     let text = std::str::from_utf8(body).map_err(|_| {
         RusmitError::malformed_response("S3 ListObjectsV2 response is not valid UTF-8")
@@ -2711,62 +2673,33 @@ fn parse_list_objects_v2_xml(body: &[u8]) -> RusmitResult<ParsedListObjectsV2> {
                         in_contents = true;
                         current_obj = ParsedS3Object::default();
                     }
-                    "CommonPrefixes" => {
-                        in_common_prefixes = true;
-                    }
+                    "CommonPrefixes" => in_common_prefixes = true,
                     _ => current_tag = local,
                 }
             }
             Ok(Event::Text(t)) => {
-                let val = t.unescape().map_err(|e| {
-                    RusmitError::malformed_response(format!("S3 XML unescape failed: {e}"))
-                })?;
-                if in_contents {
-                    match current_tag.as_str() {
-                        "Key" => current_obj.key = val.into_owned(),
-                        "Size" => {
-                            current_obj.size = val.parse::<u64>().map_err(|_| {
-                                RusmitError::malformed_response(format!(
-                                    "invalid S3 object size '{val}'"
-                                ))
-                            })?;
-                        }
-                        "LastModified" => {
-                            current_obj.last_modified = DateTime::parse_from_rfc3339(&val)
-                                .ok()
-                                .map(|d| d.with_timezone(&Utc));
-                        }
-                        "ETag" => {
-                            current_obj.etag = Some(val.trim_matches('"').to_string());
-                        }
-                        _ => {}
-                    }
-                } else if in_common_prefixes {
-                    if current_tag == "Prefix" {
-                        result.common_prefixes.push(val.into_owned());
-                    }
-                } else {
-                    match current_tag.as_str() {
-                        "IsTruncated" => result.is_truncated = val.eq_ignore_ascii_case("true"),
-                        "NextContinuationToken" => {
-                            result.next_continuation_token = Some(val.into_owned());
-                        }
-                        _ => {}
-                    }
-                }
+                let val = t
+                    .unescape()
+                    .map_err(|e| RusmitError::malformed_response(format!("S3 XML unescape: {e}")))?
+                    .into_owned();
+                apply_list_objects_text(
+                    &current_tag,
+                    val,
+                    in_contents,
+                    in_common_prefixes,
+                    &mut current_obj,
+                    &mut result,
+                )?;
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                match local.as_str() {
-                    "Contents" if in_contents => {
-                        in_contents = false;
-                        if !current_obj.key.is_empty() {
-                            result.contents.push(std::mem::take(&mut current_obj));
-                        }
-                    }
-                    "CommonPrefixes" => in_common_prefixes = false,
-                    _ => {}
-                }
+                close_list_objects_tag(
+                    &local,
+                    &mut in_contents,
+                    &mut in_common_prefixes,
+                    &mut current_obj,
+                    &mut result,
+                );
                 current_tag.clear();
             }
             Ok(Event::Eof) => break,
@@ -2939,111 +2872,265 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn sigv4_canonical_request_contract() {
-        let mut qp = BTreeMap::new();
-        qp.insert("prefix".to_string(), "docs/".to_string());
-        qp.insert("list-type".to_string(), "2".to_string());
+    fn bucket_part_size_role_arn_and_sigv4_signing_matrix() {
+        for valid_bucket in ["s3-int-12345", "my.valid.bucket", "abc"] {
+            assert!(is_valid_bucket_name(valid_bucket));
+            assert!(validate_bucket_name(valid_bucket).is_ok());
+        }
+        for bad_bucket in [
+            "ab",
+            "UpperCase",
+            "192.168.1.1",
+            "bad..dots",
+            "-leading",
+            "a.-b",
+        ] {
+            assert!(!is_valid_bucket_name(bad_bucket));
+            assert_eq!(
+                validate_bucket_name(bad_bucket).unwrap_err().kind,
+                ErrorKind::ConfigurationInvalid
+            );
+        }
 
-        let mut hdrs = BTreeMap::new();
-        hdrs.insert("X-Amz-Date".to_string(), "20261205T000000Z".to_string());
-        hdrs.insert("Host".to_string(), "127.0.0.1:9000".to_string());
+        assert!(S3Connection::validate_part_size(8 * 1024 * 1024).is_ok());
+        assert_eq!(
+            S3Connection::validate_part_size(1024).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert!(
+            S3IamConnection::validate_role_arn("arn:aws:iam::123456789012:role/RusmitSync").is_ok()
+        );
+        assert_eq!(
+            S3IamConnection::validate_role_arn("not-an-arn")
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-        let req = SigV4Signer::canonical_request("get", "/bucket", &qp, &hdrs, "UNSIGNED-PAYLOAD");
-        assert!(req.starts_with("GET\n/bucket\nlist-type=2&prefix=docs/\n"));
-        assert!(req.contains("\nhost;x-amz-date\nUNSIGNED-PAYLOAD"));
-    }
+        assert_eq!(SigV4Signer::aws_uri_encode("a b/c~1", false), "a%20b/c~1");
+        assert_eq!(SigV4Signer::aws_uri_encode("a b/c~1", true), "a%20b%2Fc~1");
+        assert_eq!(SigV4Signer::canonical_uri_from_path(""), "/");
+        assert_eq!(SigV4Signer::canonical_uri_from_path("b/a b"), "/b/a%20b");
+        let qmap = SigV4Signer::canonical_query_map(&[
+            ("prefix".into(), "docs/".into()),
+            ("list-type".into(), "2".into()),
+        ]);
+        assert_eq!(qmap["prefix"], "docs%2F");
 
-    #[test]
-    fn sigv4_presigned_url_encodes_and_signs_deterministically() {
         let now = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+        let signed = SigV4Signer::sign_request(
+            "GET",
+            "/bucket",
+            &[("list-type".into(), "2".into())],
+            &BTreeMap::new(),
+            "127.0.0.1:9000",
+            "UNSIGNED-PAYLOAD",
+            "test-access-key-01",
+            "test-secret-key-01",
+            Some("test-sess-tok"),
+            "us-east-1",
+            "s3",
+            now,
+        );
+        assert!(
+            signed
+                .authorization
+                .contains("Credential=test-access-key-01/")
+        );
+        assert!(signed.signed_headers.contains("x-amz-security-token"));
+
         let url = SigV4Signer::presign_url(
             "http://127.0.0.1:9000",
             "GET",
             "/my-bucket/hello world.txt",
             &[],
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            None,
+            "test-access-key-01",
+            "test-secret-key-01",
+            Some("test-sess-tok"),
             "us-east-1",
             "s3",
             300,
             now,
         )
         .expect("presign");
-
         assert!(url.starts_with("http://127.0.0.1:9000/my-bucket/hello%20world.txt?"));
-        assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
-        assert!(url.contains("X-Amz-Date=20261205T120000Z"));
-        assert!(url.contains("X-Amz-Expires=300"));
-        assert!(url.contains("X-Amz-SignedHeaders=host"));
-        assert!(url.contains("X-Amz-Signature="));
+        assert!(url.contains("X-Amz-Security-Token=test-sess-tok"));
+        for bad_exp in [0u64, 604_801] {
+            let err = SigV4Signer::presign_url(
+                "http://127.0.0.1:9000",
+                "GET",
+                "/b/k",
+                &[],
+                "test-access-key-01",
+                "test-secret-key-01",
+                None,
+                "us-east-1",
+                "s3",
+                bad_exp,
+                now,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
+        }
     }
 
     #[test]
-    fn bucket_name_validation_rules() {
-        assert!(is_valid_bucket_name("s3-int-12345"));
-        assert!(is_valid_bucket_name("my.valid.bucket"));
-        assert!(!is_valid_bucket_name("ab"));
-        assert!(!is_valid_bucket_name("UpperCase"));
-        assert!(!is_valid_bucket_name("192.168.1.1"));
-        assert!(!is_valid_bucket_name("bad..dots"));
-        assert!(!is_valid_bucket_name("-leading-dash"));
-    }
-
-    #[test]
-    fn s3_part_size_bounds_validate() {
-        assert!(S3Connection::validate_part_size(8 * 1024 * 1024).is_ok());
-        let err = S3Connection::validate_part_size(1024).expect_err("too small");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-    }
-
-    #[test]
-    fn iam_role_arn_validation() {
-        assert!(
-            S3IamConnection::validate_role_arn("arn:aws:iam::123456789012:role/RusmitSync").is_ok()
-        );
-        let err = S3IamConnection::validate_role_arn("not-an-arn").expect_err("bad arn");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-    }
-
-    #[test]
-    fn aws_credentials_loader_merges_config_and_credentials_ini() {
-        let cfg = "\
-[default]
-region = us-west-2
-
-[profile prod]
-role_arn = arn:aws:iam::123456789012:role/DeployRole
-source_profile = base
-region = eu-central-1
-";
-        let creds = "\
-[base]
-aws_access_key_id = AKIABASE
-aws_secret_access_key = SECRETBASE
-aws_session_token = TOKBASE
-";
+    fn aws_credentials_loader_ini_paths_and_default_profile() {
+        let cfg = "[default]\nregion = us-west-2\n\n[profile prod]\nrole_arn = arn:aws:iam::123456789012:role/DeployRole\nsource_profile = base\nregion = eu-central-1\n";
+        let creds = "[base]\naws_access_key_id = test-base-key\naws_secret_access_key = test-base-secret\naws_session_token = test-base-token\n";
         let profiles =
             AwsCredentialsLoader::parse_ini_files(Some(creds), Some(cfg)).expect("parse ini");
         assert_eq!(profiles["default"].region.as_deref(), Some("us-west-2"));
-        assert_eq!(
-            profiles["prod"].role_arn.as_deref(),
-            Some("arn:aws:iam::123456789012:role/DeployRole")
-        );
         assert_eq!(profiles["prod"].source_profile.as_deref(), Some("base"));
-        assert_eq!(profiles["base"].access_key_id.as_deref(), Some("AKIABASE"));
-        assert_eq!(profiles["base"].session_token.as_deref(), Some("TOKBASE"));
+        assert_eq!(
+            profiles["base"].access_key_id.as_deref(),
+            Some("test-base-key")
+        );
+
+        let dir = std::env::temp_dir().join(format!("rusmit_s3_ut_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds_path = dir.join("credentials");
+        let cfg_path = dir.join("config");
+        std::fs::write(&creds_path, creds).unwrap();
+        std::fs::write(&cfg_path, cfg).unwrap();
+        let loaded =
+            AwsCredentialsLoader::load_from_paths(Some(&creds_path), Some(&cfg_path), "base")
+                .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.access_key_id.as_deref(), Some("test-base-key"));
+        assert!(
+            AwsCredentialsLoader::load_default_profile("__rusmit_nonexistent_profile_99__")
+                .is_err()
+        );
     }
 
     #[test]
-    fn sts_assume_role_xml_rejects_malformed_payload() {
-        let valid = r#"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>AK</AccessKeyId><SecretAccessKey>SK</SecretAccessKey><SessionToken>TOK</SessionToken><Expiration>2026-12-06T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"#;
-        let parsed = parse_sts_assume_role_xml(valid.as_bytes()).expect("valid sts xml");
-        assert_eq!(parsed.access_key_id, "AK");
-        assert_eq!(parsed.session_token, "TOK");
+    fn s3_xml_parsers_and_error_mapping_matrix() {
+        let buckets_xml = br#"<ListAllMyBucketsResult><Buckets><Bucket><Name>alpha</Name><CreationDate>2026-01-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"#;
+        let buckets = parse_list_buckets_xml(buckets_xml).unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].name, "alpha");
 
-        let bad = b"<AssumeRoleResponse><Broken";
-        let err = parse_sts_assume_role_xml(bad).expect_err("truncated xml fails");
-        assert_eq!(err.kind, ErrorKind::MalformedResponse);
+        let v2_xml = br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken><CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes><Contents><Key>f.txt</Key><Size>12</Size><ETag>"e1"</ETag></Contents></ListBucketResult>"#;
+        let v2 = parse_list_objects_v2_xml(v2_xml).unwrap();
+        assert!(v2.is_truncated);
+        assert_eq!(v2.next_continuation_token.as_deref(), Some("tok2"));
+        assert_eq!(v2.common_prefixes, vec!["dir/"]);
+        assert_eq!(v2.contents[0].size, 12);
+
+        let mp_xml = br#"<InitiateMultipartUploadResult><UploadId>up-42</UploadId></InitiateMultipartUploadResult>"#;
+        assert_eq!(parse_initiate_multipart_xml(mp_xml).unwrap(), "up-42");
+
+        let sts_xml = br#"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>test-sts-key</AccessKeyId><SecretAccessKey>test-sts-secret</SecretAccessKey><SessionToken>TOK</SessionToken></Credentials></AssumeRoleResult></AssumeRoleResponse>"#;
+        assert_eq!(
+            parse_sts_assume_role_xml(sts_xml).unwrap().access_key_id,
+            "test-sts-key"
+        );
+        assert_eq!(
+            parse_sts_assume_role_xml(b"<Broken").unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+
+        let err_matrix = [
+            (
+                "InvalidAccessKeyId",
+                StatusCode::FORBIDDEN,
+                ErrorKind::AuthenticationFailed,
+            ),
+            (
+                "AccessDenied",
+                StatusCode::FORBIDDEN,
+                ErrorKind::PermissionDenied,
+            ),
+            ("NoSuchKey", StatusCode::NOT_FOUND, ErrorKind::NotFound),
+            (
+                "BucketAlreadyExists",
+                StatusCode::CONFLICT,
+                ErrorKind::AlreadyExists,
+            ),
+            (
+                "InvalidBucketName",
+                StatusCode::BAD_REQUEST,
+                ErrorKind::InvalidPath,
+            ),
+            (
+                "MalformedXML",
+                StatusCode::BAD_REQUEST,
+                ErrorKind::MalformedResponse,
+            ),
+            (
+                "SlowDown",
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorKind::RateLimited {
+                    retry_after_ms: None,
+                },
+            ),
+            (
+                "NotImplemented",
+                StatusCode::NOT_IMPLEMENTED,
+                ErrorKind::UnsupportedOperation,
+            ),
+        ];
+        for (code, st, expected) in err_matrix {
+            let xml = format!("<Error><Code>{code}</Code><Message>m</Message></Error>");
+            assert_eq!(map_s3_error_response(st, xml.as_bytes()).kind, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_builders_region_session_token_path_style_and_presign_mock() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let xml = "<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::S3,
+            host: format!("http://localhost:{}", addr.port()),
+            port: addr.port(),
+            username: "test-access-key-01".to_string(),
+            password_or_token: Some("test-secret-key-01".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+
+        let mut vh_conn = S3Connection::default()
+            .with_part_size(MIN_S3_PART_SIZE)
+            .unwrap()
+            .with_region("eu-west-1")
+            .with_session_token("temp-tok-1")
+            .with_path_style(false)
+            .with_transcript(TranscriptSink::new("s3-ut", 16));
+        vh_conn.connect(&creds, &cancel).await.unwrap();
+        let vh_url = vh_conn
+            .generate_signed_url(&VfsPath::parse("/demo-bucket/doc.txt").unwrap(), 120)
+            .await
+            .unwrap();
+        assert!(vh_url.contains("demo-bucket.localhost"));
+        assert!(vh_url.contains("eu-west-1"));
+        assert!(vh_url.contains("X-Amz-Security-Token=temp-tok-1"));
+        vh_conn.disconnect().await.unwrap();
+
+        let mut ps_conn = S3Connection::new().with_path_style(true);
+        ps_conn.connect(&creds, &cancel).await.unwrap();
+        let ps_url = ps_conn
+            .generate_signed_url(&VfsPath::parse("/demo-bucket/doc.txt").unwrap(), 120)
+            .await
+            .unwrap();
+        assert!(ps_url.contains("/demo-bucket/doc.txt?"));
+        ps_conn.disconnect().await.unwrap();
+        mock.abort();
     }
 }

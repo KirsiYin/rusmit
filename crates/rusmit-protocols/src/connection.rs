@@ -499,32 +499,152 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connection_credentials_redact_debug() {
-        let creds = ConnectionCredentials {
-            protocol: ProtocolKind::Sftp,
-            host: "127.0.0.1".to_string(),
-            port: 2222,
-            username: "testuser".to_string(),
-            password_or_token: Some("top_secret_pass_999".to_string()),
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::default(),
-        };
-        let dbg = format!("{creds:?}");
-        assert!(!dbg.contains("top_secret_pass_999"));
-        assert!(dbg.contains("[REDACTED]"));
+    #[async_trait]
+    impl StreamingRemoteConnection for DummyRemote {
+        async fn download_stream(
+            &self,
+            req: &TransferRequest,
+            sink: &mut (dyn AsyncWrite + Send + Unpin),
+            progress: Option<&ProgressCallback>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            DefaultStreamingAdapter(self)
+                .download_stream(req, sink, progress, cancel)
+                .await
+        }
+
+        async fn upload_stream(
+            &self,
+            req: &TransferRequest,
+            source: &mut (dyn AsyncRead + Send + Unpin),
+            progress: Option<&ProgressCallback>,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            DefaultStreamingAdapter(self)
+                .upload_stream(req, source, progress, cancel)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl FxpCapable for DummyRemote {
+        async fn fxp_transfer_to(
+            &mut self,
+            _src_path: &VfsPath,
+            _dest: &mut dyn FxpCapable,
+            _dest_path: &VfsPath,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<u64> {
+            Ok(42)
+        }
+    }
+
+    struct DummyFactory;
+
+    #[async_trait]
+    impl ConnectionFactory for DummyFactory {
+        async fn open(
+            &self,
+            _creds: &ConnectionCredentials,
+            _transcript: Option<TranscriptSink>,
+            _cancel: &CancellationToken,
+        ) -> RusmitResult<Box<dyn RemoteConnection>> {
+            Ok(Box::new(DummyRemote {
+                data: Mutex::new(Vec::new()),
+            }))
+        }
     }
 
     #[test]
-    fn remote_connection_and_fxp_traits_object_safe() {
-        fn _assert_object_safe(_: &dyn RemoteConnection) {}
-        fn _assert_streaming_object_safe(_: &dyn StreamingRemoteConnection) {}
-        fn _assert_fxp_object_safe(_: &dyn FxpCapable) {}
-        fn _assert_factory_object_safe(_: &dyn ConnectionFactory) {}
+    fn connection_options_and_credentials_matrix_across_all_protocols() {
+        let opts = ConnectionOptions {
+            deadline_policy: DeadlinePolicy::new(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(15),
+            ),
+            aws_profile: Some("prod".to_string()),
+            ssh_config_path: Some(PathBuf::from("/tmp/ssh_cfg")),
+            ssh_key_path: Some(PathBuf::from("/tmp/id_ed25519")),
+            ssh_key_passphrase: Some("hidden_pass_42".to_string()),
+            use_ssh_agent: Some(false),
+            ssh_config_host: Some("bastion".to_string()),
+            s3_region: Some("eu-west-1".to_string()),
+            s3_path_style: Some(true),
+            insecure_testbed: false,
+            pinned_fingerprint: Some("aa11bb22".to_string()),
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(!opts_dbg.contains("hidden_pass_42"));
+        assert!(opts_dbg.contains("[REDACTED]"));
+        let opts_json = serde_json::to_string(&opts).expect("serialize opts");
+        assert!(!opts_json.contains("hidden_pass_42"));
+
+        let policies = [
+            TlsTrustPolicy::SystemRootsStrict,
+            TlsTrustPolicy::InsecureTestbedOnly,
+            TlsTrustPolicy::allow_fingerprint("DEADBEEF"),
+        ];
+        assert_eq!(ProtocolKind::all_variants().len(), 18);
+        for (idx, &protocol) in ProtocolKind::all_variants().iter().enumerate() {
+            let creds = ConnectionCredentials {
+                protocol,
+                host: format!("host-{idx}.example.test"),
+                port: protocol.default_port(),
+                username: "matrix_user".to_string(),
+                password_or_token: Some("top_secret_pass_999".to_string()),
+                initial_path: Some(VfsPath::root()),
+                trust_policy: policies[idx % policies.len()].clone(),
+            };
+            let dbg = format!("{creds:?}");
+            assert!(!dbg.contains("top_secret_pass_999"));
+            assert!(dbg.contains("[REDACTED]"));
+            let json = serde_json::to_string(&creds).expect("serialize creds");
+            assert!(!json.contains("top_secret_pass_999"));
+        }
     }
 
     #[tokio::test]
-    async fn default_streaming_adapter_roundtrips_and_respects_cancel() {
+    async fn traits_defaults_and_object_safety_contracts() {
+        let mut dummy = DummyRemote {
+            data: Mutex::new(Vec::new()),
+        };
+        let cancel = CancellationToken::new();
+        assert!(dummy.transcript().is_none());
+        assert!(dummy.as_fxp_capable_mut().is_none());
+        assert!(dummy.as_streaming().is_none());
+        assert_eq!(
+            dummy
+                .stat_filesystem(&VfsPath::root(), &cancel)
+                .await
+                .expect("default stat_filesystem"),
+            None
+        );
+
+        let fxp_ref: &mut dyn FxpCapable = dummy.as_fxp_trait_mut();
+        assert_eq!(fxp_ref.protocol(), ProtocolKind::Sftp);
+
+        let stream_ref: &dyn StreamingRemoteConnection = &dummy;
+        assert_eq!(stream_ref.protocol(), ProtocolKind::Sftp);
+
+        let factory: &dyn ConnectionFactory = &DummyFactory;
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::Sftp,
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            username: "u".to_string(),
+            password_or_token: None,
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::default(),
+        };
+        let opened = factory
+            .open_with_options(&creds, &ConnectionOptions::default(), None, &cancel)
+            .await
+            .expect("default open_with_options");
+        assert_eq!(opened.protocol(), ProtocolKind::Sftp);
+    }
+
+    #[tokio::test]
+    async fn default_streaming_adapter_progress_and_cancellation() {
         let conn = DummyRemote {
             data: Mutex::new(Vec::new()),
         };
@@ -535,34 +655,52 @@ mod tests {
             total_size: Some(11),
             gzipped: false,
         };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let cb: ProgressCallback = Arc::new(move |snap| {
+            events_cb.lock().expect("lock").push(snap.bytes_transferred);
+        });
 
         let adapter = DefaultStreamingAdapter(&conn);
         let mut src = std::io::Cursor::new(b"hello-world".to_vec());
         let uploaded = adapter
-            .upload_stream(&req, &mut src, None, &cancel)
+            .upload_stream(&req, &mut src, Some(&cb), &cancel)
             .await
             .expect("upload_stream");
         assert_eq!(uploaded, 11);
 
         let mut sink = Vec::new();
         let downloaded = adapter
-            .download_stream(&req, &mut sink, None, &cancel)
+            .download_stream(&req, &mut sink, Some(&cb), &cancel)
             .await
             .expect("download_stream");
         assert_eq!(downloaded, 11);
         assert_eq!(sink, b"hello-world");
+        assert_eq!(events.lock().expect("lock").len(), 2);
 
         let pre_cancel = CancellationToken::new();
         pre_cancel.cancel();
-        let err = adapter
-            .download_stream(&req, &mut sink, None, &pre_cancel)
-            .await
-            .expect_err("cancelled download_stream must fail");
-        assert_eq!(err.kind, ErrorKind::Cancelled);
+        let mut src2 = std::io::Cursor::new(b"x".to_vec());
+        assert_eq!(
+            adapter
+                .upload_stream(&req, &mut src2, None, &pre_cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            adapter
+                .download_stream(&req, &mut sink, None, &pre_cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
     }
 
     #[test]
-    fn transfer_request_validates_resume_offset() {
+    fn transfer_request_and_public_url_validation() {
         let ok_req = TransferRequest {
             remote_path: VfsPath::parse("/upload/file.bin").expect("path"),
             byte_offset: 512,
@@ -572,23 +710,30 @@ mod tests {
         assert!(ok_req.validate().is_ok());
 
         let bad_req = TransferRequest {
-            remote_path: VfsPath::parse("/upload/file.bin").expect("path"),
             byte_offset: 2048,
-            total_size: Some(1024),
-            gzipped: false,
+            ..ok_req
         };
-        let err = bad_req.validate().expect_err("offset > total must fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-    }
+        assert_eq!(
+            bad_req.validate().unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-    #[test]
-    fn public_url_escapes_path_segments() {
         let path = VfsPath::parse("/my folder/hello world.txt").expect("valid path");
         let url =
             escape_public_url_path("https://cdn.example.com/root", &path).expect("escapes cleanly");
         assert_eq!(
             url,
             "https://cdn.example.com/root/my%20folder/hello%20world.txt"
+        );
+        assert_eq!(
+            escape_public_url_path("://bad", &path).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            escape_public_url_path("data:text/plain,hi", &path)
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
         );
     }
 }

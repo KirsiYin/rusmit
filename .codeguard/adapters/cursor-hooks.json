@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "codeguard hook post-edit"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "codeguard hook pre-edit"
+      }
+    ]
+  },
+  "version": 1
+}

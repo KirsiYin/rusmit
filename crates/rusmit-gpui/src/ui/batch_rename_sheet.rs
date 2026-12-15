@@ -1,4 +1,4 @@
-use crate::state::{AddTextPlacement, BatchRenameMode, PaneEndpointKind};
+use crate::state::{AddTextPlacement, BatchRenameMode, PaneEndpointKind, PaneState};
 use crate::ui::RootWindowView;
 use crate::ui::theme::ThemePalette;
 use crate::ui::widgets::{
@@ -335,6 +335,22 @@ pub fn render_batch_rename_sheet(
     )
 }
 
+pub(crate) fn collect_batch_rename_source_names(pane: &PaneState) -> Vec<String> {
+    let mut names: Vec<String> = pane
+        .selected_paths
+        .iter()
+        .filter_map(|p| p.file_name().map(ToOwned::to_owned))
+        .collect();
+    if names.is_empty() {
+        names = pane
+            .visible_nodes()
+            .into_iter()
+            .map(|n| n.name.clone())
+            .collect();
+    }
+    names
+}
+
 impl RootWindowView {
     pub fn prepare_batch_rename_from_selection(&mut self) {
         let pane = self
@@ -343,18 +359,7 @@ impl RootWindowView {
             .dual_pane
             .active_tab()
             .focused_pane();
-        let mut names: Vec<String> = pane
-            .selected_paths
-            .iter()
-            .filter_map(|p| p.file_name().map(ToOwned::to_owned))
-            .collect();
-        if names.is_empty() {
-            names = pane
-                .visible_nodes()
-                .into_iter()
-                .map(|n| n.name.clone())
-                .collect();
-        }
+        let names = collect_batch_rename_source_names(pane);
         self.state.batch_rename.source_names = names;
         self.state.batch_rename.recompute_preview();
     }
@@ -394,6 +399,50 @@ impl RootWindowView {
                     this.state.batch_rename.regex_error = Some(e.to_string());
                 }
             },
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+    use rusmit_vfs::{NodeKind, VfsNode, VfsPath};
+
+    #[test]
+    fn collect_batch_rename_source_names_selection_vs_visible_fallback() {
+        let mut pane = PaneState::default();
+        pane.set_nodes(vec![
+            VfsNode::new(
+                ".hidden",
+                VfsPath::parse("/.hidden").expect("h"),
+                NodeKind::File,
+                1,
+            ),
+            VfsNode::new(
+                "alpha.txt",
+                VfsPath::parse("/alpha.txt").expect("a"),
+                NodeKind::File,
+                2,
+            ),
+            VfsNode::new(
+                "beta.txt",
+                VfsPath::parse("/beta.txt").expect("b"),
+                NodeKind::File,
+                3,
+            ),
+        ]);
+        assert_eq!(
+            collect_batch_rename_source_names(&pane),
+            vec!["alpha.txt".to_string(), "beta.txt".to_string()]
+        );
+
+        pane.show_hidden = true;
+        assert_eq!(collect_batch_rename_source_names(&pane).len(), 3);
+
+        pane.selected_paths = vec![VfsPath::root(), VfsPath::parse("/beta.txt").expect("b")];
+        assert_eq!(
+            collect_batch_rename_source_names(&pane),
+            vec!["beta.txt".to_string()]
         );
     }
 }

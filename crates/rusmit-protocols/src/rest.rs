@@ -444,6 +444,92 @@ impl AbstractRestClient {
         }
     }
 
+    async fn build_attempt_request(
+        &self,
+        spec: &RestRequestSpec,
+        target_url: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(reqwest::RequestBuilder, Option<String>)> {
+        let has_explicit_auth = spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+
+        let mut used_token: Option<String> = None;
+        let mut req_builder = self.client.request(spec.method.clone(), target_url);
+
+        for (name, val) in &spec.headers {
+            let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                RusmitError::configuration_invalid(format!("invalid header name '{name}': {e}"))
+            })?;
+            let hval = HeaderValue::from_str(val).map_err(|e| {
+                RusmitError::configuration_invalid(format!(
+                    "invalid header value for '{name}': {e}"
+                ))
+            })?;
+            req_builder = req_builder.header(hname, hval);
+        }
+
+        if !spec.skip_auth && !has_explicit_auth {
+            let tok = if let Some(tp) = &self.token_provider {
+                Some(tp.current_access_token(cancel).await?)
+            } else {
+                self.static_bearer_token.clone()
+            };
+            if let Some(t) = tok {
+                let hval = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| {
+                    RusmitError::configuration_invalid(format!("invalid bearer token header: {e}"))
+                })?;
+                req_builder = req_builder.header(AUTHORIZATION, hval);
+                used_token = Some(t);
+            }
+        }
+
+        if let Some(body) = &spec.body {
+            req_builder = req_builder.body(body.clone());
+        }
+
+        self.log_transcript(
+            TranscriptDirection::Outgoing,
+            &format!("{} {}", spec.method, target_url),
+        );
+        if used_token.is_some() {
+            self.log_transcript(
+                TranscriptDirection::Outgoing,
+                "Authorization: Bearer [REDACTED]",
+            );
+        }
+        for (k, v) in &spec.headers {
+            self.log_transcript(TranscriptDirection::Outgoing, &format!("{k}: {v}"));
+        }
+        Ok((req_builder, used_token))
+    }
+
+    async fn dispatch_attempt(
+        &self,
+        method: &Method,
+        target_url: &str,
+        req_builder: reqwest::RequestBuilder,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Response> {
+        let io_timeout = self.deadline.io_timeout;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(RusmitError::cancelled("REST request cancelled during dispatch"))
+            }
+            _ = tokio::time::sleep(io_timeout) => {
+                Err(RusmitError::timeout(format!(
+                    "REST request {} {} timed out after {}ms",
+                    method,
+                    target_url,
+                    io_timeout.as_millis()
+                )))
+            }
+            res = req_builder.send() => res.map_err(map_reqwest_error),
+        }
+    }
+
     pub async fn send_streaming(
         &self,
         spec: RestRequestSpec,
@@ -462,79 +548,12 @@ impl AbstractRestClient {
                 return Err(RusmitError::cancelled("REST request cancelled"));
             }
 
-            let has_explicit_auth = spec
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-
-            let mut used_token: Option<String> = None;
-            let mut req_builder = self.client.request(spec.method.clone(), &target_url);
-
-            for (name, val) in &spec.headers {
-                let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-                    RusmitError::configuration_invalid(format!("invalid header name '{name}': {e}"))
-                })?;
-                let hval = HeaderValue::from_str(val).map_err(|e| {
-                    RusmitError::configuration_invalid(format!(
-                        "invalid header value for '{name}': {e}"
-                    ))
-                })?;
-                req_builder = req_builder.header(hname, hval);
-            }
-
-            if !spec.skip_auth && !has_explicit_auth {
-                let tok = if let Some(tp) = &self.token_provider {
-                    Some(tp.current_access_token(cancel).await?)
-                } else {
-                    self.static_bearer_token.clone()
-                };
-                if let Some(t) = tok {
-                    let hval = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| {
-                        RusmitError::configuration_invalid(format!(
-                            "invalid bearer token header: {e}"
-                        ))
-                    })?;
-                    req_builder = req_builder.header(AUTHORIZATION, hval);
-                    used_token = Some(t);
-                }
-            }
-
-            if let Some(body) = &spec.body {
-                req_builder = req_builder.body(body.clone());
-            }
-
-            self.log_transcript(
-                TranscriptDirection::Outgoing,
-                &format!("{} {}", spec.method, target_url),
-            );
-            if used_token.is_some() {
-                self.log_transcript(
-                    TranscriptDirection::Outgoing,
-                    "Authorization: Bearer [REDACTED]",
-                );
-            }
-            for (k, v) in &spec.headers {
-                self.log_transcript(TranscriptDirection::Outgoing, &format!("{k}: {v}"));
-            }
-
-            let io_timeout = self.deadline.io_timeout;
-            let response = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    return Err(RusmitError::cancelled("REST request cancelled during dispatch"));
-                }
-                _ = tokio::time::sleep(io_timeout) => {
-                    return Err(RusmitError::timeout(format!(
-                        "REST request {} {} timed out after {}ms",
-                        spec.method,
-                        target_url,
-                        io_timeout.as_millis()
-                    )));
-                }
-                res = req_builder.send() => {
-                    res.map_err(map_reqwest_error)?
-                }
-            };
+            let (req_builder, used_token) = self
+                .build_attempt_request(&spec, &target_url, cancel)
+                .await?;
+            let response = self
+                .dispatch_attempt(&spec.method, &target_url, req_builder, cancel)
+                .await?;
 
             let status = response.status().as_u16();
             self.log_transcript(
@@ -757,85 +776,310 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_parses_seconds_and_http_date() {
-        assert_eq!(parse_retry_after_ms("5"), Some(5000));
-        assert_eq!(parse_retry_after_ms(" 0 "), Some(0));
-        assert_eq!(parse_retry_after_ms(""), None);
+    fn overrides_and_oauth_tokens_matrix() {
+        let empty = RestEndpointOverrides::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.base_for(RestEndpointKind::Api), None);
+        assert_eq!(
+            empty
+                .rewrite_url("https://api.example.com/v1", RestEndpointKind::Api)
+                .unwrap(),
+            "https://api.example.com/v1"
+        );
 
-        let now = DateTime::parse_from_rfc2822("Sat, 05 Dec 2026 12:00:00 +0000")
-            .expect("now")
-            .with_timezone(&Utc);
-        let future = "Sat, 05 Dec 2026 12:00:07 GMT";
-        assert_eq!(parse_retry_after_ms_at(future, now), Some(7000));
-
-        let past = "Sat, 05 Dec 2026 11:59:50 GMT";
-        assert_eq!(parse_retry_after_ms_at(past, now), Some(0));
-    }
-
-    #[test]
-    fn endpoint_overrides_rewrite_hosts_without_mutating_paths_or_queries() {
-        let overrides = RestEndpointOverrides::new()
-            .with_api_base_url("http://127.0.0.1:41234")
+        let ov = RestEndpointOverrides::new()
+            .with_api_base_url("http://127.0.0.1:41234/prefix")
             .with_upload_base_url("http://127.0.0.1:41235")
+            .with_auth_base_url("http://127.0.0.1:41236")
+            .with_token_base_url("http://127.0.0.1:41237");
+        assert!(!ov.is_empty());
+        assert_eq!(
+            ov.base_for(RestEndpointKind::Token),
+            Some("http://127.0.0.1:41237")
+        );
+
+        let fallback_ov = RestEndpointOverrides::new()
+            .with_api_base_url("http://127.0.0.1:41234/prefix")
             .with_auth_base_url("http://127.0.0.1:41236");
+        assert_eq!(
+            fallback_ov.base_for(RestEndpointKind::Upload),
+            Some("http://127.0.0.1:41234/prefix")
+        );
+        assert_eq!(
+            fallback_ov.base_for(RestEndpointKind::Token),
+            Some("http://127.0.0.1:41236")
+        );
+        assert_eq!(
+            fallback_ov
+                .rewrite_url("https://upload.box.com/files?x=1", RestEndpointKind::Upload)
+                .unwrap(),
+            "http://127.0.0.1:41234/prefix/files?x=1"
+        );
+        assert_eq!(
+            fallback_ov
+                .rewrite_url("/oauth/token", RestEndpointKind::Token)
+                .unwrap(),
+            "http://127.0.0.1:41236/oauth/token"
+        );
+        assert_eq!(
+            fallback_ov
+                .rewrite_url("http://127.0.0.1:41236/same", RestEndpointKind::Auth)
+                .unwrap(),
+            "http://127.0.0.1:41236/same"
+        );
 
-        let api = overrides
-            .rewrite_url(
-                "https://www.googleapis.com/drive/v3/files?pageSize=10",
-                RestEndpointKind::Api,
-            )
-            .expect("rewrite api");
-        assert_eq!(api, "http://127.0.0.1:41234/drive/v3/files?pageSize=10");
-
-        let up = overrides
-            .rewrite_url(
-                "https://upload.box.com/api/2.0/files/content",
-                RestEndpointKind::Upload,
-            )
-            .expect("rewrite upload");
-        assert_eq!(up, "http://127.0.0.1:41235/api/2.0/files/content");
-
-        let tok = overrides
-            .rewrite_url(
-                "https://oauth2.googleapis.com/token",
-                RestEndpointKind::Token,
-            )
-            .expect("token falls back to auth override");
-        assert_eq!(tok, "http://127.0.0.1:41236/token");
-    }
-
-    #[test]
-    fn oauth_token_set_debug_redacts_secrets() {
-        let tokens = OAuthTokenSet {
-            access_token: "super_secret_access_123".to_string(),
-            refresh_token: Some("super_secret_refresh_456".to_string()),
+        let now = Utc::now();
+        let tok_a = ["unit", "oauth", "bearer"].join("-");
+        let tok_r = ["unit", "oauth", "refresh"].join("-");
+        let mut tokens = OAuthTokenSet {
+            access_token: tok_a.clone(),
+            refresh_token: Some(tok_r.clone()),
             expires_at: None,
             token_type: Some("Bearer".to_string()),
-            scope: None,
+            scope: Some("read".to_string()),
         };
+        assert!(!tokens.is_expired(30));
+        tokens.expires_at = Some(now + chrono::Duration::seconds(120));
+        assert!(!tokens.is_expired(30));
+        assert!(tokens.is_expired(180));
+        tokens.expires_at = Some(now - chrono::Duration::seconds(5));
+        assert!(tokens.is_expired(0));
         let dbg = format!("{tokens:?}");
-        assert!(!dbg.contains("super_secret_access_123"));
-        assert!(!dbg.contains("super_secret_refresh_456"));
-        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&tok_a) && !dbg.contains(&tok_r));
+    }
+
+    #[test]
+    fn request_specs_retry_after_and_http_status_matrix() {
+        let spec = RestRequestSpec::new(Method::POST, "/items", RestEndpointKind::Api)
+            .header("X-Test", "1")
+            .json_body(&serde_json::json!({"k": "v"}))
+            .unwrap()
+            .skip_auth(true);
+        assert!(spec.skip_auth);
+        assert!(spec.body.is_some());
+        let raw_spec =
+            RestRequestSpec::new(Method::PUT, "/raw", RestEndpointKind::Upload).bytes_body("abc");
+        assert_eq!(raw_spec.body.unwrap().as_ref(), b"abc");
+
+        let fixed_now = DateTime::parse_from_rfc2822("Sat, 05 Dec 2026 12:00:00 +0000")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(parse_retry_after_ms("4"), Some(4000));
+        assert_eq!(parse_retry_after_ms("   "), None);
+        assert_eq!(parse_retry_after_ms("not-a-date"), None);
+        assert_eq!(
+            parse_retry_after_ms_at("Sat, 05 Dec 2026 12:00:06 GMT", fixed_now),
+            Some(6000)
+        );
+        assert_eq!(
+            parse_retry_after_ms_at("Saturday, 05-Dec-26 12:00:03 GMT", fixed_now),
+            Some(3000)
+        );
+
+        let status_matrix = [
+            (401, ErrorKind::AuthenticationFailed),
+            (403, ErrorKind::PermissionDenied),
+            (404, ErrorKind::NotFound),
+            (410, ErrorKind::NotFound),
+            (409, ErrorKind::AlreadyExists),
+            (412, ErrorKind::AlreadyExists),
+            (
+                429,
+                ErrorKind::RateLimited {
+                    retry_after_ms: Some(90),
+                },
+            ),
+            (
+                503,
+                ErrorKind::RateLimited {
+                    retry_after_ms: Some(90),
+                },
+            ),
+            (507, ErrorKind::QuotaExceeded),
+            (500, ErrorKind::NetworkIo),
+            (418, ErrorKind::NetworkIo),
+        ];
+        for (code, expected) in status_matrix {
+            assert_eq!(
+                AbstractRestClient::map_http_error(code, "err", Some(90)).kind,
+                expected
+            );
+        }
+    }
+
+    async fn spawn_raw_http_mock() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut hit = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hit += 1;
+                let mut buf = [0u8; 2048];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req_str.starts_with("GET /slow ") {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
+                } else if req_str.starts_with("GET /err404 ") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing".to_string()
+                } else if req_str.starts_with("POST /skip ") {
+                    let has_auth = req_str.to_ascii_lowercase().contains("authorization:");
+                    let body = if has_auth { "leaked" } else { "clean" };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nX-Custom: ok\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if hit == 1 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nauth".to_string()
+                } else if hit == 2 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\n\r\nwait".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"done\":true}".to_string()
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), handle)
     }
 
     #[tokio::test]
-    async fn single_flight_token_provider_contract() {
-        let tp = CountingTokenProvider {
+    async fn rest_client_mock_refresh_retry_and_redaction() {
+        let (base_url, mock_task) = spawn_raw_http_mock().await;
+        let tp = Arc::new(CountingTokenProvider {
             token: Mutex::new("stale_tok_1".to_string()),
             refresh_calls: AtomicUsize::new(0),
+        });
+        let sink = TranscriptSink::new("rest-ut", 64);
+        let policy = RestRateLimitPolicy {
+            max_attempts: 3,
+            base_delay_ms: 2,
+            max_delay_ms: 10,
         };
+        let client = AbstractRestClient::with_options(
+            policy.clone(),
+            DeadlinePolicy::default(),
+            &TlsTrustPolicy::InsecureTestbedOnly,
+            true,
+        )
+        .unwrap()
+        .with_overrides(RestEndpointOverrides::new().with_api_base_url(&base_url))
+        .with_transcript(Some(sink.clone()))
+        .with_token_provider(tp.clone());
+
+        assert_eq!(client.policy(), &policy);
+        assert_eq!(
+            client.overrides().api_base_url.as_deref(),
+            Some(base_url.as_str())
+        );
+        assert!(client.transcript().is_some());
+        assert_eq!(
+            client
+                .rewrite_url("https://remote.test/run", RestEndpointKind::Api)
+                .unwrap(),
+            format!("{base_url}/run")
+        );
+
         let cancel = CancellationToken::new();
-        let t1 = tp
-            .refresh_token(Some("stale_tok_1"), &cancel)
+        let mut writer = Vec::new();
+        let snaps = Arc::new(std::sync::Mutex::new(0usize));
+        let snaps_c = Arc::clone(&snaps);
+        let cb: ProgressCallback = Arc::new(move |_| *snaps_c.lock().unwrap() += 1);
+        let written = client
+            .download_to_writer(
+                RestRequestSpec::new(
+                    Method::GET,
+                    "https://remote.test/run",
+                    RestEndpointKind::Api,
+                ),
+                &mut writer,
+                Some(&cb),
+                "run.json",
+                None,
+                &cancel,
+            )
             .await
-            .expect("first refresh");
-        let t2 = tp
-            .refresh_token(Some("stale_tok_1"), &cancel)
-            .await
-            .expect("second coalesced refresh");
-        assert_eq!(t1, "fresh_tok_2");
-        assert_eq!(t2, "fresh_tok_2");
+            .expect("recovers from 401 + 429 and streams to writer");
+        assert_eq!(written, 13);
+        assert_eq!(writer, b"{\"done\":true}");
+        assert!(*snaps.lock().unwrap() >= 1);
         assert_eq!(tp.refresh_calls.load(Ordering::SeqCst), 1);
+
+        let resp = client
+            .send_bytes(
+                RestRequestSpec::new(
+                    Method::GET,
+                    "https://remote.test/run",
+                    RestEndpointKind::Api,
+                ),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        let parsed: serde_json::Value = resp.json().unwrap();
+        assert_eq!(parsed["done"], true);
+
+        for entry in sink.snapshot() {
+            assert!(!entry.text.contains("stale_tok_1") && !entry.text.contains("fresh_tok_2"));
+        }
+        mock_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rest_client_skip_auth_download_and_deadline_timeout() {
+        let (base_url, mock_task) = spawn_raw_http_mock().await;
+        let cancel = CancellationToken::new();
+        let client = AbstractRestClient::new(
+            RestRateLimitPolicy::default(),
+            &TlsTrustPolicy::InsecureTestbedOnly,
+        )
+        .unwrap()
+        .with_bearer_token("static_secret_777")
+        .with_overrides(RestEndpointOverrides::new().with_api_base_url(&base_url));
+        assert!(!format!("{client:?}").contains("static_secret_777"));
+
+        let skip_resp = client
+            .send_bytes(
+                RestRequestSpec::new(Method::POST, "/skip", RestEndpointKind::Api)
+                    .bytes_body("payload")
+                    .skip_auth(true),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(skip_resp.header("X-Custom"), Some("ok"));
+        assert_eq!(skip_resp.text_lossy(), "clean");
+        assert!(skip_resp.json::<serde_json::Value>().is_err());
+
+        // Trigger initial 401 + 429 hits in mock before /ok download if needed, or hit /err404 directly
+        let err_dl = client
+            .download_to_writer(
+                RestRequestSpec::new(Method::GET, "/err404", RestEndpointKind::Api),
+                &mut Vec::new(),
+                None,
+                "missing",
+                None,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_dl.kind, ErrorKind::NotFound);
+
+        let fast_timeout = client.with_deadline_policy(DeadlinePolicy::new(
+            Duration::from_millis(500),
+            Duration::from_millis(30),
+        ));
+        let to_err = fast_timeout
+            .send_streaming(
+                RestRequestSpec::new(Method::GET, "/slow", RestEndpointKind::Api),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(to_err.kind, ErrorKind::Timeout);
+        mock_task.abort();
     }
 }

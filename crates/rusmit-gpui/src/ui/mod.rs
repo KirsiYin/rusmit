@@ -108,11 +108,6 @@ actions!(
     ]
 );
 
-pub fn placeholder_smoke() -> &'static str {
-    let _ = std::mem::size_of::<gpui::FocusHandle>();
-    "Rusmit native UI ready"
-}
-
 pub fn register_keybindings(cx: &mut App) {
     widgets::register_widget_keybindings(cx);
 
@@ -4083,11 +4078,6 @@ pub fn dispatch_menu_command(state: &mut AppState, cmd: MenuCommand) -> bool {
         | MenuCommand::TransferWithoutRules
         | MenuCommand::CancelActiveTransfer => false,
     }
-}
-
-/// Ensures helper stays accessible for M3/tests without dead-code warnings.
-pub fn new_cancel_token() -> CancellationToken {
-    CancellationToken::new()
 }
 
 #[cfg(test)]

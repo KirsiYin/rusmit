@@ -354,6 +354,76 @@ impl SftpConnection {
         dst.shutdown().await.map_err(RusmitError::from)?;
         Ok(())
     }
+    fn resolve_connect_username(
+        &self,
+        creds: &ConnectionCredentials,
+        ssh_config: &SshConfig,
+    ) -> String {
+        if !creds.username.trim().is_empty() {
+            return creds.username.clone();
+        }
+        if let Some(alias) = self
+            .options
+            .ssh_config_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ssh_config
+                .resolve_for_host(alias)
+                .user
+                .unwrap_or_else(|| creds.username.clone());
+        }
+        creds.username.clone()
+    }
+
+    async fn initialize_sftp_session(
+        &self,
+        ssh_session: &mut RusshSession,
+        creds: &ConnectionCredentials,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(SftpSession, VfsPath)> {
+        let stream = match ssh_session.open_sftp_stream(cancel).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ssh_session.close().await;
+                return Err(e);
+            }
+        };
+
+        let sftp = match run_with_cancel_and_timeout(
+            cancel,
+            self.options.deadline_policy.connect_timeout,
+            async {
+                SftpSession::new(stream)
+                    .await
+                    .map_err(|e| map_sftp_error(e, "sftp_init"))
+            },
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ssh_session.close().await;
+                return Err(e);
+            }
+        };
+
+        let timeout_secs = self.options.deadline_policy.io_timeout.as_secs().max(1);
+        sftp.set_timeout(timeout_secs);
+
+        let pwd_str = if let Some(ref init_path) = creds.initial_path {
+            sftp.canonicalize(init_path.as_str())
+                .await
+                .unwrap_or_else(|_| init_path.as_str().to_string())
+        } else {
+            sftp.canonicalize(".")
+                .await
+                .unwrap_or_else(|_| "/".to_string())
+        };
+        let cwd = VfsPath::parse(&pwd_str).unwrap_or_else(|_| VfsPath::root());
+        Ok((sftp, cwd))
+    }
 }
 
 #[async_trait]
@@ -391,22 +461,7 @@ impl RemoteConnection for SftpConnection {
             creds.port
         };
         let ssh_config = self.build_effective_ssh_config()?;
-        let effective_username = if !creds.username.trim().is_empty() {
-            creds.username.clone()
-        } else if let Some(alias) = self
-            .options
-            .ssh_config_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            ssh_config
-                .resolve_for_host(alias)
-                .user
-                .unwrap_or_else(|| creds.username.clone())
-        } else {
-            creds.username.clone()
-        };
+        let effective_username = self.resolve_connect_username(creds, &ssh_config);
         let endpoint = Self::ssh_endpoint(&creds.host, port, &effective_username)?;
         let verifier = self.build_effective_verifier(creds, &ssh_config);
         let auth = self.build_effective_auth(creds, &ssh_config)?;
@@ -431,47 +486,9 @@ impl RemoteConnection for SftpConnection {
         let mut ssh_session = connector
             .connect_russh(&endpoint, &ssh_config, &verifier, &auth, cancel)
             .await?;
-
-        let stream = match ssh_session.open_sftp_stream(cancel).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ssh_session.close().await;
-                return Err(e);
-            }
-        };
-
-        let sftp = match run_with_cancel_and_timeout(
-            cancel,
-            self.options.deadline_policy.connect_timeout,
-            async {
-                SftpSession::new(stream)
-                    .await
-                    .map_err(|e| map_sftp_error(e, "sftp_init"))
-            },
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ssh_session.close().await;
-                return Err(e);
-            }
-        };
-
-        let timeout_secs = self.options.deadline_policy.io_timeout.as_secs().max(1);
-        sftp.set_timeout(timeout_secs);
-
-        let pwd_str = if let Some(ref init_path) = creds.initial_path {
-            match sftp.canonicalize(init_path.as_str()).await {
-                Ok(c) => c,
-                Err(_) => init_path.as_str().to_string(),
-            }
-        } else {
-            sftp.canonicalize(".")
-                .await
-                .unwrap_or_else(|_| "/".to_string())
-        };
-        let cwd = VfsPath::parse(&pwd_str).unwrap_or_else(|_| VfsPath::root());
+        let (sftp, cwd) = self
+            .initialize_sftp_session(&mut ssh_session, creds, cancel)
+            .await?;
 
         self.log_transcript(
             TranscriptDirection::Incoming,
@@ -1198,24 +1215,158 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_sftp_status_codes_to_error_kind() {
+    fn sftp_status_codes_errors_and_shell_helpers_matrix() {
+        let matrix = [
+            (RusshStatusCode::Ok, SftpStatusCode::Ok, ErrorKind::Internal),
+            (
+                RusshStatusCode::Eof,
+                SftpStatusCode::Eof,
+                ErrorKind::Internal,
+            ),
+            (
+                RusshStatusCode::NoSuchFile,
+                SftpStatusCode::NoSuchFile,
+                ErrorKind::NotFound,
+            ),
+            (
+                RusshStatusCode::PermissionDenied,
+                SftpStatusCode::PermissionDenied,
+                ErrorKind::PermissionDenied,
+            ),
+            (
+                RusshStatusCode::Failure,
+                SftpStatusCode::Failure,
+                ErrorKind::NetworkIo,
+            ),
+            (
+                RusshStatusCode::BadMessage,
+                SftpStatusCode::BadMessage,
+                ErrorKind::MalformedResponse,
+            ),
+            (
+                RusshStatusCode::NoConnection,
+                SftpStatusCode::NoConnection,
+                ErrorKind::NetworkIo,
+            ),
+            (
+                RusshStatusCode::ConnectionLost,
+                SftpStatusCode::ConnectionLost,
+                ErrorKind::NetworkIo,
+            ),
+            (
+                RusshStatusCode::OpUnsupported,
+                SftpStatusCode::OpUnsupported,
+                ErrorKind::UnsupportedOperation,
+            ),
+        ];
+        assert_eq!(matrix.len(), 9);
+        for (raw, mapped, expected_kind) in matrix {
+            let code = SftpStatusCode::from(raw);
+            assert_eq!(code, mapped);
+            assert_eq!(map_sftp_status_to_error_kind(code), expected_kind);
+            let err = SftpConnection::stat_and_mkdir_error(code, "ctx");
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(
+                err.protocol_code.as_deref(),
+                Some(format!("SFTP_{mapped:?}").as_str())
+            );
+        }
+
+        assert_eq!(SftpConnection::default_mkdir_mode(), 0o755);
+        assert_eq!(posix_shell_quote("/a b/o'clock"), "'/a b/o'\\''clock'");
         assert_eq!(
-            map_sftp_status_to_error_kind(SftpStatusCode::NoSuchFile),
-            ErrorKind::NotFound
+            expand_tilde_path(Path::new("/var/key")),
+            PathBuf::from("/var/key")
+        );
+        assert!(
+            !expand_tilde_path(Path::new("~/id_test"))
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(!expand_tilde_path(Path::new("~")).as_os_str().is_empty());
+
+        assert_eq!(
+            map_sftp_error(SftpClientError::Timeout, "op").kind,
+            ErrorKind::Timeout
         );
         assert_eq!(
-            map_sftp_status_to_error_kind(SftpStatusCode::PermissionDenied),
-            ErrorKind::PermissionDenied
+            map_sftp_error(SftpClientError::IO("x".into()), "op").kind,
+            ErrorKind::NetworkIo
         );
         assert_eq!(
-            map_sftp_status_to_error_kind(SftpStatusCode::OpUnsupported),
-            ErrorKind::UnsupportedOperation
+            map_sftp_error(SftpClientError::Limited("x".into()), "op").kind,
+            ErrorKind::NetworkIo
+        );
+        assert_eq!(
+            map_sftp_error(SftpClientError::UnexpectedPacket, "op").kind,
+            ErrorKind::MalformedResponse
+        );
+        assert_eq!(
+            map_sftp_error(SftpClientError::UnexpectedBehavior("x".into()), "op").kind,
+            ErrorKind::NetworkIo
         );
     }
 
-    #[test]
-    fn sftp_mkdir_mode_defaults_0755() {
-        assert_eq!(SftpConnection::default_mkdir_mode(), 0o755);
+    #[tokio::test]
+    async fn sftp_builders_endpoints_and_disconnected_guards() {
+        let ep = SftpConnection::ssh_endpoint("sftp.example.test", 2222, "alice").unwrap();
+        assert_eq!(ep.port, 2222);
+        assert_eq!(
+            SftpConnection::ssh_endpoint("", 22, "alice")
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let sink = TranscriptSink::new("sftp-ut", 16);
+        let mut conn = SftpConnection::default()
+            .with_options(ConnectionOptions {
+                use_ssh_agent: Some(false),
+                pinned_fingerprint: Some("aa11bb22".to_string()),
+                ..ConnectionOptions::default()
+            })
+            .with_ssh_config(SshConfig::default())
+            .with_host_key_verifier(HostKeyVerifier::new(false))
+            .with_auth_pipeline(SshAuthPipeline::default().with_password("mock-pw"))
+            .with_transcript(sink);
+
+        assert_eq!(conn.protocol(), ProtocolKind::Sftp);
+        assert!(conn.transcript().is_some());
+        assert!(conn.as_streaming().is_some());
+        assert!(format!("{conn:?}").contains("SftpConnection"));
+
+        let cancel = CancellationToken::new();
+        let wrong_proto = ConnectionCredentials {
+            protocol: ProtocolKind::Ftp,
+            host: "127.0.0.1".to_string(),
+            port: 21,
+            username: "u".to_string(),
+            password_or_token: None,
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::default(),
+        };
+        assert_eq!(
+            conn.connect(&wrong_proto, &cancel).await.unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            conn.pwd(&cancel).await.unwrap_err().kind,
+            ErrorKind::NetworkIo
+        );
+        assert_eq!(
+            conn.keep_alive(&cancel).await.unwrap_err().kind,
+            ErrorKind::NetworkIo
+        );
+        assert_eq!(
+            conn.public_url(
+                "https://dl.example.test",
+                &VfsPath::parse("/a b.txt").unwrap()
+            )
+            .await
+            .unwrap(),
+            "https://dl.example.test/a%20b.txt"
+        );
+        conn.disconnect().await.unwrap();
     }
 
     #[test]

@@ -272,6 +272,19 @@ impl OAuth2PkceFlow {
         Ok((local_addr, listener))
     }
 
+    async fn write_loopback_html_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        body: &str,
+    ) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
     pub async fn await_loopback_callback(
         listener: TcpListener,
         expected_state: &str,
@@ -282,9 +295,7 @@ impl OAuth2PkceFlow {
         }
         let (mut stream, _) = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                return Err(RusmitError::cancelled("OAuth2 callback listener cancelled"));
-            }
+            _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback listener cancelled")),
             accept_res = listener.accept() => {
                 accept_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback accept error: {e}")))?
             }
@@ -293,26 +304,26 @@ impl OAuth2PkceFlow {
         let mut buf = vec![0u8; 8192];
         let n = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                return Err(RusmitError::cancelled("OAuth2 callback read cancelled"));
-            }
+            _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback read cancelled")),
             read_res = stream.read(&mut buf) => {
                 read_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback read error: {e}")))?
             }
         };
 
         let request_text = String::from_utf8_lossy(&buf[..n]);
-        let request_line = request_text.lines().next().unwrap_or("");
-        let target = request_line.split_whitespace().nth(1).unwrap_or("");
+        let target = request_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
         let parsed = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|e| {
             RusmitError::malformed_response(format!("malformed OAuth2 callback URL: {e}"))
         })?;
 
-        let mut code: Option<String> = None;
-        let mut state: Option<String> = None;
-        let mut error: Option<String> = None;
-        let mut error_desc: Option<String> = None;
-
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        let mut error_desc = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
                 "code" => code = Some(v.into_owned()),
@@ -324,54 +335,44 @@ impl OAuth2PkceFlow {
         }
 
         if let Some(err_code) = error {
-            let body = "<html><body><h1>Authorization Denied</h1></body></html>";
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            Self::write_loopback_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "<html><body><h1>Authorization Denied</h1></body></html>",
+            )
+            .await;
             return Err(RusmitError::auth_failed(format!(
                 "OAuth2 authorization error '{err_code}': {}",
                 error_desc.unwrap_or_default()
             )));
         }
-
         if state.as_deref() != Some(expected_state) {
-            let body = "<html><body><h1>Invalid OAuth2 State</h1></body></html>";
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            Self::write_loopback_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "<html><body><h1>Invalid OAuth2 State</h1></body></html>",
+            )
+            .await;
             return Err(RusmitError::auth_failed("OAuth2 callback state mismatch"));
         }
-
         let Some(auth_code) = code.filter(|c| !c.is_empty()) else {
-            let body = "<html><body><h1>Missing Authorization Code</h1></body></html>";
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            Self::write_loopback_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "<html><body><h1>Missing Authorization Code</h1></body></html>",
+            )
+            .await;
             return Err(RusmitError::malformed_response(
                 "OAuth2 callback missing 'code' parameter",
             ));
         };
 
-        let body = "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>";
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(resp.as_bytes()).await;
-        let _ = stream.shutdown().await;
+        Self::write_loopback_html_response(
+            &mut stream,
+            "200 OK",
+            "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>",
+        )
+        .await;
         Ok(auth_code)
     }
 
@@ -834,6 +835,23 @@ async fn read_chunk_exact_or_eof(
     Ok(out)
 }
 
+fn emit_completed_upload_progress(
+    progress: Option<&ProgressCallback>,
+    remote_path: &VfsPath,
+    uploaded: u64,
+) {
+    if let Some(cb) = progress {
+        cb(rusmit_core::ProgressSnapshot {
+            bytes_transferred: uploaded,
+            total_bytes: Some(uploaded),
+            items_completed: 1,
+            total_items: Some(1),
+            bytes_per_second: 0,
+            current_item: Some(remote_path.as_str().to_string()),
+        });
+    }
+}
+
 // ============================================================================
 // 1. Google Drive (Drive API v3)
 // ============================================================================
@@ -1174,6 +1192,64 @@ impl GoogleDriveConnection {
         Ok(all)
     }
 
+    async fn resolve_shared_drive_entry(
+        &self,
+        path: &VfsPath,
+        segments: &[&str],
+        cancel: &CancellationToken,
+    ) -> RusmitResult<DriveCacheEntry> {
+        if segments.len() == 1 {
+            return Ok(DriveCacheEntry {
+                id: "__shared_drives__".to_string(),
+                is_folder: true,
+                drive_id: None,
+            });
+        }
+        let drives = self.list_shared_drives(cancel).await?;
+        let drive_name = segments[1];
+        let matched = drives
+            .into_iter()
+            .find(|d| d.name == drive_name)
+            .ok_or_else(|| {
+                RusmitError::not_found(format!("Google Shared Drive '{drive_name}' not found"))
+            })?;
+        let drive_path = VfsPath::parse(&format!("/{SHARED_DRIVES_ROOT_NAME}/{drive_name}"))?;
+        let mut current = DriveCacheEntry {
+            id: matched.id.clone(),
+            is_folder: true,
+            drive_id: Some(matched.id),
+        };
+        self.path_cache
+            .write()
+            .await
+            .insert(drive_path.clone(), current.clone());
+        let mut cur_path = drive_path;
+        for seg in &segments[2..] {
+            if !current.is_folder {
+                return Err(RusmitError::not_found(format!(
+                    "parent component in '{path}' is not a folder"
+                )));
+            }
+            let children = self
+                .query_children(&current.id, current.drive_id.as_deref(), Some(seg), cancel)
+                .await?;
+            let first = children.into_iter().next().ok_or_else(|| {
+                RusmitError::not_found(format!("Google Drive path '{path}' not found"))
+            })?;
+            cur_path = cur_path.join(seg)?;
+            current = DriveCacheEntry {
+                id: first.id,
+                is_folder: first.mime_type.as_deref() == Some(GDRIVE_FOLDER_MIME),
+                drive_id: current.drive_id.clone(),
+            };
+            self.path_cache
+                .write()
+                .await
+                .insert(cur_path.clone(), current.clone());
+        }
+        Ok(current)
+    }
+
     async fn resolve_entry(
         &self,
         path: &VfsPath,
@@ -1187,64 +1263,15 @@ impl GoogleDriveConnection {
             });
         }
 
-        let cached = self.path_cache.read().await.get(path).cloned();
-        if let Some(cached) = cached {
+        if let Some(cached) = self.path_cache.read().await.get(path).cloned() {
             return Ok(cached);
         }
 
         let segments = path.segments();
         if segments.first() == Some(&SHARED_DRIVES_ROOT_NAME) {
-            if segments.len() == 1 {
-                return Ok(DriveCacheEntry {
-                    id: "__shared_drives__".to_string(),
-                    is_folder: true,
-                    drive_id: None,
-                });
-            }
-            let drives = self.list_shared_drives(cancel).await?;
-            let drive_name = segments[1];
-            let matched = drives
-                .into_iter()
-                .find(|d| d.name == drive_name)
-                .ok_or_else(|| {
-                    RusmitError::not_found(format!("Google Shared Drive '{drive_name}' not found"))
-                })?;
-            let drive_path = VfsPath::parse(&format!("/{SHARED_DRIVES_ROOT_NAME}/{drive_name}"))?;
-            let mut current = DriveCacheEntry {
-                id: matched.id.clone(),
-                is_folder: true,
-                drive_id: Some(matched.id),
-            };
-            self.path_cache
-                .write()
-                .await
-                .insert(drive_path.clone(), current.clone());
-            let mut cur_path = drive_path;
-            for seg in &segments[2..] {
-                if !current.is_folder {
-                    return Err(RusmitError::not_found(format!(
-                        "parent component in '{}' is not a folder",
-                        path
-                    )));
-                }
-                let children = self
-                    .query_children(&current.id, current.drive_id.as_deref(), Some(seg), cancel)
-                    .await?;
-                let first = children.into_iter().next().ok_or_else(|| {
-                    RusmitError::not_found(format!("Google Drive path '{path}' not found"))
-                })?;
-                cur_path = cur_path.join(seg)?;
-                current = DriveCacheEntry {
-                    id: first.id,
-                    is_folder: first.mime_type.as_deref() == Some(GDRIVE_FOLDER_MIME),
-                    drive_id: current.drive_id.clone(),
-                };
-                self.path_cache
-                    .write()
-                    .await
-                    .insert(cur_path.clone(), current.clone());
-            }
-            return Ok(current);
+            return self
+                .resolve_shared_drive_entry(path, &segments, cancel)
+                .await;
         }
 
         let mut cur_path = VfsPath::root();
@@ -1256,16 +1283,14 @@ impl GoogleDriveConnection {
 
         for seg in segments {
             let next_path = cur_path.join(seg)?;
-            let hit = self.path_cache.read().await.get(&next_path).cloned();
-            if let Some(hit) = hit {
+            if let Some(hit) = self.path_cache.read().await.get(&next_path).cloned() {
                 cur_path = next_path;
                 current = hit;
                 continue;
             }
             if !current.is_folder {
                 return Err(RusmitError::not_found(format!(
-                    "Google Drive parent '{}' is not a folder",
-                    cur_path
+                    "Google Drive parent '{cur_path}' is not a folder"
                 )));
             }
             let children = self
@@ -1930,70 +1955,32 @@ impl StreamingRemoteConnection for GoogleDriveConnection {
         let parent = self.resolve_entry(&parent_path, cancel).await?;
         let existing = self.resolve_entry(&req.remote_path, cancel).await.ok();
 
-        if let Some(total) = req.total_size {
-            if total <= self.resumable_threshold as u64 {
-                let data = read_all_async(source, cancel).await?;
-                let uploaded = self.upload(req, &data, cancel).await?;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: uploaded,
-                        total_bytes: Some(uploaded),
-                        items_completed: 1,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
-                return Ok(uploaded);
-            }
+        if req
+            .total_size
+            .is_some_and(|total| total <= self.resumable_threshold as u64)
+        {
+            let data = read_all_async(source, cancel).await?;
+            let uploaded = self.upload(req, &data, cancel).await?;
+            emit_completed_upload_progress(progress, &req.remote_path, uploaded);
+            return Ok(uploaded);
         }
 
-        let first = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
-        if first.len() <= self.resumable_threshold && req.total_size.is_none() {
+        let mut initial = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
+        if initial.len() <= self.resumable_threshold && req.total_size.is_none() {
             let next = read_chunk_exact_or_eof(source, 1, cancel).await?;
             if next.is_empty() {
-                let uploaded = self.upload(req, &first, cancel).await?;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: uploaded,
-                        total_bytes: Some(uploaded),
-                        items_completed: 1,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
+                let uploaded = self.upload(req, &initial, cancel).await?;
+                emit_completed_upload_progress(progress, &req.remote_path, uploaded);
                 return Ok(uploaded);
             }
-            let mut combined = first;
-            combined.extend_from_slice(&next);
-            let session_url = self
-                .start_resumable_upload(
-                    &parent.id,
-                    existing.as_ref().map(|e| e.id.as_str()),
-                    name,
-                    req.total_size,
-                    cancel,
-                )
-                .await?;
+            initial.extend_from_slice(&next);
             let rest_of_chunk = read_chunk_exact_or_eof(
                 source,
-                self.chunk_size.saturating_sub(combined.len()),
+                self.chunk_size.saturating_sub(initial.len()),
                 cancel,
             )
             .await?;
-            combined.extend_from_slice(&rest_of_chunk);
-            return self
-                .drive_resumable_loop(
-                    &session_url,
-                    combined,
-                    source,
-                    req,
-                    parent.drive_id,
-                    progress,
-                    cancel,
-                )
-                .await;
+            initial.extend_from_slice(&rest_of_chunk);
         }
 
         let session_url = self
@@ -2006,11 +1993,10 @@ impl StreamingRemoteConnection for GoogleDriveConnection {
             )
             .await?;
         self.drive_resumable_loop(
-            &session_url,
-            first,
+            (&session_url, parent.drive_id),
+            initial,
             source,
             req,
-            parent.drive_id,
             progress,
             cancel,
         )
@@ -2055,17 +2041,39 @@ impl StreamingRemoteConnection for GoogleDriveConnection {
 }
 
 impl GoogleDriveConnection {
-    #[allow(clippy::too_many_arguments)]
+    async fn finish_empty_resumable_upload(
+        &self,
+        client: &AbstractRestClient,
+        session_url: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let spec = RestRequestSpec::new(Method::PUT, session_url, RestEndpointKind::Upload)
+            .header("Content-Range", "bytes */0")
+            .skip_auth(true);
+        let resp = match client.send_bytes(spec, cancel).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.abort_resumable_upload(session_url).await;
+                return Err(e);
+            }
+        };
+        if !(200..300).contains(&resp.status) {
+            self.abort_resumable_upload(session_url).await;
+            return Err(Self::map_drive_error(&resp));
+        }
+        Ok(0)
+    }
+
     async fn drive_resumable_loop(
         &self,
-        session_url: &str,
+        session: (&str, Option<String>),
         initial_chunk: Vec<u8>,
         source: &mut (dyn AsyncRead + Send + Unpin),
         req: &TransferRequest,
-        drive_id: Option<String>,
         progress: Option<&ProgressCallback>,
         cancel: &CancellationToken,
     ) -> RusmitResult<u64> {
+        let (session_url, drive_id) = session;
         let client = self.require_client()?;
         let mut offset = 0u64;
         let mut current = initial_chunk;
@@ -2079,38 +2087,22 @@ impl GoogleDriveConnection {
                 }
             };
             let is_last = next.is_empty();
-
             if current.is_empty() && is_last {
-                let spec = RestRequestSpec::new(Method::PUT, session_url, RestEndpointKind::Upload)
-                    .header("Content-Range", "bytes */0")
-                    .skip_auth(true);
-                let resp = match client.send_bytes(spec, cancel).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.abort_resumable_upload(session_url).await;
-                        return Err(e);
-                    }
-                };
-                if !(200..300).contains(&resp.status) {
-                    self.abort_resumable_upload(session_url).await;
-                    return Err(Self::map_drive_error(&resp));
-                }
-                return Ok(0);
+                return self
+                    .finish_empty_resumable_upload(client, session_url, cancel)
+                    .await;
             }
 
             let start = offset;
             let end = offset + current.len() as u64 - 1;
             let total_str = if is_last {
                 (end + 1).to_string()
-            } else if let Some(t) = req.total_size {
-                t.to_string()
             } else {
-                "*".to_string()
+                req.total_size
+                    .map_or_else(|| "*".to_string(), |t| t.to_string())
             };
-            let content_range = format!("bytes {start}-{end}/{total_str}");
-
             let spec = RestRequestSpec::new(Method::PUT, session_url, RestEndpointKind::Upload)
-                .header("Content-Range", content_range)
+                .header("Content-Range", format!("bytes {start}-{end}/{total_str}"))
                 .header("Content-Type", "application/octet-stream")
                 .skip_auth(true)
                 .bytes_body(Bytes::from(current));
@@ -2122,14 +2114,12 @@ impl GoogleDriveConnection {
                     return Err(e);
                 }
             };
-
             offset = end + 1;
-
             if let Some(cb) = progress {
                 cb(rusmit_core::ProgressSnapshot {
                     bytes_transferred: offset,
-                    total_bytes: req.total_size.or(if is_last { Some(offset) } else { None }),
-                    items_completed: if is_last { 1 } else { 0 },
+                    total_bytes: req.total_size.or_else(|| is_last.then_some(offset)),
+                    items_completed: u64::from(is_last),
                     total_items: Some(1),
                     bytes_per_second: 0,
                     current_item: Some(req.remote_path.as_str().to_string()),
@@ -2156,7 +2146,6 @@ impl GoogleDriveConnection {
                 self.abort_resumable_upload(session_url).await;
                 return Err(Self::map_drive_error(&resp));
             }
-
             current = next;
         }
     }
@@ -2297,6 +2286,107 @@ impl DropboxConnection {
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = chunk_size.max(1);
         self
+    }
+
+    async fn send_dropbox_session_chunk(
+        &self,
+        endpoint: &str,
+        api_arg_json: serde_json::Value,
+        payload: Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<RestResponseData> {
+        let client = self.require_client()?;
+        let arg_hdr = escape_ascii_json_header(&api_arg_json.to_string());
+        let spec = RestRequestSpec::new(
+            Method::POST,
+            format!("{DROPBOX_CONTENT_BASE}/2/files/upload_session/{endpoint}"),
+            RestEndpointKind::Upload,
+        )
+        .header("Content-Type", "application/octet-stream")
+        .header("Dropbox-API-Arg", arg_hdr)
+        .bytes_body(Bytes::from(payload));
+        let resp = client.send_bytes(spec, cancel).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(Self::map_dropbox_error(&resp));
+        }
+        Ok(resp)
+    }
+
+    async fn run_dropbox_upload_session(
+        &self,
+        initial: (Vec<u8>, Vec<u8>),
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let (first, mut current) = initial;
+        let mut offset = first.len() as u64;
+        let start_resp = self
+            .send_dropbox_session_chunk(
+                "start",
+                serde_json::json!({ "close": false }),
+                first,
+                cancel,
+            )
+            .await?;
+        let session: DropboxSessionStartWire = start_resp.json()?;
+
+        if let Some(cb) = progress {
+            cb(rusmit_core::ProgressSnapshot {
+                bytes_transferred: offset,
+                total_bytes: req.total_size,
+                items_completed: 0,
+                total_items: Some(1),
+                bytes_per_second: 0,
+                current_item: Some(req.remote_path.as_str().to_string()),
+            });
+        }
+
+        loop {
+            let next = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
+            let chunk_len = current.len() as u64;
+            let is_last = next.is_empty();
+            let (endpoint, arg) = if is_last {
+                (
+                    "finish",
+                    serde_json::json!({
+                        "cursor": { "session_id": session.session_id, "offset": offset },
+                        "commit": {
+                            "path": Self::dbx_path(&req.remote_path),
+                            "mode": "overwrite",
+                            "autorename": false,
+                            "mute": false
+                        }
+                    }),
+                )
+            } else {
+                (
+                    "append_v2",
+                    serde_json::json!({
+                        "cursor": { "session_id": session.session_id, "offset": offset },
+                        "close": false
+                    }),
+                )
+            };
+            self.send_dropbox_session_chunk(endpoint, arg, current, cancel)
+                .await?;
+            offset += chunk_len;
+            if let Some(cb) = progress {
+                cb(rusmit_core::ProgressSnapshot {
+                    bytes_transferred: offset,
+                    total_bytes: req.total_size.or_else(|| is_last.then_some(offset)),
+                    items_completed: u64::from(is_last),
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+            if is_last {
+                return Ok(offset);
+            }
+            current = next;
+        }
     }
 
     fn require_client(&self) -> RusmitResult<&AbstractRestClient> {
@@ -2828,150 +2918,20 @@ impl StreamingRemoteConnection for DropboxConnection {
         cancel: &CancellationToken,
     ) -> RusmitResult<u64> {
         req.validate()?;
-        let client = self.require_client()?;
+        let _ = self.require_client()?;
         let first = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
-        if first.len() < self.chunk_size {
+        let second = if first.len() < self.chunk_size {
+            Vec::new()
+        } else {
+            read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?
+        };
+        if first.len() < self.chunk_size || second.is_empty() {
             let uploaded = self.upload(req, &first, cancel).await?;
-            if let Some(cb) = progress {
-                cb(rusmit_core::ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
+            emit_completed_upload_progress(progress, &req.remote_path, uploaded);
             return Ok(uploaded);
         }
-
-        let second = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
-        if second.is_empty() {
-            let uploaded = self.upload(req, &first, cancel).await?;
-            if let Some(cb) = progress {
-                cb(rusmit_core::ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-            return Ok(uploaded);
-        }
-
-        let start_arg =
-            escape_ascii_json_header(&serde_json::json!({ "close": false }).to_string());
-        let first_len = first.len() as u64;
-        let start_spec = RestRequestSpec::new(
-            Method::POST,
-            format!("{DROPBOX_CONTENT_BASE}/2/files/upload_session/start"),
-            RestEndpointKind::Upload,
-        )
-        .header("Content-Type", "application/octet-stream")
-        .header("Dropbox-API-Arg", start_arg)
-        .bytes_body(Bytes::from(first));
-
-        let start_resp = client.send_bytes(start_spec, cancel).await?;
-        if !(200..300).contains(&start_resp.status) {
-            return Err(Self::map_dropbox_error(&start_resp));
-        }
-        let session: DropboxSessionStartWire = start_resp.json()?;
-        let mut offset = first_len;
-
-        if let Some(cb) = progress {
-            cb(rusmit_core::ProgressSnapshot {
-                bytes_transferred: offset,
-                total_bytes: req.total_size,
-                items_completed: 0,
-                total_items: Some(1),
-                bytes_per_second: 0,
-                current_item: Some(req.remote_path.as_str().to_string()),
-            });
-        }
-
-        let mut current = second;
-        loop {
-            let next = read_chunk_exact_or_eof(source, self.chunk_size, cancel).await?;
-            let chunk_len = current.len() as u64;
-            if next.is_empty() {
-                let finish_arg = escape_ascii_json_header(
-                    &serde_json::json!({
-                        "cursor": {
-                            "session_id": session.session_id,
-                            "offset": offset
-                        },
-                        "commit": {
-                            "path": Self::dbx_path(&req.remote_path),
-                            "mode": "overwrite",
-                            "autorename": false,
-                            "mute": false
-                        }
-                    })
-                    .to_string(),
-                );
-                let finish_spec = RestRequestSpec::new(
-                    Method::POST,
-                    format!("{DROPBOX_CONTENT_BASE}/2/files/upload_session/finish"),
-                    RestEndpointKind::Upload,
-                )
-                .header("Content-Type", "application/octet-stream")
-                .header("Dropbox-API-Arg", finish_arg)
-                .bytes_body(Bytes::from(current));
-                let finish_resp = client.send_bytes(finish_spec, cancel).await?;
-                if !(200..300).contains(&finish_resp.status) {
-                    return Err(Self::map_dropbox_error(&finish_resp));
-                }
-                offset += chunk_len;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: offset,
-                        total_bytes: req.total_size.or(Some(offset)),
-                        items_completed: 1,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
-                return Ok(offset);
-            } else {
-                let append_arg = escape_ascii_json_header(
-                    &serde_json::json!({
-                        "cursor": {
-                            "session_id": session.session_id,
-                            "offset": offset
-                        },
-                        "close": false
-                    })
-                    .to_string(),
-                );
-                let append_spec = RestRequestSpec::new(
-                    Method::POST,
-                    format!("{DROPBOX_CONTENT_BASE}/2/files/upload_session/append_v2"),
-                    RestEndpointKind::Upload,
-                )
-                .header("Content-Type", "application/octet-stream")
-                .header("Dropbox-API-Arg", append_arg)
-                .bytes_body(Bytes::from(current));
-                let append_resp = client.send_bytes(append_spec, cancel).await?;
-                if !(200..300).contains(&append_resp.status) {
-                    return Err(Self::map_dropbox_error(&append_resp));
-                }
-                offset += chunk_len;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: offset,
-                        total_bytes: req.total_size,
-                        items_completed: 0,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
-                current = next;
-            }
-        }
+        self.run_dropbox_upload_session((first, second), req, source, progress, cancel)
+            .await
     }
 
     async fn stat_filesystem(
@@ -3860,40 +3820,15 @@ impl StreamingRemoteConnection for BoxConnection {
         cancel: &CancellationToken,
     ) -> RusmitResult<u64> {
         req.validate()?;
-        let total_size = match req.total_size {
-            Some(sz) => sz,
-            None => {
-                let data = read_all_async(source, cancel).await?;
-                let uploaded = self.upload(req, &data, cancel).await?;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: uploaded,
-                        total_bytes: Some(uploaded),
-                        items_completed: 1,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
-                return Ok(uploaded);
-            }
-        };
-
-        if total_size <= self.chunk_threshold as u64 {
+        let Some(total_size) = req
+            .total_size
+            .filter(|&sz| sz > self.chunk_threshold as u64)
+        else {
             let data = read_all_async(source, cancel).await?;
             let uploaded = self.upload(req, &data, cancel).await?;
-            if let Some(cb) = progress {
-                cb(rusmit_core::ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
+            emit_completed_upload_progress(progress, &req.remote_path, uploaded);
             return Ok(uploaded);
-        }
+        };
 
         let name = req
             .remote_path
@@ -3904,14 +3839,15 @@ impl StreamingRemoteConnection for BoxConnection {
         let existing = self.resolve_entry(&req.remote_path, cancel).await.ok();
         let client = self.require_client()?;
 
-        let start_url = if let Some(ref ex) = existing {
-            format!(
-                "{BOX_UPLOAD_BASE}/files/{}/upload_sessions",
-                percent_encode_segment(&ex.id)
-            )
-        } else {
-            format!("{BOX_UPLOAD_BASE}/files/upload_sessions")
-        };
+        let start_url = existing.as_ref().map_or_else(
+            || format!("{BOX_UPLOAD_BASE}/files/upload_sessions"),
+            |ex| {
+                format!(
+                    "{BOX_UPLOAD_BASE}/files/{}/upload_sessions",
+                    percent_encode_segment(&ex.id)
+                )
+            },
+        );
         let start_spec = RestRequestSpec::new(Method::POST, start_url, RestEndpointKind::Upload)
             .json_body(&serde_json::json!({
                 "folder_id": parent.id,
@@ -3930,6 +3866,27 @@ impl StreamingRemoteConnection for BoxConnection {
             ));
         }
         let session: BoxUploadSessionWire = start_resp.json()?;
+        let (parts, full_digest, offset) = self
+            .upload_box_session_parts(&session, total_size, req, source, progress, cancel)
+            .await?;
+        self.commit_box_upload_session(&session.id, parts, full_digest, req, cancel)
+            .await?;
+        emit_completed_upload_progress(progress, &req.remote_path, offset);
+        Ok(offset)
+    }
+}
+
+impl BoxConnection {
+    async fn upload_box_session_parts(
+        &self,
+        session: &BoxUploadSessionWire,
+        total_size: u64,
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(Vec<serde_json::Value>, String, u64)> {
+        let client = self.require_client()?;
         let part_size = session.part_size.max(1) as usize;
         let mut full_hasher = Sha1::new();
         let mut parts: Vec<serde_json::Value> = Vec::new();
@@ -3949,11 +3906,10 @@ impl StreamingRemoteConnection for BoxConnection {
             full_hasher.update(&chunk);
             let start = offset;
             let end = offset + chunk.len() as u64 - 1;
-            let digest_hdr = Self::sha1_digest_header(&chunk);
             let part_url = format!("{BOX_UPLOAD_BASE}/files/upload_sessions/{}", session.id);
             let part_spec = RestRequestSpec::new(Method::PUT, part_url, RestEndpointKind::Upload)
                 .header("Content-Type", "application/octet-stream")
-                .header("Digest", digest_hdr)
+                .header("Digest", Self::sha1_digest_header(&chunk))
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
                 .bytes_body(Bytes::from(chunk));
 
@@ -3995,24 +3951,32 @@ impl StreamingRemoteConnection for BoxConnection {
                 });
             }
         }
-
         let full_digest = format!("sha={}", B64_STANDARD.encode(full_hasher.finalize()));
-        let commit_url = format!(
-            "{BOX_UPLOAD_BASE}/files/upload_sessions/{}/commit",
-            session.id
-        );
+        Ok((parts, full_digest, offset))
+    }
+
+    async fn commit_box_upload_session(
+        &self,
+        session_id: &str,
+        parts: Vec<serde_json::Value>,
+        full_digest: String,
+        req: &TransferRequest,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let client = self.require_client()?;
+        let commit_url = format!("{BOX_UPLOAD_BASE}/files/upload_sessions/{session_id}/commit");
         let commit_spec = RestRequestSpec::new(Method::POST, commit_url, RestEndpointKind::Upload)
             .header("Digest", full_digest)
             .json_body(&serde_json::json!({ "parts": parts }))?;
         let commit_resp = match client.send_bytes(commit_spec, cancel).await {
             Ok(r) => r,
             Err(e) => {
-                self.abort_upload_session(&session.id).await;
+                self.abort_upload_session(session_id).await;
                 return Err(e);
             }
         };
         if !(200..300).contains(&commit_resp.status) {
-            self.abort_upload_session(&session.id).await;
+            self.abort_upload_session(session_id).await;
             let retry = commit_resp
                 .header("retry-after")
                 .and_then(parse_retry_after_ms);
@@ -4033,17 +3997,7 @@ impl StreamingRemoteConnection for BoxConnection {
                 );
             }
         }
-        if let Some(cb) = progress {
-            cb(rusmit_core::ProgressSnapshot {
-                bytes_transferred: offset,
-                total_bytes: Some(total_size),
-                items_completed: 1,
-                total_items: Some(1),
-                bytes_per_second: 0,
-                current_item: Some(req.remote_path.as_str().to_string()),
-            });
-        }
-        Ok(offset)
+        Ok(())
     }
 }
 
@@ -4866,40 +4820,15 @@ impl StreamingRemoteConnection for OneDriveConnection {
         cancel: &CancellationToken,
     ) -> RusmitResult<u64> {
         req.validate()?;
-        let total_size = match req.total_size {
-            Some(sz) => sz,
-            None => {
-                let data = read_all_async(source, cancel).await?;
-                let uploaded = self.upload(req, &data, cancel).await?;
-                if let Some(cb) = progress {
-                    cb(rusmit_core::ProgressSnapshot {
-                        bytes_transferred: uploaded,
-                        total_bytes: Some(uploaded),
-                        items_completed: 1,
-                        total_items: Some(1),
-                        bytes_per_second: 0,
-                        current_item: Some(req.remote_path.as_str().to_string()),
-                    });
-                }
-                return Ok(uploaded);
-            }
-        };
-
-        if total_size <= self.chunk_threshold as u64 {
+        let Some(total_size) = req
+            .total_size
+            .filter(|&sz| sz > self.chunk_threshold as u64)
+        else {
             let data = read_all_async(source, cancel).await?;
             let uploaded = self.upload(req, &data, cancel).await?;
-            if let Some(cb) = progress {
-                cb(rusmit_core::ProgressSnapshot {
-                    bytes_transferred: uploaded,
-                    total_bytes: Some(uploaded),
-                    items_completed: 1,
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
+            emit_completed_upload_progress(progress, &req.remote_path, uploaded);
             return Ok(uploaded);
-        }
+        };
 
         let name = req
             .remote_path
@@ -4929,59 +4858,15 @@ impl StreamingRemoteConnection for OneDriveConnection {
             ));
         }
         let session: GraphUploadSessionWire = session_resp.json()?;
-        let mut offset = 0u64;
-
-        while offset < total_size {
-            let chunk = match read_chunk_exact_or_eof(source, self.chunk_size, cancel).await {
-                Ok(c) => c,
-                Err(e) => {
-                    self.abort_upload_session(&session.upload_url).await;
-                    return Err(e);
-                }
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            let start = offset;
-            let end = offset + chunk.len() as u64 - 1;
-            let put_spec =
-                RestRequestSpec::new(Method::PUT, &session.upload_url, RestEndpointKind::Upload)
-                    .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
-                    .header("Content-Type", "application/octet-stream")
-                    .skip_auth(true)
-                    .bytes_body(Bytes::from(chunk));
-
-            let put_resp = match client.send_bytes(put_spec, cancel).await {
-                Ok(r) => r,
-                Err(e) => {
-                    self.abort_upload_session(&session.upload_url).await;
-                    return Err(e);
-                }
-            };
-            if !(200..300).contains(&put_resp.status) {
-                self.abort_upload_session(&session.upload_url).await;
-                let retry = put_resp
-                    .header("retry-after")
-                    .and_then(parse_retry_after_ms);
-                return Err(AbstractRestClient::map_http_error(
-                    put_resp.status,
-                    &put_resp.text_lossy(),
-                    retry,
-                ));
-            }
-            offset = end + 1;
-            if let Some(cb) = progress {
-                cb(rusmit_core::ProgressSnapshot {
-                    bytes_transferred: offset,
-                    total_bytes: Some(total_size),
-                    items_completed: if offset >= total_size { 1 } else { 0 },
-                    total_items: Some(1),
-                    bytes_per_second: 0,
-                    current_item: Some(req.remote_path.as_str().to_string()),
-                });
-            }
-        }
-        Ok(offset)
+        self.upload_onedrive_session_chunks(
+            &session.upload_url,
+            total_size,
+            req,
+            source,
+            progress,
+            cancel,
+        )
+        .await
     }
 
     async fn stat_filesystem(
@@ -5020,116 +4905,359 @@ impl StreamingRemoteConnection for OneDriveConnection {
     }
 }
 
+impl OneDriveConnection {
+    async fn upload_onedrive_session_chunks(
+        &self,
+        upload_url: &str,
+        total_size: u64,
+        req: &TransferRequest,
+        source: &mut (dyn AsyncRead + Send + Unpin),
+        progress: Option<&ProgressCallback>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<u64> {
+        let client = self.require_client()?;
+        let mut offset = 0u64;
+        while offset < total_size {
+            let chunk = match read_chunk_exact_or_eof(source, self.chunk_size, cancel).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.abort_upload_session(upload_url).await;
+                    return Err(e);
+                }
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            let start = offset;
+            let end = offset + chunk.len() as u64 - 1;
+            let put_spec = RestRequestSpec::new(Method::PUT, upload_url, RestEndpointKind::Upload)
+                .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
+                .header("Content-Type", "application/octet-stream")
+                .skip_auth(true)
+                .bytes_body(Bytes::from(chunk));
+
+            let put_resp = match client.send_bytes(put_spec, cancel).await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.abort_upload_session(upload_url).await;
+                    return Err(e);
+                }
+            };
+            if !(200..300).contains(&put_resp.status) {
+                self.abort_upload_session(upload_url).await;
+                let retry = put_resp
+                    .header("retry-after")
+                    .and_then(parse_retry_after_ms);
+                return Err(AbstractRestClient::map_http_error(
+                    put_resp.status,
+                    &put_resp.text_lossy(),
+                    retry,
+                ));
+            }
+            offset = end + 1;
+            if let Some(cb) = progress {
+                cb(rusmit_core::ProgressSnapshot {
+                    bytes_transferred: offset,
+                    total_bytes: Some(total_size),
+                    items_completed: u64::from(offset >= total_size),
+                    total_items: Some(1),
+                    bytes_per_second: 0,
+                    current_item: Some(req.remote_path.as_str().to_string()),
+                });
+            }
+        }
+        Ok(offset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusmit_core::InMemoryKeychainStore;
 
     #[test]
-    fn gdrive_pkce_config_valid() {
-        assert!(
-            GoogleDriveConnection::default_pkce_config()
-                .validate()
-                .is_ok()
+    fn pkce_configs_challenge_redaction_and_driver_builders_matrix() {
+        for cfg in [
+            GoogleDriveConnection::default_pkce_config(),
+            DropboxConnection::default_pkce_config(),
+            BoxConnection::default_pkce_config(),
+            OneDriveConnection::personal_pkce_config(),
+            OneDriveConnection::business_pkce_config(),
+        ] {
+            assert!(cfg.validate().is_ok());
+        }
+
+        let mut no_pkce = GoogleDriveConnection::default_pkce_config();
+        no_pkce.use_pkce = false;
+        assert_eq!(
+            no_pkce.validate().unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
         );
-    }
-
-    #[test]
-    fn dropbox_pkce_config_valid() {
-        assert!(DropboxConnection::default_pkce_config().validate().is_ok());
-    }
-
-    #[test]
-    fn box_pkce_config_valid() {
-        assert!(BoxConnection::default_pkce_config().validate().is_ok());
-    }
-
-    #[test]
-    fn onedrive_and_business_pkce_valid() {
-        assert!(
-            OneDriveConnection::personal_pkce_config()
-                .validate()
-                .is_ok()
+        let mut http_cfg = DropboxConnection::default_pkce_config();
+        http_cfg.auth_endpoint = "http://127.0.0.1:9999/auth".to_string();
+        assert_eq!(
+            OAuth2PkceFlow::new(http_cfg, "cid").unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
         );
-        assert!(
-            OneDriveConnection::business_pkce_config()
-                .validate()
-                .is_ok()
+        assert_eq!(
+            OAuth2PkceFlow::new(BoxConnection::default_pkce_config(), "   ")
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
         );
-    }
 
-    #[test]
-    fn pkce_challenge_s256_computes_rfc7636_sha256() {
         let pkce = PkceChallenge::generate();
         assert_eq!(pkce.code_challenge_method, "S256");
         assert!(pkce.code_verifier.len() >= 43);
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.code_verifier.as_bytes()));
-        assert_eq!(pkce.code_challenge, expected);
-        let dbg = format!("{pkce:?}");
-        assert!(!dbg.contains(&pkce.code_verifier));
-        assert!(dbg.contains("[REDACTED]"));
-    }
+        assert_eq!(
+            pkce.code_challenge,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(pkce.code_verifier.as_bytes()))
+        );
+        assert!(format!("{pkce:?}").contains("[REDACTED]"));
+        assert!(!format!("{pkce:?}").contains(&pkce.code_verifier));
 
-    #[test]
-    fn pkce_flow_preserves_https_validation_with_overrides() {
-        let mut bad = GoogleDriveConnection::default_pkce_config();
-        bad.auth_endpoint = "http://127.0.0.1:9999/auth".to_string();
-        let err = OAuth2PkceFlow::new(bad, "client-1").expect_err("non-https must still fail");
-        assert_eq!(err.kind, ErrorKind::ConfigurationInvalid);
-
+        let ov = RestEndpointOverrides::new()
+            .with_auth_base_url("http://127.0.0.1:18080")
+            .with_token_base_url("http://127.0.0.1:18081")
+            .with_api_base_url("http://127.0.0.1:18082");
+        let custom_rest = AbstractRestClient::new(
+            RestRateLimitPolicy::default(),
+            &TlsTrustPolicy::InsecureTestbedOnly,
+        )
+        .unwrap()
+        .with_overrides(ov.clone());
         let flow = OAuth2PkceFlow::new(GoogleDriveConnection::default_pkce_config(), "client-1")
-            .expect("valid prod config")
-            .with_overrides(
-                RestEndpointOverrides::new().with_auth_base_url("http://127.0.0.1:18080"),
-            );
-        let session = flow
-            .start_authorization("http://127.0.0.1:18081/callback")
-            .expect("auth url built");
+            .unwrap()
+            .with_client_secret("top-secret-client")
+            .with_rest_client(custom_rest);
+        assert_eq!(flow.config().provider, "google_drive");
+        assert_eq!(flow.overrides(), &ov);
+        assert!(format!("{flow:?}").contains("[REDACTED]"));
+        let sess = flow
+            .start_authorization("http://127.0.0.1:18089/callback")
+            .expect("auth session");
         assert!(
-            session
-                .authorization_url
-                .starts_with("http://127.0.0.1:18080/o/oauth2/v2/auth?")
+            sess.authorization_url
+                .starts_with("http://127.0.0.1:18080/")
         );
-        assert!(
-            session
-                .authorization_url
-                .contains("code_challenge_method=S256")
-        );
+        assert!(sess.authorization_url.contains("access_type=offline"));
+        assert!(format!("{sess:?}").contains("[REDACTED]"));
+
+        let dl = DeadlinePolicy::new(Duration::from_secs(4), Duration::from_secs(9));
+        let gdrive = GoogleDriveConnection::default()
+            .with_overrides(ov.clone())
+            .with_rate_limit_policy(RestRateLimitPolicy::default())
+            .with_deadline_policy(dl.clone())
+            .with_transcript(TranscriptSink::new("gd-ut", 8))
+            .with_resumable_threshold(1024)
+            .with_chunk_size(256 * 1024);
+        assert_eq!(gdrive.protocol(), ProtocolKind::GoogleDrive);
+
+        let dbx = DropboxConnection::default()
+            .with_overrides(ov.clone())
+            .with_rate_limit_policy(RestRateLimitPolicy::default())
+            .with_deadline_policy(dl.clone())
+            .with_transcript(TranscriptSink::new("dbx-ut", 8))
+            .with_chunk_size(512 * 1024);
+        assert_eq!(dbx.protocol(), ProtocolKind::Dropbox);
+
+        let bx = BoxConnection::default()
+            .with_overrides(ov)
+            .with_rate_limit_policy(RestRateLimitPolicy::default())
+            .with_deadline_policy(dl)
+            .with_transcript(TranscriptSink::new("bx-ut", 8))
+            .with_chunk_threshold(1024);
+        assert_eq!(bx.protocol(), ProtocolKind::Box);
     }
 
     #[test]
-    fn onedrive_business_drive_prefix_formats() {
-        let personal = OneDriveConnection::personal();
+    fn onedrive_site_drive_prefixes_and_encoding_helpers() {
+        let dl = DeadlinePolicy::new(Duration::from_secs(3), Duration::from_secs(7));
+        let personal = OneDriveConnection::default()
+            .with_deadline_policy(dl.clone())
+            .with_chunk_threshold(2048)
+            .with_chunk_size(4096)
+            .with_poll_interval(Duration::from_millis(25));
+        assert_eq!(personal.protocol(), ProtocolKind::OneDrive);
         assert_eq!(personal.drive_prefix(), "/me/drive");
 
-        let biz = OneDriveConnection::business("contoso.sharepoint.com,abc,def");
+        let biz_root =
+            OneDriveConnection::new(ProtocolKind::OneDriveForBusiness).with_deadline_policy(dl);
+        assert_eq!(biz_root.drive_prefix(), "/sites/root/drive");
+
+        let biz_site = OneDriveConnection::business("contoso.sharepoint.com,abc,def");
         assert_eq!(
-            biz.drive_prefix(),
+            biz_site.drive_prefix(),
             "/sites/contoso.sharepoint.com%2Cabc%2Cdef/drive"
         );
+
+        let explicit_drive = biz_site.with_drive_id("b!drive-99");
+        assert_eq!(explicit_drive.drive_prefix(), "/drives/b%21drive-99");
+
+        let sub = VfsPath::parse("/Team Docs/Q4 Report.xlsx").unwrap();
+        assert!(
+            explicit_drive
+                .item_url(&sub)
+                .ends_with("/drives/b%21drive-99/root:/Team%20Docs/Q4%20Report.xlsx")
+        );
+        assert!(
+            explicit_drive
+                .item_action_url(&VfsPath::root(), "children")
+                .ends_with("/drives/b%21drive-99/root/children")
+        );
+
+        let escaped = escape_ascii_json_header("a\u{00e9}\u{1F680}");
+        assert_eq!(escaped, "a\\u00e9\\ud83d\\ude80");
+        assert_eq!(percent_encode_path(&VfsPath::root()), "");
     }
 
     #[tokio::test]
-    async fn pkce_keychain_roundtrip() {
+    async fn pkce_with_rest_client_set_tokens_and_refresh_access_token_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"access_token":"exchanged-tok","refresh_token":"ref-initial","expires_in":3600,"token_type":"Bearer"}"#,
+                r#"{"access_token":"refreshed-tok-2","expires_in":3600,"token_type":"Bearer"}"#,
+            ] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.expect("read");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let rest = AbstractRestClient::new(
+            RestRateLimitPolicy::default(),
+            &TlsTrustPolicy::InsecureTestbedOnly,
+        )
+        .unwrap()
+        .with_overrides(RestEndpointOverrides::new().with_token_base_url(&base));
+
         let kc = Arc::new(InMemoryKeychainStore::new());
         let flow = OAuth2PkceFlow::new(DropboxConnection::default_pkce_config(), "cid")
-            .expect("flow")
+            .unwrap()
+            .with_client_secret("csec")
+            .with_rest_client(rest)
             .with_keychain(kc, "rusmit.test", "acct");
-        let tokens = OAuthTokenSet {
-            access_token: "acc_123".to_string(),
-            refresh_token: Some("ref_456".to_string()),
-            expires_at: None,
+        let cancel = CancellationToken::new();
+
+        let exchanged = flow
+            .exchange_code("code-1", "verifier-1", "http://127.0.0.1/cb", &cancel)
+            .await
+            .expect("exchange");
+        assert_eq!(exchanged.access_token, "exchanged-tok");
+        assert_eq!(exchanged.refresh_token.as_deref(), Some("ref-initial"));
+
+        let provider = PkceOAuthTokenProvider::new(flow.clone(), None);
+        let expired = OAuthTokenSet {
+            access_token: "stale-tok".to_string(),
+            refresh_token: Some("ref-seed".to_string()),
+            expires_at: Some(Utc::now() - chrono::Duration::seconds(120)),
             token_type: Some("Bearer".to_string()),
             scope: None,
         };
-        flow.save_tokens(&tokens).await.expect("save");
-        let loaded = flow
-            .load_cached_tokens()
+        provider.set_tokens(expired).await.expect("set_tokens");
+        assert_eq!(
+            flow.load_cached_tokens()
+                .await
+                .unwrap()
+                .unwrap()
+                .access_token,
+            "stale-tok"
+        );
+
+        let refreshed_tok = provider
+            .current_access_token(&cancel)
             .await
-            .expect("load")
-            .expect("some");
-        assert_eq!(loaded, tokens);
-        assert!(flow.clear_cached_tokens().await.expect("clear"));
-        assert!(flow.load_cached_tokens().await.expect("empty").is_none());
+            .expect("auto refresh");
+        assert_eq!(refreshed_tok, "refreshed-tok-2");
+        let cached = flow.load_cached_tokens().await.unwrap().unwrap();
+        assert_eq!(cached.access_token, "refreshed-tok-2");
+        assert_eq!(cached.refresh_token.as_deref(), Some("ref-seed"));
+        assert!(flow.clear_cached_tokens().await.unwrap());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_and_resolve_rest_client_matrix() {
+        let cancel = CancellationToken::new();
+        for (query, expected_ok, expected_err) in [
+            ("code=ac-77&state=st-ok", Some("ac-77"), None),
+            (
+                "error=access_denied&error_description=nope",
+                None,
+                Some(ErrorKind::AuthenticationFailed),
+            ),
+            (
+                "code=ac-77&state=wrong",
+                None,
+                Some(ErrorKind::AuthenticationFailed),
+            ),
+            ("state=st-ok", None, Some(ErrorKind::MalformedResponse)),
+        ] {
+            let (addr, listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
+                .await
+                .expect("bind");
+            let client_fut = async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let req = format!("GET /cb?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                let _ = stream.read_to_end(&mut out).await;
+            };
+            let (_, res) = tokio::join!(
+                client_fut,
+                OAuth2PkceFlow::await_loopback_callback(listener, "st-ok", &cancel)
+            );
+            if let Some(code) = expected_ok {
+                assert_eq!(res.expect("callback ok"), code);
+            } else {
+                assert_eq!(res.unwrap_err().kind, expected_err.unwrap());
+            }
+        }
+
+        let mut creds = ConnectionCredentials {
+            protocol: ProtocolKind::GoogleDrive,
+            host: "127.0.0.1".to_string(),
+            port: 18999,
+            username: "u".to_string(),
+            password_or_token: None,
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        assert_eq!(
+            resolve_rest_client(
+                &creds,
+                &RestEndpointOverrides::default(),
+                &RestRateLimitPolicy::default(),
+                &DeadlinePolicy::default(),
+                None,
+                None,
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::AuthenticationFailed
+        );
+
+        creds.password_or_token = Some(r#"{"access_token":"json-tok"}"#.to_string());
+        let resolved = resolve_rest_client(
+            &creds,
+            &RestEndpointOverrides::default(),
+            &RestRateLimitPolicy::default(),
+            &DeadlinePolicy::default(),
+            None,
+            None,
+        )
+        .expect("json token resolved");
+        assert_eq!(
+            resolved.overrides().api_base_url.as_deref(),
+            Some("http://127.0.0.1:18999")
+        );
     }
 }

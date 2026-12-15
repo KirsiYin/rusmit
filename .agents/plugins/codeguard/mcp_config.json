@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codeguard": {
+      "args": [
+        "serve"
+      ],
+      "command": "codeguard"
+    }
+  }
+}

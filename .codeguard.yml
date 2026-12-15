@@ -1,0 +1,196 @@
+version: 1
+mode: ratchet
+inherit_tool_configs: sync
+baseline: .codeguard/baseline.json
+workspaces:
+  - name: rusmit
+    root: .
+    stack: rust
+    solution: null
+    golden_examples:
+      core_model: crates/rusmit-core/src/progress.rs
+      vfs_path: crates/rusmit-vfs/src/path.rs
+      protocol_registry: crates/rusmit-protocols/src/protocol.rs
+      queue_throttle: crates/rusmit-queue/src/throttle.rs
+      ui_state: crates/rusmit-gpui/src/state/editor.rs
+      integration_test: crates/rusmit-gpui/tests/app_linked_workflows_integration.rs
+    reuse_roots:
+      - crates/rusmit-core/src
+      - crates/rusmit-vfs/src
+      - crates/rusmit-ssh/src
+      - crates/rusmit-protocols/src
+      - crates/rusmit-queue/src
+      - crates/rusmit-sync/src
+      - crates/rusmit-favorites/src
+      - crates/rusmit-gpui/src/state
+      - crates/rusmit-gpui/src/ui
+      - crates/rusmit-testkit/src
+    standards_docs:
+      - README.md
+    extra_checks:
+      - CARGO_NET_OFFLINE=true cargo fmt --check
+      - CARGO_NET_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings
+    ignore_paths:
+      - target/**
+rules:
+  enable_builtin_secrets: true
+  enable_anti_bypass: true
+  enable_anti_test_gaming: true
+  enable_anti_escape_hatches: true
+  enable_historical_comments: false
+  bypass_exclude_paths: []
+  bypass_allow_pattern: null
+  custom_dir: .codeguard/rules
+duplicate:
+  enabled: true
+  mode: mild
+  min_lines: 8
+  min_tokens: 35
+  skip_vue_template: true
+  check_duplicate_helpers: true
+deadcode:
+  enabled: true
+  check_orphan_files: true
+  check_unused_exports: true
+  check_commented_blocks: true
+  production_only: true
+  check_unused_types: false
+  check_unnecessary_exports: false
+  check_unused_deps: true
+  commented_min_lines: 7
+  entrypoints:
+    - "**/src/lib.rs"
+    - "**/src/main.rs"
+    - "**/src/bin/**"
+    - "**/tests/**"
+protected_paths:
+  - .codeguard.yml
+  - .codeguard/baseline.json
+  - .codeguard/rules/**
+  - .githooks/**
+templates:
+  - name: rust-crate-root
+    description: "Workspace crate root re-export module"
+    match_paths:
+      - "crates/*/src/lib.rs"
+    golden_file: crates/rusmit-sync/src/lib.rs
+    forbidden_patterns:
+      - pattern: '\bdbg!\s*\('
+        message: "Crate roots must not contain leftover dbg!() calls."
+  - name: gpui-state-module
+    description: "Pure UI state and view-model logic without GPUI view coupling"
+    match_paths:
+      - "crates/rusmit-gpui/src/state/*.rs"
+    exclude_paths:
+      - "crates/rusmit-gpui/src/state/mod.rs"
+    golden_file: crates/rusmit-gpui/src/state/editor.rs
+    forbidden_patterns:
+      - pattern: '\buse\s+crate::ui\b'
+        message: "Pure state modules must not import GPUI rendering modules (crate::ui)."
+  - name: integration-test
+    description: "Multi-scenario integration test suite with explicit assertions"
+    match_paths:
+      - "crates/*/tests/*.rs"
+    golden_file: crates/rusmit-gpui/tests/app_linked_workflows_integration.rs
+    required_patterns:
+      - pattern: 'assert(_eq|_ne)?!'
+        message: "Integration tests must contain explicit top-level assertions."
+architecture:
+  check_import_cycles: true
+  rules:
+    - id: arch.core-pure
+      from:
+        - "crates/rusmit-core/**"
+      forbid_imports:
+        - "rusmit_vfs"
+        - "rusmit_ssh"
+        - "rusmit_protocols"
+        - "rusmit_queue"
+        - "rusmit_sync"
+        - "rusmit_favorites"
+        - "rusmit_gpui"
+        - "rusmit_cli"
+        - "rusmit_testkit"
+      message: "rusmit-core is the pure foundation crate and must not depend on higher workspace crates."
+    - id: arch.vfs-ssh-foundation
+      from:
+        - "crates/rusmit-vfs/**"
+        - "crates/rusmit-ssh/**"
+      forbid_imports:
+        - "rusmit_protocols"
+        - "rusmit_queue"
+        - "rusmit_sync"
+        - "rusmit_favorites"
+        - "rusmit_gpui"
+        - "rusmit_cli"
+      message: "rusmit-vfs and rusmit-ssh must remain below protocol, queue, sync, favorites, CLI, and GPUI layers."
+    - id: arch.domain-ui-agnostic
+      from:
+        - "crates/rusmit-protocols/**"
+        - "crates/rusmit-queue/**"
+        - "crates/rusmit-sync/**"
+        - "crates/rusmit-favorites/**"
+      forbid_imports:
+        - "rusmit_gpui"
+        - "rusmit_cli"
+        - "gpui"
+      message: "Protocol, queue, sync, and favorites crates must remain UI-agnostic and must not import GPUI or CLI."
+    - id: arch.gpui-state-pure
+      from:
+        - "crates/rusmit-gpui/src/state/**"
+      forbid_imports:
+        - "crate::ui"
+        - "crate::engine"
+      message: "GPUI state models must remain pure data/logic without importing view rendering or async engine bridge."
+naming:
+  file_rules:
+    - id: naming.rs.file-snake-case
+      paths:
+        - "crates/**/*.rs"
+      pattern: '^[a-z][a-z0-9_]*\.rs$'
+      message: "Rust module and test files must use snake_case.rs."
+  symbol_rules:
+    - id: naming.rs.types-pascal
+      languages:
+        - rs
+      kinds:
+        - struct
+        - enum
+        - trait
+      include_paths: []
+      exclude_paths:
+        - "**/tests/**"
+      pattern: '^[A-Z][a-zA-Z0-9]*$'
+      ignore_names: []
+      message: "Rust struct/enum/trait must use UpperCamelCase."
+      reuse_hint: "Rename type to UpperCamelCase."
+      severity: error
+    - id: naming.rs.fn-snake
+      languages:
+        - rs
+      kinds:
+        - fn
+      include_paths: []
+      exclude_paths:
+        - "**/tests/**"
+      pattern: '^_?[a-z][a-z0-9_]*$'
+      ignore_names: []
+      message: "Rust function must use snake_case."
+      reuse_hint: "Rename function to snake_case."
+      severity: error
+complexity:
+  enabled: true
+  max_cc: 18
+  max_nesting: 5
+  max_fn_lines: 100
+  max_params: 7
+  severity: error
+constants:
+  enabled: true
+  check_known_literals: true
+  check_magic_literals: true
+  check_sql_literals: true
+  min_occurrences: 2
+  exclude_paths:
+    - "crates/rusmit-protocols/src/protocol.rs"
+  severity: error

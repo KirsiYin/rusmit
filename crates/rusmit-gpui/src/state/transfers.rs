@@ -1,4 +1,4 @@
-use crate::state::browser::SelectedPane;
+use super::browser::SelectedPane;
 use chrono::{DateTime, Utc};
 use rusmit_core::{ProgressSnapshot, TranscriptDirection, TranscriptEntry};
 use rusmit_protocols::ProtocolKind;
@@ -450,139 +450,173 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conflict_prompt_pending_transfer_resolve_and_apply_to_all() {
+    fn job_byte_progress_and_activity_hud_lifecycle() {
+        let frac = |done, total| {
+            JobByteProgress {
+                bytes_transferred: done,
+                total_bytes: total,
+                bytes_per_second: 100,
+            }
+            .fraction()
+        };
+        assert_eq!(
+            (frac(0, None), frac(0, Some(0)), frac(900, Some(450))),
+            (None, Some(1.0), Some(1.0))
+        );
+
+        let mk_job = |src: &str, dst: &str, states: &[JobState]| {
+            let mut j = TransferJob::new(
+                VfsPath::parse(src).expect("src"),
+                VfsPath::parse(dst).expect("dst"),
+            );
+            for &st in states {
+                j.transition_to(st).expect("state transition");
+            }
+            j
+        };
+        let job_done = mk_job(
+            "/a.txt",
+            "/dst/a.txt",
+            &[JobState::Running, JobState::Completed],
+        );
+        let job_failed = mk_job(
+            "/b.xlsx",
+            "/dst/b.xlsx",
+            &[JobState::AcquiringConnection, JobState::Failed],
+        );
+        let failed_id = job_failed.id;
+        let job_paused = mk_job("/c.md", "/dst/c.md", &[JobState::Running, JobState::Paused]);
+        let paused_id = job_paused.id;
+        let running_job = mk_job(
+            "/src/bundle.tar.gz",
+            "/dst/bundle.tar.gz",
+            &[JobState::Running],
+        );
+        let run_id = running_job.id;
+
+        let mut hud = ActivityQueueHudModel::default();
+        hud.apply_live_snapshot(&[
+            LiveJobProgress {
+                job: job_done,
+                bytes_transferred: 1024,
+                total_bytes: Some(1024),
+                bytes_per_second: 0,
+            },
+            LiveJobProgress {
+                job: job_failed,
+                bytes_transferred: 0,
+                total_bytes: Some(512),
+                bytes_per_second: 0,
+            },
+            LiveJobProgress {
+                job: job_paused,
+                bytes_transferred: 100,
+                total_bytes: Some(200),
+                bytes_per_second: 0,
+            },
+            LiveJobProgress {
+                job: running_job,
+                bytes_transferred: 400,
+                total_bytes: Some(800),
+                bytes_per_second: 250,
+            },
+        ]);
+        hud.job_errors.insert(failed_id, "denied".to_string());
+        hud.last_error = Some("denied".to_string());
+
+        assert_eq!((hud.active_count(), hud.finished_count()), (2, 2));
+        assert_eq!((hud.failed_count(), hud.completed_count()), (1, 1));
+        assert!(hud.is_paused(paused_id) && !hud.is_paused(run_id));
+        assert_eq!(
+            (hud.progress.total_bytes, hud.progress.bytes_transferred),
+            (Some(1000), 500)
+        );
+        assert_eq!(hud.progress.current_item.as_deref(), Some("bundle.tar.gz"));
+        assert!((hud.job_progress[&run_id].fraction().expect("f") - 0.5).abs() < 1e-4);
+
+        assert!(hud.remove_job(failed_id) && !hud.remove_job(failed_id));
+        assert!(hud.last_error.is_none());
+        assert_eq!(hud.clear_finished(), 1);
+        assert_eq!(hud.jobs.len(), 2);
+        assert!(ActivityWindowModel::default().show_completed);
+    }
+
+    #[test]
+    fn conflict_prompt_drag_drop_transcript_and_group_errors() {
         let mut prompt = ConflictPromptModel::default();
         let mut default_mode = ConflictMode::Ask;
         let src = VfsPath::parse("/local/report.pdf").expect("src");
         let dst = VfsPath::parse("/remote/report.pdf").expect("dst");
 
         prompt.open_for_conflict(src.clone(), dst.clone(), Some(1024), Some(512));
-        assert!(prompt.open);
-        assert!(prompt.has_pending());
-        assert_eq!(prompt.target_path, dst);
+        assert!(prompt.open && prompt.has_pending());
+        let resolved_single = prompt
+            .resolve(ConflictMode::Resume, false, &mut default_mode)
+            .expect("single resolve");
+        assert_eq!(resolved_single.mode, ConflictMode::Resume);
+        assert_eq!(default_mode, ConflictMode::Ask);
 
-        let resolved = prompt
-            .resolve(ConflictMode::Overwrite, true, &mut default_mode)
-            .expect("resolved transfer");
-        assert!(!prompt.open);
-        assert!(!prompt.has_pending());
-        assert_eq!(resolved.mode, ConflictMode::Overwrite);
-        assert!(resolved.apply_to_all);
-        assert_eq!(resolved.pending.source_path, src);
-        assert_eq!(resolved.pending.dest_path, dst);
-        assert_eq!(resolved.pending.size_bytes, Some(1024));
+        prompt.open_with_pending(
+            PendingConflictTransfer::new(src.clone(), dst.clone(), None),
+            None,
+        );
+        let stopped = prompt.stop_all().expect("stopped pending");
+        assert!(prompt.stop_remaining && !prompt.open && !prompt.has_pending());
+        assert_eq!(stopped.dest_path, dst);
+
+        prompt.open_for_conflict(src, dst, Some(10), Some(10));
+        let _ = prompt.resolve(ConflictMode::Overwrite, true, &mut default_mode);
         assert_eq!(default_mode, ConflictMode::Overwrite);
-    }
 
-    #[test]
-    fn activity_hud_clear_finished_and_remove_job_preserve_active_transfers() {
-        let mut job_done = TransferJob::new(
-            VfsPath::parse("/a.txt").expect("a"),
-            VfsPath::parse("/dst/a.txt").expect("da"),
-        );
-        job_done.transition_to(JobState::Running).expect("run");
-        job_done.transition_to(JobState::Completed).expect("done");
+        let dnd = DragDropPayload {
+            source_pane: SelectedPane::Left,
+            source_endpoint: DragDropEndpoint::Local {
+                root_dir: PathBuf::from("/tmp"),
+            },
+            items: vec![
+                VfsPath::root(),
+                VfsPath::parse("/tmp/photo.png").expect("photo"),
+            ],
+            bypass_rules: false,
+            conflict_mode: ConflictMode::Skip,
+        };
+        let jobs = dnd.resolve_transfer_jobs(&VfsPath::parse("/srv/img").expect("dir"));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].destination_path.as_str(), "/srv/img/photo.png");
+        assert_eq!(jobs[0].conflict_mode, ConflictMode::Skip);
 
-        let mut job_failed = TransferJob::new(
-            VfsPath::parse("/b.xlsx").expect("b"),
-            VfsPath::parse("/b.xlsx").expect("db"),
-        );
-        job_failed
-            .transition_to(JobState::AcquiringConnection)
-            .expect("acq");
-        job_failed.transition_to(JobState::Failed).expect("fail");
-        let failed_id = job_failed.id;
-
-        let job_queued = TransferJob::new(
-            VfsPath::parse("/c.md").expect("c"),
-            VfsPath::parse("/dst/c.md").expect("dc"),
-        );
-        let queued_id = job_queued.id;
-
-        let mut hud = ActivityQueueHudModel {
-            jobs: vec![job_done, job_failed, job_queued],
-            last_error: Some("PermissionDenied: /b.xlsx".to_string()),
-            visible: true,
+        let mut drawer = TranscriptDrawerModel {
+            entries: vec![
+                TranscriptEntry {
+                    timestamp_utc: Utc::now(),
+                    connection_id: "conn-alpha".to_string(),
+                    direction: TranscriptDirection::Outgoing,
+                    text: "USER deploy".to_string(),
+                },
+                TranscriptEntry {
+                    timestamp_utc: Utc::now(),
+                    connection_id: "conn-beta".to_string(),
+                    direction: TranscriptDirection::Incoming,
+                    text: "230 Logged in".to_string(),
+                },
+            ],
+            filter_direction: Some(TranscriptDirection::Incoming),
+            filter_text: "logged".to_string(),
             ..Default::default()
         };
-        hud.job_errors
-            .insert(failed_id, "PermissionDenied: /b.xlsx".to_string());
+        assert_eq!(drawer.filtered_entries().len(), 1);
+        assert!(drawer.export_text().contains("230 Logged in"));
+        drawer.clear();
+        assert!(drawer.entries.is_empty());
 
-        assert_eq!(hud.finished_count(), 2);
-        assert_eq!(hud.active_count(), 1);
-        assert!(ActivityWindowModel::default().show_completed);
-
-        // Removing the single failed row clears last_error & job_errors while keeping the rest
-        assert!(hud.remove_job(failed_id));
-        assert_eq!(hud.failed_count(), 0);
-        assert!(hud.last_error.is_none());
-        assert!(!hud.job_errors.contains_key(&failed_id));
-        assert_eq!(hud.jobs.len(), 2);
-
-        // Clearing finished removes Completed job while preserving Queued active job
-        let cleared = hud.clear_finished();
-        assert_eq!(cleared, 1);
-        assert_eq!(hud.jobs.len(), 1);
-        assert_eq!(hud.jobs[0].id, queued_id);
-        assert_eq!(hud.finished_count(), 0);
-        assert_eq!(hud.active_count(), 1);
-    }
-
-    #[test]
-    fn live_snapshot_updates_progress_percentages_and_split_ratio_clamps() {
-        let mut running_job = TransferJob::new(
-            VfsPath::parse("/src/archive_2026_very_long_filename.tar.gz").expect("src"),
-            VfsPath::parse("/dst/archive_2026_very_long_filename.tar.gz").expect("dst"),
-        );
-        running_job.transition_to(JobState::Running).expect("run");
-        let run_id = running_job.id;
-
-        let mut done_job = TransferJob::new(
-            VfsPath::parse("/src/readme.md").expect("s2"),
-            VfsPath::parse("/dst/readme.md").expect("d2"),
-        );
-        done_job.transition_to(JobState::Running).expect("r2");
-        done_job.transition_to(JobState::Completed).expect("c2");
-
-        let mut hud = ActivityQueueHudModel::default();
-        hud.apply_live_snapshot(&[
-            LiveJobProgress {
-                job: done_job,
-                bytes_transferred: 1024,
-                total_bytes: Some(1024),
-                bytes_per_second: 0,
-            },
-            LiveJobProgress {
-                job: running_job,
-                bytes_transferred: 50 * 1024 * 1024,
-                total_bytes: Some(100 * 1024 * 1024),
-                bytes_per_second: 10 * 1024 * 1024,
-            },
-        ]);
-
-        assert_eq!(hud.active_count(), 1);
-        assert_eq!(hud.completed_count(), 1);
-        assert_eq!(hud.progress.items_completed, 1);
-        assert_eq!(hud.progress.total_items, Some(2));
-        assert_eq!(hud.progress.bytes_transferred, 50 * 1024 * 1024);
-        assert_eq!(hud.progress.total_bytes, Some(100 * 1024 * 1024));
-        assert_eq!(hud.progress.bytes_per_second, 10 * 1024 * 1024);
-        assert_eq!(
-            hud.progress.current_item.as_deref(),
-            Some("archive_2026_very_long_filename.tar.gz")
-        );
-        let jp = hud.job_progress.get(&run_id).expect("job progress present");
-        assert!((jp.fraction().expect("fraction") - 0.5).abs() < 1e-4);
-
-        let mut tab = crate::state::TabState::default();
-        assert!((tab.split_ratio - 0.5).abs() < 1e-4);
-        tab.set_split_ratio(0.02);
-        assert!((tab.split_ratio - crate::state::MIN_SPLIT_RATIO).abs() < 1e-4);
-        tab.set_split_ratio(0.99);
-        assert!((tab.split_ratio - crate::state::MAX_SPLIT_RATIO).abs() < 1e-4);
-        tab.set_split_ratio(0.35);
-        assert!((tab.split_ratio - 0.35).abs() < 1e-4);
-        tab.reset_split_ratio();
-        assert!((tab.split_ratio - 0.5).abs() < 1e-4);
+        let mut grp_err = GroupErrorModel {
+            open: true,
+            selected_index: Some(0),
+            ..Default::default()
+        };
+        grp_err.push_error("/remote/a.bin", "timeout", true);
+        assert_eq!(grp_err.entries.len(), 1);
+        grp_err.clear();
+        assert!(grp_err.entries.is_empty() && !grp_err.open && grp_err.selected_index.is_none());
     }
 }

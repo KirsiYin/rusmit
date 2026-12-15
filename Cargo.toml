@@ -75,6 +75,7 @@ rusmit-sync = { path = "crates/rusmit-sync" }
 rusmit-favorites = { path = "crates/rusmit-favorites" }
 rusmit-cli = { path = "crates/rusmit-cli" }
 rusmit-gpui = { path = "crates/rusmit-gpui" }
+rusmit-testkit = { path = "crates/rusmit-testkit" }
 
 [profile.release]
 lto = "thin"

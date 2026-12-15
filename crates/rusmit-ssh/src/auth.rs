@@ -365,6 +365,19 @@ impl MockPkcs11Backend {
     pub fn is_session_active(&self) -> bool {
         self.state.lock().map(|g| g.active).unwrap_or(false)
     }
+
+    fn lock_active_state(&self) -> RusmitResult<std::sync::MutexGuard<'_, MockPkcs11State>> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| RusmitError::new(ErrorKind::Internal, "PKCS#11 lock poisoned"))?;
+        if !guard.active {
+            return Err(RusmitError::configuration_invalid(
+                "PKCS#11 session is not active",
+            ));
+        }
+        Ok(guard)
+    }
 }
 
 #[async_trait]
@@ -400,15 +413,7 @@ impl Pkcs11Backend for MockPkcs11Backend {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("PKCS#11 list_public_keys cancelled"));
         }
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| RusmitError::new(ErrorKind::Internal, "PKCS#11 lock poisoned"))?;
-        if !guard.active {
-            return Err(RusmitError::configuration_invalid(
-                "PKCS#11 session is not active",
-            ));
-        }
+        let guard = self.lock_active_state()?;
         Ok(guard
             .keys
             .iter()
@@ -429,15 +434,7 @@ impl Pkcs11Backend for MockPkcs11Backend {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("PKCS#11 sign cancelled"));
         }
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| RusmitError::new(ErrorKind::Internal, "PKCS#11 lock poisoned"))?;
-        if !guard.active {
-            return Err(RusmitError::configuration_invalid(
-                "PKCS#11 session is not active",
-            ));
-        }
+        let guard = self.lock_active_state()?;
         let (_, key) = guard
             .keys
             .get(key_id)
@@ -577,21 +574,27 @@ impl Pkcs11Backend for DynamicPkcs11Backend {
             .lock()
             .map_err(|_| RusmitError::new(ErrorKind::Internal, "PKCS#11 lock poisoned"))?;
         if let Some(lib) = guard.take() {
-            // Safety: finalize PKCS#11 library if C_GetFunctionList succeeds before unloading.
-            if let Ok(get_fn_list) = unsafe {
-                lib.get::<unsafe extern "C" fn(*mut *const CkFunctionListHeader) -> usize>(
-                    b"C_GetFunctionList\0",
-                )
-            } {
-                let mut fn_list: *const CkFunctionListHeader = std::ptr::null();
-                if unsafe { get_fn_list(&mut fn_list) } == 0 && !fn_list.is_null() {
-                    if let Some(c_fin) = unsafe { (*fn_list).c_finalize } {
-                        let _ = unsafe { c_fin(std::ptr::null_mut()) };
-                    }
-                }
-            }
+            finalize_pkcs11_library(&lib);
         }
         Ok(())
+    }
+}
+
+fn finalize_pkcs11_library(lib: &libloading::Library) {
+    // Safety: finalize PKCS#11 library if C_GetFunctionList succeeds before unloading.
+    let Ok(get_fn_list) = (unsafe {
+        lib.get::<unsafe extern "C" fn(*mut *const CkFunctionListHeader) -> usize>(
+            b"C_GetFunctionList\0",
+        )
+    }) else {
+        return;
+    };
+    let mut fn_list: *const CkFunctionListHeader = std::ptr::null();
+    if unsafe { get_fn_list(&mut fn_list) } != 0 || fn_list.is_null() {
+        return;
+    }
+    if let Some(c_fin) = unsafe { (*fn_list).c_finalize } {
+        let _ = unsafe { c_fin(std::ptr::null_mut()) };
     }
 }
 
@@ -825,64 +828,13 @@ impl SshAuthPipeline {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("SSH authentication cancelled"));
         }
-
-        // 1. Explicit private keys
-        for loaded in &self.explicit_keys {
-            if cancel.is_cancelled() {
-                return Err(RusmitError::cancelled("SSH authentication cancelled"));
-            }
-            if authenticate_keypair_with_rsa_fallback(handle, username, &loaded.keypair).await? {
-                return Ok("publickey(explicit)".to_string());
-            }
+        if let Some(method) = self
+            .try_key_and_hardware_stages(handle, host, username, cancel)
+            .await?
+        {
+            return Ok(method);
         }
 
-        // 2. SSH Agent (SSH_AUTH_SOCK / macOS launchctl fallback)
-        if self.use_agent {
-            if let Some(method) = self.try_agent_auth(handle, username, cancel).await? {
-                return Ok(method);
-            }
-        }
-
-        // 3. IdentityFile keys
-        for id_path in &self.identity_files {
-            if cancel.is_cancelled() {
-                return Err(RusmitError::cancelled("SSH authentication cancelled"));
-            }
-            if !id_path.exists() {
-                continue;
-            }
-            if let Some(loaded) = self
-                .load_identity_with_optional_passphrase(id_path, host, username, cancel)
-                .await?
-            {
-                if authenticate_keypair_with_rsa_fallback(handle, username, &loaded.keypair).await?
-                {
-                    return Ok(format!("publickey({})", id_path.display()));
-                }
-            }
-        }
-
-        // 4. PKCS#11 hardware/mock token
-        if let (Some(provider), Some(backend)) = (&self.pkcs11_provider, &self.pkcs11_backend) {
-            if self
-                .try_pkcs11_auth(handle, username, provider, backend, cancel)
-                .await?
-            {
-                return Ok("publickey(pkcs11)".to_string());
-            }
-        }
-
-        // 5. FIDO2 Security Key (ed25519-sk / ecdsa-sk)
-        if let Some(ref sk_signer) = self.sk_signer {
-            if self
-                .try_sk_auth(handle, username, sk_signer, cancel)
-                .await?
-            {
-                return Ok("publickey(sk)".to_string());
-            }
-        }
-
-        // 5. Password authentication
         if let Some(ref pw) = self.password {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("SSH authentication cancelled"));
@@ -896,7 +848,6 @@ impl SshAuthPipeline {
             }
         }
 
-        // 6. Keyboard-Interactive (2FA / challenge-response via PromptHandler)
         if let Ok(resp) = handle
             .authenticate_keyboard_interactive_start(username, None::<String>)
             .await
@@ -914,6 +865,92 @@ impl SshAuthPipeline {
         )))
     }
 
+    async fn try_key_and_hardware_stages<H: russh::client::Handler>(
+        &self,
+        handle: &mut russh::client::Handle<H>,
+        host: &str,
+        username: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Option<String>> {
+        for loaded in &self.explicit_keys {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("SSH authentication cancelled"));
+            }
+            if authenticate_keypair_with_rsa_fallback(handle, username, &loaded.keypair).await? {
+                return Ok(Some("publickey(explicit)".to_string()));
+            }
+        }
+
+        if self.use_agent {
+            if let Some(method) = self.try_agent_auth(handle, username, cancel).await? {
+                return Ok(Some(method));
+            }
+        }
+
+        for id_path in &self.identity_files {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("SSH authentication cancelled"));
+            }
+            if !id_path.exists() {
+                continue;
+            }
+            if let Some(loaded) = self
+                .load_identity_with_optional_passphrase(id_path, host, username, cancel)
+                .await?
+            {
+                if authenticate_keypair_with_rsa_fallback(handle, username, &loaded.keypair).await?
+                {
+                    return Ok(Some(format!("publickey({})", id_path.display())));
+                }
+            }
+        }
+
+        if let (Some(provider), Some(backend)) = (&self.pkcs11_provider, &self.pkcs11_backend) {
+            if self
+                .try_pkcs11_auth(handle, username, provider, backend, cancel)
+                .await?
+            {
+                return Ok(Some("publickey(pkcs11)".to_string()));
+            }
+        }
+
+        if let Some(ref sk_signer) = self.sk_signer {
+            if self
+                .try_sk_auth(handle, username, sk_signer, cancel)
+                .await?
+            {
+                return Ok(Some("publickey(sk)".to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    async fn connect_unix_agent(&self) -> Option<AgentClient<tokio::net::UnixStream>> {
+        if let Some(ref sock) = self.agent_socket_override {
+            return AgentClient::connect_uds(sock).await.ok();
+        }
+        if std::env::var("RUSMIT_ISOLATED").as_deref() == Ok("1") {
+            return None;
+        }
+        if let Ok(client) = AgentClient::connect_env().await {
+            return Some(client);
+        }
+        let sock = discover_macos_launchctl_ssh_auth_sock().await?;
+        AgentClient::connect_uds(&sock).await.ok()
+    }
+
+    fn is_agent_identity_allowed(&self, id_key: &rkey::PublicKey, allowed_fps: &[String]) -> bool {
+        if !self.identities_only {
+            return true;
+        }
+        let Ok(ssh_pk) = russh_public_to_ssh_key(id_key) else {
+            return false;
+        };
+        let fp = crate::keys::public_key_sha256_fingerprint(&ssh_pk);
+        allowed_fps.contains(&fp)
+    }
+
     async fn try_agent_auth<H: russh::client::Handler>(
         &self,
         handle: &mut russh::client::Handle<H>,
@@ -925,20 +962,7 @@ impl SshAuthPipeline {
         }
         #[cfg(unix)]
         {
-            let agent_res = match &self.agent_socket_override {
-                Some(sock) => AgentClient::connect_uds(sock).await,
-                None => match AgentClient::connect_env().await {
-                    Ok(client) => Ok(client),
-                    Err(env_err) => {
-                        if let Some(sock) = discover_macos_launchctl_ssh_auth_sock().await {
-                            AgentClient::connect_uds(&sock).await
-                        } else {
-                            Err(env_err)
-                        }
-                    }
-                },
-            };
-            let Ok(mut agent) = agent_res else {
+            let Some(mut agent) = self.connect_unix_agent().await else {
                 return Ok(None);
             };
             let Ok(identities) = agent.request_identities().await else {
@@ -949,14 +973,8 @@ impl SshAuthPipeline {
                 if cancel.is_cancelled() {
                     return Err(RusmitError::cancelled("SSH agent auth cancelled"));
                 }
-                if self.identities_only {
-                    let Ok(ssh_pk) = russh_public_to_ssh_key(&id_key) else {
-                        continue;
-                    };
-                    let fp = crate::keys::public_key_sha256_fingerprint(&ssh_pk);
-                    if !allowed_fps.contains(&fp) {
-                        continue;
-                    }
+                if !self.is_agent_identity_allowed(&id_key, &allowed_fps) {
+                    continue;
                 }
                 let (returned_agent, auth_res) =
                     handle.authenticate_future(username, id_key, agent).await;
@@ -985,6 +1003,16 @@ impl SshAuthPipeline {
         out
     }
 
+    async fn try_cached_keychain_passphrase(
+        &self,
+        path: &Path,
+        account: &str,
+    ) -> Option<LoadedSshKey> {
+        let kc = self.keychain.as_ref()?;
+        let cached = kc.get_secret("rusmit.ssh-key", account).await.ok()??;
+        SshKeyLoader::load_private_key_file(path, Some(&cached)).ok()
+    }
+
     async fn load_identity_with_optional_passphrase(
         &self,
         path: &Path,
@@ -992,45 +1020,38 @@ impl SshAuthPipeline {
         username: &str,
         cancel: &CancellationToken,
     ) -> RusmitResult<Option<LoadedSshKey>> {
-        match SshKeyLoader::load_private_key_file(path, None) {
-            Ok(loaded) => Ok(Some(loaded)),
-            Err(err) if err.protocol_code.as_deref() == Some("KEY_ENCRYPTED") => {
-                // Check Keychain cache first
-                let account = format!("{username}@{host}:{}", path.display());
-                if let Some(ref kc) = self.keychain {
-                    if let Ok(Some(cached)) = kc.get_secret("rusmit.ssh-key", &account).await {
-                        if let Ok(loaded) = SshKeyLoader::load_private_key_file(path, Some(&cached))
-                        {
-                            return Ok(Some(loaded));
-                        }
-                    }
-                }
-                // Otherwise prompt via PromptHandler (NonInteractivePromptHandler fails cleanly)
-                let req = OperationRequest {
-                    action: format!("ssh_key_passphrase:{}", path.display()),
-                    fields: vec![PromptField {
-                        key: "passphrase".to_string(),
-                        label: format!("Passphrase for {}", path.display()),
-                        required: true,
-                        secret: true,
-                    }],
-                };
-                match self.prompt_handler.prompt(&req, cancel).await {
-                    Ok(resp) => {
-                        req.validate(&resp)?;
-                        let pass = resp.values.get("passphrase").map(String::as_str);
-                        let loaded = SshKeyLoader::load_private_key_file(path, pass)?;
-                        if let (Some(kc), Some(p)) = (&self.keychain, pass) {
-                            let _ = kc.set_secret("rusmit.ssh-key", &account, p).await;
-                        }
-                        Ok(Some(loaded))
-                    }
-                    Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
-                    Err(_) => Ok(None),
-                }
-            }
-            Err(_) => Ok(None),
+        let err = match SshKeyLoader::load_private_key_file(path, None) {
+            Ok(loaded) => return Ok(Some(loaded)),
+            Err(e) => e,
+        };
+        if err.protocol_code.as_deref() != Some("KEY_ENCRYPTED") {
+            return Ok(None);
         }
+        let account = format!("{username}@{host}:{}", path.display());
+        if let Some(loaded) = self.try_cached_keychain_passphrase(path, &account).await {
+            return Ok(Some(loaded));
+        }
+        let req = OperationRequest {
+            action: format!("ssh_key_passphrase:{}", path.display()),
+            fields: vec![PromptField {
+                key: "passphrase".to_string(),
+                label: format!("Passphrase for {}", path.display()),
+                required: true,
+                secret: true,
+            }],
+        };
+        let resp = match self.prompt_handler.prompt(&req, cancel).await {
+            Ok(r) => r,
+            Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        req.validate(&resp)?;
+        let pass = resp.values.get("passphrase").map(String::as_str);
+        let loaded = SshKeyLoader::load_private_key_file(path, pass)?;
+        if let (Some(kc), Some(p)) = (&self.keychain, pass) {
+            let _ = kc.set_secret("rusmit.ssh-key", &account, p).await;
+        }
+        Ok(Some(loaded))
     }
 
     async fn try_pkcs11_auth<H: russh::client::Handler>(
@@ -1108,6 +1129,57 @@ impl SshAuthPipeline {
         Ok(false)
     }
 
+    async fn resolve_keyboard_interactive_answers(
+        &self,
+        host: &str,
+        username: &str,
+        name: &str,
+        instructions: &str,
+        prompts: &[russh::client::Prompt],
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Option<Vec<String>>> {
+        if prompts.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let fields: Vec<PromptField> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| PromptField {
+                key: format!("prompt_{i}"),
+                label: p.prompt.clone(),
+                required: true,
+                secret: !p.echo,
+            })
+            .collect();
+        let req = OperationRequest {
+            action: format!("ssh_keyboard_interactive:{username}@{host}:{name}:{instructions}"),
+            fields,
+        };
+        match self.prompt_handler.prompt(&req, cancel).await {
+            Ok(resp) => {
+                let answers = (0..prompts.len())
+                    .map(|i| {
+                        resp.values
+                            .get(&format!("prompt_{i}"))
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                Ok(Some(answers))
+            }
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            Err(_) => {
+                let is_pw_prompt = prompts.len() == 1
+                    && prompts[0].prompt.to_ascii_lowercase().contains("password");
+                Ok(if is_pw_prompt {
+                    self.password.as_ref().map(|pw| vec![pw.clone()])
+                } else {
+                    None
+                })
+            }
+        }
+    }
+
     async fn complete_keyboard_interactive<H: russh::client::Handler>(
         &self,
         handle: &mut russh::client::Handle<H>,
@@ -1128,56 +1200,19 @@ impl SshAuthPipeline {
                     instructions,
                     prompts,
                 } => {
-                    if prompts.is_empty() {
-                        state = handle
-                            .authenticate_keyboard_interactive_respond(Vec::new())
-                            .await
-                            .map_err(map_russh_auth_err)?;
-                        continue;
-                    }
-                    // If server prompts for Password and we have password, try it once unless PromptHandler handles it
-                    let fields: Vec<PromptField> = prompts
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| PromptField {
-                            key: format!("prompt_{i}"),
-                            label: p.prompt.clone(),
-                            required: true,
-                            secret: !p.echo,
-                        })
-                        .collect();
-                    let req = OperationRequest {
-                        action: format!(
-                            "ssh_keyboard_interactive:{username}@{host}:{name}:{instructions}"
-                        ),
-                        fields,
+                    let Some(answers) = self
+                        .resolve_keyboard_interactive_answers(
+                            host,
+                            username,
+                            &name,
+                            &instructions,
+                            &prompts,
+                            cancel,
+                        )
+                        .await?
+                    else {
+                        return Ok(false);
                     };
-                    let resp = match self.prompt_handler.prompt(&req, cancel).await {
-                        Ok(r) => r,
-                        Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
-                        Err(_) => {
-                            if prompts.len() == 1
-                                && prompts[0].prompt.to_ascii_lowercase().contains("password")
-                            {
-                                if let Some(ref pw) = self.password {
-                                    state = handle
-                                        .authenticate_keyboard_interactive_respond(vec![pw.clone()])
-                                        .await
-                                        .map_err(map_russh_auth_err)?;
-                                    continue;
-                                }
-                            }
-                            return Ok(false);
-                        }
-                    };
-                    let answers: Vec<String> = (0..prompts.len())
-                        .map(|i| {
-                            resp.values
-                                .get(&format!("prompt_{i}"))
-                                .cloned()
-                                .unwrap_or_default()
-                        })
-                        .collect();
                     state = handle
                         .authenticate_keyboard_interactive_respond(answers)
                         .await
@@ -1201,64 +1236,470 @@ fn map_russh_auth_err(err: russh::Error) -> RusmitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::KeyGenSpec;
+    use rand::RngCore;
+    use rand::rngs::OsRng;
+    use rusmit_core::{InMemoryKeychainStore, PromptResponse};
+    use std::borrow::Cow;
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    struct StaticPromptHandler(BTreeMap<String, String>);
+
+    #[async_trait]
+    impl PromptHandler for StaticPromptHandler {
+        async fn prompt(
+            &self,
+            _request: &OperationRequest,
+            cancel: &CancellationToken,
+        ) -> RusmitResult<PromptResponse> {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("cancelled"));
+            }
+            Ok(PromptResponse {
+                values: self.0.clone(),
+            })
+        }
+    }
 
     #[tokio::test]
-    async fn mock_sk_signer_signs_and_enforces_user_presence() {
-        let signer = MockSkKeySigner::from_generated_ed25519("sk-test").expect("sk signer");
+    async fn sk_signer_presence_pkcs11_add_key_and_dynamic_backend_matrix() {
+        let cred_debug = format!(
+            "{:?} {:?} {:?} {:?}",
+            SshCredential::Password {
+                username: "test-user".into()
+            },
+            SshCredential::PrivateKey {
+                username: "test-user".into(),
+                key_type: SshKeyType::Ed25519,
+                key_path: "/tmp/id".into()
+            },
+            SshCredential::Agent {
+                username: "test-user".into()
+            },
+            SshCredential::Pkcs11 {
+                username: "test-user".into(),
+                provider_path: "/p.so".into()
+            },
+        );
+        assert!(cred_debug.contains("PrivateKey"));
+
+        // MockSkKeySigner: with_require_user_presence(false vs true), reject_presence, empty app_id, cancel
+        let signer = MockSkKeySigner::from_generated_ed25519("fido-test").expect("fido signer");
+        assert_eq!(signer.public_keys().await.expect("pks").len(), 1);
+        assert_eq!(signer.public_key(), &signer.public_keys().await.unwrap()[0]);
+
         let cancel = CancellationToken::new();
         let touched = Arc::new(AtomicBool::new(false));
         let touched_cb = Arc::clone(&touched);
         let cb: UserPresenceCallback = Arc::new(move || {
             touched_cb.store(true, Ordering::SeqCst);
         });
-
         let sig = signer
-            .sign_ssh_challenge("ssh:", 0x01, b"challenge-bytes", Some(&cb), &cancel)
+            .sign_ssh_challenge("ssh:", 0x01, b"challenge", Some(&cb), &cancel)
             .await
-            .expect("sign succeeds");
+            .expect("sign");
         assert!(!sig.is_empty());
         assert!(touched.load(Ordering::SeqCst));
 
-        let rejecting = signer.with_reject_presence(true);
-        let err = rejecting
-            .sign_ssh_challenge("ssh:", 0x01, b"challenge-bytes", None, &cancel)
+        assert_eq!(
+            signer
+                .sign_ssh_challenge("  ", 1, b"c", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        let rejecting = signer.clone().with_reject_presence(true);
+        assert_eq!(
+            rejecting
+                .sign_ssh_challenge("ssh:", 1, b"c", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::AuthenticationFailed
+        );
+        let no_req = rejecting.with_require_user_presence(false);
+        assert!(
+            !no_req
+                .sign_ssh_challenge("ssh:", 1, b"c", None, &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // LibFido2SkSigner & DynamicPkcs11Backend safe negative behavior
+        let fido_lib = LibFido2SkSigner::new(Some(PathBuf::from("/nonexistent/libfido2.dylib")));
+        assert!(fido_lib.public_keys().await.unwrap().is_empty());
+        assert_eq!(
+            fido_lib
+                .sign_ssh_challenge("ssh:", 1, b"c", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+
+        let dyn_p11 = DynamicPkcs11Backend::default();
+        assert!(format!("{dyn_p11:?}").contains("DynamicPkcs11Backend"));
+        assert_eq!(
+            dyn_p11.list_public_keys(&cancel).await.unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            dyn_p11
+                .begin_session("/nonexistent/p11.so", None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            dyn_p11.sign(b"1", b"d", &cancel).await.unwrap_err().kind,
+            ErrorKind::UnsupportedOperation
+        );
+        dyn_p11.end_session().await.expect("end inactive");
+
+        // MockPkcs11Backend: add_key + add_generated_ed25519_key + PIN & inactive guards
+        let backend = MockPkcs11Backend::new(Some("1234"));
+        let raw_kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "slot-manual").unwrap();
+        let loaded_manual =
+            SshKeyLoader::parse_private_key(&raw_kp.to_openssh(LineEnding::LF).unwrap(), None)
+                .unwrap();
+        backend.add_key(b"slot-00".to_vec(), "Manual Key", loaded_manual);
+        let _ = backend
+            .add_generated_ed25519_key(b"slot-01".to_vec(), "PIV Auth")
+            .unwrap();
+
+        assert_eq!(
+            backend.list_public_keys(&cancel).await.unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            backend
+                .begin_session("/mock.so", Some("0000"), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::AuthenticationFailed
+        );
+        backend
+            .begin_session("/mock.so", Some("1234"), &cancel)
             .await
-            .expect_err("rejected presence fails");
-        assert_eq!(err.kind, ErrorKind::AuthenticationFailed);
+            .expect("begin");
+        assert!(backend.is_session_active());
+        assert_eq!(backend.list_public_keys(&cancel).await.unwrap().len(), 2);
+        assert_eq!(
+            backend
+                .sign(b"missing", b"x", &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert!(
+            !backend
+                .sign(b"slot-00", b"payload", &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        backend.end_session().await.expect("end");
+        assert!(!backend.is_session_active());
+    }
+
+    #[derive(Clone)]
+    struct AuthStageServer {
+        accepted_pub: Option<rkey::PublicKey>,
+        accepted_pw: Option<String>,
+        expected_otp: Option<String>,
+    }
+
+    impl russh::server::Server for AuthStageServer {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
+            self.clone()
+        }
+    }
+
+    #[async_trait]
+    impl russh::server::Handler for AuthStageServer {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: &rkey::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == "test-user" && self.accepted_pub.as_ref() == Some(key) {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                })
+            }
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            pw: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == "test-user" && self.accepted_pw.as_deref() == Some(pw) {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                })
+            }
+        }
+
+        async fn auth_keyboard_interactive(
+            &mut self,
+            user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'async_trait>>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            let Some(ref otp) = self.expected_otp else {
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                });
+            };
+            if user != "test-user" {
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                });
+            }
+            if let Some(mut resp) = response {
+                let got = resp.next().map(|b| String::from_utf8_lossy(b).into_owned());
+                if got.as_deref() == Some(otp.as_str()) {
+                    return Ok(russh::server::Auth::Accept);
+                }
+                return Ok(russh::server::Auth::Reject {
+                    proceed_with_methods: None,
+                });
+            }
+            Ok(russh::server::Auth::Partial {
+                name: Cow::Borrowed("2FA"),
+                instructions: Cow::Borrowed("Enter code"),
+                prompts: Cow::Owned(vec![(Cow::Borrowed("Verification code: "), false)]),
+            })
+        }
+    }
+
+    async fn connect_raw_handle(
+        server: AuthStageServer,
+    ) -> (
+        russh::client::Handle<NoopClient>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use russh::server::Server as _;
+        let host_kp = rkey::KeyPair::generate_ed25519();
+        let scfg = Arc::new(russh::server::Config {
+            auth_rejection_time: Duration::from_millis(5),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            keys: vec![host_kp],
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut srv = server;
+        let task = tokio::spawn(async move {
+            if let Ok((stream, peer)) = listener.accept().await {
+                if let Ok(sess) =
+                    russh::server::run_stream(scfg, stream, srv.new_client(Some(peer))).await
+                {
+                    let _ = sess.await;
+                }
+            }
+        });
+        let handle =
+            russh::client::connect(Arc::new(russh::client::Config::default()), addr, NoopClient)
+                .await
+                .unwrap();
+        (handle, task)
+    }
+
+    struct NoopClient;
+    #[async_trait]
+    impl russh::client::Handler for NoopClient {
+        type Error = russh::Error;
+        async fn check_server_key(&mut self, _: &rkey::PublicKey) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
     }
 
     #[tokio::test]
-    async fn mock_pkcs11_backend_session_list_and_sign() {
-        let backend = MockPkcs11Backend::new(Some("1234"));
+    async fn ssh_auth_pipeline_authenticate_all_stages_and_failure_ordering() {
         let cancel = CancellationToken::new();
-        let pub_key = backend
-            .add_generated_ed25519_key(b"slot-01".to_vec(), "PIV Auth")
-            .expect("add key");
+        let tmp_dir = std::env::temp_dir().join(format!("rusmit_auth_pipe_{}", OsRng.next_u64()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
 
-        let bad_pin = backend
-            .begin_session("/usr/local/lib/opensc-pkcs11.so", Some("0000"), &cancel)
+        let wrong_kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "wrong").unwrap();
+        let wrong_loaded =
+            SshKeyLoader::parse_private_key(&wrong_kp.to_openssh(LineEnding::LF).unwrap(), None)
+                .unwrap();
+
+        let id_kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "idfile").unwrap();
+        let id_loaded =
+            SshKeyLoader::parse_private_key(&id_kp.to_openssh(LineEnding::LF).unwrap(), None)
+                .unwrap();
+        let id_rpk = id_loaded.keypair.clone_public_key().unwrap();
+        let id_path = tmp_dir.join("id_enc");
+        std::fs::write(
+            &id_path,
+            SshKeyLoader::encrypt_openssh_pem(&id_kp, "dummy-pass").unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("id_enc.pub"),
+            id_kp.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+
+        let kc: Arc<dyn KeychainStore> = Arc::new(InMemoryKeychainStore::new());
+        let prompt = Arc::new(StaticPromptHandler(BTreeMap::from([(
+            "passphrase".into(),
+            "dummy-pass".into(),
+        )])));
+
+        let srv1 = AuthStageServer {
+            accepted_pub: Some(id_rpk.clone()),
+            accepted_pw: None,
+            expected_otp: None,
+        };
+        let (mut h1, t1) = connect_raw_handle(srv1).await;
+        let pipe_id = SshAuthPipeline {
+            explicit_keys: vec![wrong_loaded.clone()],
+            identity_files: vec![tmp_dir.join("absent"), id_path.clone()],
+            identities_only: true,
+            agent_socket_override: Some(tmp_dir.join("no_agent.sock")),
+            prompt_handler: prompt,
+            keychain: Some(Arc::clone(&kc)),
+            ..SshAuthPipeline::default()
+        };
+        assert!(format!("{pipe_id:?}").contains("SshAuthPipeline"));
+        let fps = pipe_id.allowed_identity_fingerprints();
+        assert_eq!(fps.len(), 2);
+        assert!(pipe_id.is_agent_identity_allowed(&id_rpk, &fps));
+        assert_eq!(
+            map_russh_auth_err(russh::Error::Disconnect).kind,
+            ErrorKind::NetworkIo
+        );
+        let pw_prompts = vec![russh::client::Prompt {
+            prompt: "Password: ".into(),
+            echo: false,
+        }];
+        assert_eq!(
+            SshAuthPipeline::default()
+                .with_password("fb")
+                .resolve_keyboard_interactive_answers("h", "u", "", "", &pw_prompts, &cancel)
+                .await
+                .unwrap(),
+            Some(vec!["fb".to_string()])
+        );
+        assert_eq!(
+            pipe_id
+                .resolve_keyboard_interactive_answers("h", "u", "", "", &[], &cancel)
+                .await
+                .unwrap(),
+            Some(Vec::new())
+        );
+
+        let m1 = tokio::time::timeout(
+            Duration::from_secs(2),
+            pipe_id.authenticate(&mut h1, "127.0.0.1", "test-user", &cancel),
+        )
+        .await
+        .unwrap()
+        .expect("id auth");
+        assert!(m1.starts_with("publickey("));
+        t1.abort();
+
+        let srv2 = AuthStageServer {
+            accepted_pub: Some(id_rpk),
+            accepted_pw: None,
+            expected_otp: None,
+        };
+        let (mut h2, t2) = connect_raw_handle(srv2).await;
+        let pipe_cached = SshAuthPipeline {
+            use_agent: false,
+            identity_files: vec![id_path],
+            keychain: Some(kc),
+            ..SshAuthPipeline::default()
+        };
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pipe_cached.authenticate(&mut h2, "127.0.0.1", "test-user", &cancel)
+            )
             .await
-            .expect_err("wrong PIN fails");
-        assert_eq!(bad_pin.kind, ErrorKind::AuthenticationFailed);
+            .unwrap()
+            .is_ok()
+        );
+        t2.abort();
 
-        backend
-            .begin_session("/usr/local/lib/opensc-pkcs11.so", Some("1234"), &cancel)
+        let srv3 = AuthStageServer {
+            accepted_pub: None,
+            accepted_pw: None,
+            expected_otp: Some("654321".into()),
+        };
+        let (mut h3, t3) = connect_raw_handle(srv3).await;
+        let kbd_pipe = SshAuthPipeline {
+            use_agent: false,
+            prompt_handler: Arc::new(StaticPromptHandler(BTreeMap::from([(
+                "prompt_0".into(),
+                "654321".into(),
+            )]))),
+            ..SshAuthPipeline::default()
+        };
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                kbd_pipe.authenticate(&mut h3, "127.0.0.1", "test-user", &cancel)
+            )
             .await
-            .expect("begin session");
-        assert!(backend.is_session_active());
+            .unwrap()
+            .unwrap(),
+            "keyboard-interactive"
+        );
 
-        let keys = backend.list_public_keys(&cancel).await.expect("list keys");
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].public_key, pub_key);
-
-        let sig = backend
-            .sign(b"slot-01", b"auth-payload", &cancel)
+        let srv4 = AuthStageServer {
+            accepted_pub: None,
+            accepted_pw: Some("only-right-pass".into()),
+            expected_otp: None,
+        };
+        let (mut h4, t4) = connect_raw_handle(srv4).await;
+        let mut fail_pipe = SshAuthPipeline::default()
+            .with_explicit_key(wrong_loaded)
+            .with_password("bad");
+        fail_pipe.use_agent = false;
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fail_pipe.authenticate(&mut h4, "127.0.0.1", "test-user", &cancel)
+            )
             .await
-            .expect("sign succeeds");
-        assert!(!sig.is_empty());
+            .unwrap()
+            .unwrap_err()
+            .kind,
+            ErrorKind::AuthenticationFailed
+        );
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            fail_pipe
+                .authenticate(&mut h4, "127.0.0.1", "test-user", &pre_cancelled)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
 
-        backend.end_session().await.expect("end session");
-        assert!(!backend.is_session_active());
+        t3.abort();
+        t4.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

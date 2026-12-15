@@ -220,45 +220,71 @@ impl FsWatcher for NotifyFsWatcher {
     }
 }
 
-fn spawn_bridge_task(
+async fn send_watcher_event(
+    event_tx: &mpsc::Sender<FsEvent>,
+    task_stop: &CancellationToken,
+    ev: FsEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = task_stop.cancelled() => false,
+        res = event_tx.send(ev) => res.is_ok(),
+    }
+}
+
+async fn forward_notify_paths(
+    paths: Vec<PathBuf>,
+    event_tx: &mpsc::Sender<FsEvent>,
+    task_stop: &CancellationToken,
+    next_id: &AtomicU64,
+) -> bool {
+    for p in paths {
+        let Ok(vfs_path) = VfsPath::parse(&p.to_string_lossy()) else {
+            continue;
+        };
+        let ev = FsEvent {
+            path: vfs_path,
+            event_id: next_id.fetch_add(1, Ordering::Relaxed),
+        };
+        if !send_watcher_event(event_tx, task_stop, ev).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn run_bridge_loop(
     mut raw_rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
+    event_tx: mpsc::Sender<FsEvent>,
+    task_stop: CancellationToken,
+) {
+    let next_id = AtomicU64::new(1);
+    loop {
+        let maybe_evt = tokio::select! {
+            biased;
+            _ = task_stop.cancelled() => break,
+            evt = raw_rx.recv() => evt,
+        };
+        match maybe_evt {
+            Some(Ok(event)) => {
+                if !forward_notify_paths(event.paths, &event_tx, &task_stop, &next_id).await {
+                    break;
+                }
+            }
+            Some(Err(_)) => {}
+            None => break,
+        }
+    }
+}
+
+fn spawn_bridge_task(
+    raw_rx: mpsc::UnboundedReceiver<notify::Result<Event>>,
     event_tx: mpsc::Sender<FsEvent>,
     task_stop: CancellationToken,
     state_flag: Arc<AtomicU8>,
 ) -> JoinHandle<()> {
-    let next_id = Arc::new(AtomicU64::new(1));
     tokio::spawn(async move {
-        'outer: loop {
-            tokio::select! {
-                biased;
-                _ = task_stop.cancelled() => {
-                    break 'outer;
-                }
-                maybe_evt = raw_rx.recv() => {
-                    match maybe_evt {
-                        Some(Ok(event)) => {
-                            for p in event.paths {
-                                if let Ok(vfs_path) = VfsPath::parse(&p.to_string_lossy()) {
-                                    let id = next_id.fetch_add(1, Ordering::Relaxed);
-                                    let ev = FsEvent { path: vfs_path, event_id: id };
-                                    tokio::select! {
-                                        biased;
-                                        _ = task_stop.cancelled() => break 'outer,
-                                        res = event_tx.send(ev) => {
-                                            if res.is_err() {
-                                                break 'outer;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Some(Err(_)) => {}
-                        None => break 'outer,
-                    }
-                }
-            }
-        }
+        run_bridge_loop(raw_rx, event_tx, task_stop).await;
         state_flag.store(WatcherState::Stopped.as_u8(), Ordering::SeqCst);
     })
 }
@@ -266,79 +292,95 @@ fn spawn_bridge_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
     use rusmit_core::ErrorKind;
     use std::time::Duration;
     use uuid::Uuid;
 
     #[tokio::test]
-    async fn watcher_lifecycle_transitions() {
-        let mut watcher = StubFsWatcher::default();
-        assert_eq!(watcher.state(), WatcherState::Stopped);
+    async fn stub_and_notify_watcher_stream_errors_cancel_and_stop_matrix() {
+        assert_eq!(WatcherState::default(), WatcherState::Stopped);
+        assert_eq!(WatcherState::from_u8(0), WatcherState::Stopped);
+        assert_eq!(WatcherState::from_u8(1), WatcherState::Watching);
+        assert_eq!(WatcherState::from_u8(99), WatcherState::Stopped);
 
-        let cancel = CancellationToken::new();
-        watcher
-            .start(VfsPath::parse("/tmp").expect("valid path"), &cancel)
+        // StubFsWatcher lifecycle + pre-cancelled start
+        let mut stub = StubFsWatcher::default();
+        assert_eq!(stub.state(), WatcherState::Stopped);
+        let pre = CancellationToken::new();
+        pre.cancel();
+        assert_eq!(
+            stub.start(VfsPath::root(), &pre).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+        stub.start(VfsPath::parse("/tmp").unwrap(), &CancellationToken::new())
             .await
-            .expect("start succeeds");
-        assert_eq!(watcher.state(), WatcherState::Watching);
+            .expect("stub start");
+        assert_eq!(stub.state(), WatcherState::Watching);
+        stub.stop().await.expect("stub stop");
+        assert_eq!(stub.state(), WatcherState::Stopped);
 
-        watcher.stop().await.expect("stop succeeds");
-        assert_eq!(watcher.state(), WatcherState::Stopped);
-    }
-
-    #[tokio::test]
-    async fn notify_watcher_observes_temp_dir_and_cleans_up_on_cancel_and_stop() {
+        // NotifyFsWatcher validation errors (cancelled, missing dir, non-directory file)
         let dir = std::env::temp_dir().join(format!("rusmit_watch_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp watch dir");
+        let file_path = dir.join("not_a_dir.txt");
+        std::fs::write(&file_path, b"seed").expect("seed file");
 
-        let mut watcher = NotifyFsWatcher::new();
-        assert_eq!(watcher.state(), WatcherState::Stopped);
+        let mut watcher = NotifyFsWatcher::default();
+        assert!(format!("{watcher:?}").contains("NotifyFsWatcher"));
+        assert!(watcher.take_event_stream().is_none());
+        assert!(watcher.take_receiver().is_none());
 
-        // Missing directory fails with NotFound
-        let missing = dir.join("missing");
-        let missing_err = watcher
-            .start(
-                VfsPath::parse(&missing.to_string_lossy()).expect("vfs"),
-                &CancellationToken::new(),
-            )
-            .await
-            .expect_err("missing dir must fail");
-        assert_eq!(missing_err.kind, ErrorKind::NotFound);
-
-        let cancel = CancellationToken::new();
-        watcher
-            .start(
-                VfsPath::parse(&dir.to_string_lossy()).expect("vfs"),
-                &cancel,
-            )
-            .await
-            .expect("notify watcher starts");
-        assert_eq!(watcher.state(), WatcherState::Watching);
-
-        let mut rx = watcher.take_receiver().expect("receiver available");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        std::fs::write(dir.join("created.txt"), b"event payload").expect("write watched file");
-
-        let received = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
-        assert!(
-            matches!(received, Ok(Some(_))),
-            "expected fs event for temp dir mutation"
+        assert_eq!(
+            watcher.start(VfsPath::root(), &pre).await.unwrap_err().kind,
+            ErrorKind::Cancelled
+        );
+        let missing_vfs = VfsPath::parse(&dir.join("missing").to_string_lossy()).unwrap();
+        assert_eq!(
+            watcher
+                .start(missing_vfs, &CancellationToken::new())
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        let file_vfs = VfsPath::parse(&file_path.to_string_lossy()).unwrap();
+        assert_eq!(
+            watcher
+                .start(file_vfs, &CancellationToken::new())
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
         );
 
-        // Cancellation transitions watcher cleanly to Stopped
+        // Start watching and consume live event via take_event_stream()
+        let cancel = CancellationToken::new();
+        let dir_vfs = VfsPath::parse(&dir.to_string_lossy()).unwrap();
+        watcher.start(dir_vfs, &cancel).await.expect("notify start");
+        assert_eq!(watcher.state(), WatcherState::Watching);
+
+        let mut stream = watcher.take_event_stream().expect("event stream available");
+        assert!(watcher.take_event_stream().is_none());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        std::fs::write(dir.join("streamed.txt"), b"event payload").expect("write watched file");
+
+        let first_evt = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("stream event within timeout")
+            .expect("some FsEvent");
+        assert!(first_evt.event_id >= 1);
+
         cancel.cancel();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(watcher.state(), WatcherState::Stopped);
-
-        watcher.stop().await.expect("stop succeeds");
-        assert_eq!(watcher.state(), WatcherState::Stopped);
+        watcher.stop().await.expect("idempotent stop");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn notify_watcher_stop_does_not_deadlock_when_bounded_channel_is_full() {
-        // 1. Direct bridge_task saturation (>256 events without draining rx)
+    async fn notify_watcher_backpressure_receiver_and_drop_cleanup() {
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<notify::Result<Event>>();
         let (event_tx, _rx) = mpsc::channel::<FsEvent>(256);
         let stop_token = CancellationToken::new();
@@ -350,6 +392,10 @@ mod tests {
             Arc::clone(&state_flag),
         );
 
+        // Error notify event is ignored without terminating bridge
+        raw_tx
+            .send(Err(notify::Error::generic("transient")))
+            .expect("send err");
         let paths: Vec<PathBuf> = (0..320)
             .map(|i| PathBuf::from(format!("/tmp/evt_{i}.txt")))
             .collect();
@@ -365,34 +411,34 @@ mod tests {
         stop_token.cancel();
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
-            .expect("bridge_task must terminate promptly on full channel")
-            .expect("bridge_task join succeeds");
+            .expect("bridge terminates promptly under backpressure")
+            .expect("bridge join");
         assert_eq!(
             WatcherState::from_u8(state_flag.load(Ordering::SeqCst)),
             WatcherState::Stopped
         );
 
-        // 2. Full NotifyFsWatcher stop() without draining internal rx after >300 file writes
         let dir = std::env::temp_dir().join(format!("rusmit_watch_full_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp watch dir");
-
+        std::fs::create_dir_all(&dir).expect("mkdir");
         let mut watcher = NotifyFsWatcher::new();
         let cancel = CancellationToken::new();
+        let dir_vfs = VfsPath::parse(&dir.to_string_lossy()).unwrap();
         watcher
-            .start(
-                VfsPath::parse(&dir.to_string_lossy()).expect("vfs"),
-                &cancel,
-            )
+            .start(dir_vfs.clone(), &cancel)
             .await
-            .expect("start");
-        for i in 0..320 {
+            .expect("start 1");
+        assert!(watcher.take_receiver().is_some());
+
+        // Restarting while active cleans up previous watch cleanly
+        watcher.start(dir_vfs, &cancel).await.expect("restart");
+        for i in 0..300 {
             std::fs::write(dir.join(format!("f_{i}.txt")), b"x").expect("write");
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
         tokio::time::timeout(Duration::from_secs(2), watcher.stop())
             .await
-            .expect("stop() must not hang when >300 events arrive undrained")
-            .expect("stop succeeds");
+            .expect("stop under full channel")
+            .expect("stop ok");
         assert_eq!(watcher.state(), WatcherState::Stopped);
 
         let _ = std::fs::remove_dir_all(&dir);

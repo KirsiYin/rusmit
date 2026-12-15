@@ -855,43 +855,245 @@ mod tests {
     use super::*;
 
     #[test]
-    fn favorites_ssh_key_and_connect_sheet_secret_cleanup() {
-        let fav = FavoriteRecord::new("Prod SFTP", ProtocolKind::Sftp, "sftp.example.test");
-        let fav_id = fav.id;
-
-        let mut ed = FavoritesEditorModel {
-            records: vec![fav.clone()],
+    fn connect_sheet_protocol_switching_secrets_and_credentials_matrix() {
+        let mut sheet = ConnectSheetModel {
+            host: "edge.example.test".to_string(),
+            username: "deploy".to_string(),
             ..Default::default()
         };
-        ed.set_favorite_ssh_key(fav_id, Some("/Users/dev/.ssh/id_ed25519".to_string()));
-        ed.load_selected_into_draft(fav_id);
+        let mut ports = Vec::new();
+        for &pk in ProtocolKind::all_variants() {
+            sheet.set_protocol(pk);
+            ports.push((pk, sheet.port, sheet.draft_dirty));
+        }
+        assert_eq!(ports.len(), ProtocolKind::all_variants().len());
+        assert!(
+            ports
+                .iter()
+                .all(|(pk, p, dirty)| *p == pk.default_port() && *dirty)
+        );
+        assert_eq!(sheet.host, "edge.example.test");
+        assert_eq!(sheet.username, "deploy");
+
+        sheet.cancel_draft();
+        assert_eq!(sheet.protocol, ProtocolKind::Sftp);
+        assert!(sheet.host.is_empty());
+        assert!(!sheet.draft_dirty);
+
+        sheet.form_fields.s3_secret_access_key = Some("s3-sec-val".to_string());
+        sheet.form_fields.b2_application_key = Some("b2-sec-val".to_string());
+        sheet.form_fields.azure_sas_or_key = Some("az-sec-val".to_string());
+        sheet.form_fields.swift_api_key = Some("sw-sec-val".to_string());
+        sheet.form_fields.oauth_access_token = Some("oa-sec-val".to_string());
+
+        let secret_matrix = [
+            (ProtocolKind::S3, Some("s3-sec-val")),
+            (ProtocolKind::DreamObjects, Some("s3-sec-val")),
+            (ProtocolKind::B2, Some("b2-sec-val")),
+            (ProtocolKind::Azure, Some("az-sec-val")),
+            (ProtocolKind::OpenStackSwift, Some("sw-sec-val")),
+            (ProtocolKind::GoogleDrive, Some("oa-sec-val")),
+            (ProtocolKind::Dropbox, Some("oa-sec-val")),
+            (ProtocolKind::FtpExplicitTls, None),
+        ];
+        for (pk, expected) in secret_matrix {
+            sheet.set_protocol(pk);
+            assert_eq!(sheet.effective_secret().as_deref(), expected);
+        }
+        sheet.password_or_token = Some("override-pw".to_string());
+        assert_eq!(sheet.effective_secret().as_deref(), Some("override-pw"));
+        sheet.clear_secrets();
+        assert_eq!(sheet.effective_secret(), None);
+    }
+
+    #[test]
+    fn connect_sheet_host_fallbacks_options_iam_and_serde_modes() {
+        let mut sftp = ConnectSheetModel::default();
+        assert!(sftp.to_credentials().is_err());
+        sftp.form_fields.ssh_config_host = Some("  prod-bastion  ".to_string());
+        sftp.initial_path = "   ".to_string();
+        sftp.insecure_testbed = true;
+        let sftp_creds = sftp.to_credentials().expect("sftp alias host");
+        assert_eq!(sftp_creds.host, "prod-bastion");
+        assert_eq!(sftp_creds.initial_path, None);
+        assert_eq!(sftp_creds.trust_policy, TlsTrustPolicy::InsecureTestbedOnly);
+
+        let mut s3 = ConnectSheetModel::default();
+        s3.set_protocol(ProtocolKind::S3IamRole);
+        s3.form_fields.s3_endpoint_override = Some("https://s3.custom.test".to_string());
+        s3.form_fields.s3_region = "eu-west-1".to_string();
+        s3.form_fields.s3_path_style = true;
+        assert!(s3.s3_iam_config().is_none());
+        s3.form_fields.s3_iam_role_arn = "arn:aws:iam::123456789012:role/CleanRole".to_string();
         assert_eq!(
-            ed.ssh_key_path.as_deref(),
-            Some("/Users/dev/.ssh/id_ed25519")
+            s3.to_credentials().expect("s3 endpoint").host,
+            "https://s3.custom.test"
+        );
+        assert!(s3.s3_iam_config().is_some());
+        let s3_opts = s3.to_connection_options();
+        assert_eq!(s3_opts.s3_region.as_deref(), Some("eu-west-1"));
+        assert_eq!(s3_opts.s3_path_style, Some(true));
+        assert_eq!(s3_opts.use_ssh_agent, None);
+
+        let mut az = ConnectSheetModel::default();
+        az.set_protocol(ProtocolKind::Azure);
+        assert!(az.to_credentials().is_err());
+        az.form_fields.azure_account = "teamvault".to_string();
+        az.form_fields.azure_mode = AzureStorageMode::FileShares;
+        az.form_fields.swift_auth_mode = SwiftAuthMode::KeystoneV3;
+        az.trust_policy = TlsTrustPolicy::allow_fingerprint("SHA256:pin123");
+        assert_eq!(
+            az.to_credentials().expect("azure host").host,
+            "teamvault.blob.core.windows.net"
+        );
+        assert_eq!(
+            az.to_connection_options().pinned_fingerprint.as_deref(),
+            Some("SHA256:pin123")
         );
 
+        let json = serde_json::to_string(&az.form_fields).expect("serialize form_fields");
+        let decoded: ProtocolFormFields = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.azure_mode, AzureStorageMode::FileShares);
+        assert_eq!(decoded.swift_auth_mode, SwiftAuthMode::KeystoneV3);
+
+        let mut oauth = ConnectSheetModel::default();
+        oauth.set_protocol(ProtocolKind::OneDrive);
+        assert_eq!(oauth.to_credentials().expect("oauth host").host, "onedrive");
+    }
+
+    #[test]
+    fn favorites_editor_servers_view_and_ssh_path_normalization() {
+        let grp = FavoriteGroup::new("Prod", None).expect("group");
+        let mut fav_sftp =
+            FavoriteRecord::new("Prod SFTP", ProtocolKind::Sftp, "sftp.example.test");
+        fav_sftp.group_id = Some(grp.id);
+        fav_sftp.username = Some("ubuntu".to_string());
+        let fav_s3 = FavoriteRecord::new("Assets Bucket", ProtocolKind::S3, "s3.example.test");
+
+        let mut ed = FavoritesEditorModel {
+            records: vec![fav_sftp.clone(), fav_s3.clone()],
+            groups: vec![grp.clone()],
+            ..Default::default()
+        };
+        let mut map = BTreeMap::new();
+        map.insert(fav_sftp.id, "/keys/base_key".to_string());
+        ed.apply_ssh_key_paths(map);
+        assert_eq!(ed.favorite_ssh_key(fav_sftp.id), Some("/keys/base_key"));
+
+        ed.set_favorite_ssh_key(
+            fav_sftp.id,
+            Some("  /Users/dev/.ssh/id_ed25519  ".to_string()),
+        );
+        assert_eq!(
+            ed.favorite_ssh_key(fav_sftp.id),
+            Some("/Users/dev/.ssh/id_ed25519")
+        );
+        ed.load_selected_into_draft(fav_sftp.id);
+        assert_eq!(ed.draft_name.as_deref(), Some("Prod SFTP"));
+        assert_eq!(ed.selected_group_id, Some(grp.id));
+        assert_eq!(ed.filtered_records().len(), 1);
+
+        ed.selected_group_id = None;
+        ed.search_query = "assets".to_string();
+        assert_eq!(ed.filtered_records().len(), 1);
+
+        let from_fav = ConnectSheetModel::from_favorite(&fav_sftp, Some("fav-pw".to_string()));
+        assert_eq!(from_fav.host, "sftp.example.test");
+        assert_eq!(from_fav.effective_secret().as_deref(), Some("fav-pw"));
+
+        ed.set_favorite_ssh_key(fav_sftp.id, Some("   ".to_string()));
+        assert_eq!(ed.favorite_ssh_key(fav_sftp.id), None);
         ed.draft_secret = Some("TEMP_SECRET".to_string());
-        ed.clear_draft_secrets();
+        ed.discard_draft();
         assert!(ed.draft_secret.is_none());
+        assert!(ed.draft_host.is_empty());
 
-        let mut connect = ConnectSheetModel::from_favorite_with_ssh_key(
-            &fav,
-            Some("PW_SECRET".to_string()),
-            ed.ssh_key_path.clone(),
+        let srv = ServersViewModel {
+            favorites: vec![fav_sftp, fav_s3],
+            selected_family: Some(ProtocolFamily::S3),
+            search_query: "s3.example".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(srv.filtered_favorites().len(), 1);
+
+        assert_eq!(normalize_ssh_key_path("  \"\" "), None);
+        assert_eq!(
+            normalize_ssh_key_path(" '/opt/keys/id_ed25519' "),
+            Some(PathBuf::from("/opt/keys/id_ed25519"))
+        );
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert_eq!(normalize_ssh_key_path("~"), Some(home.clone()));
+            assert_eq!(
+                normalize_ssh_key_path("~/ssh/key_a"),
+                Some(home.join("ssh/key_a"))
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_validation_s3_regions_and_oauth_certificate_prompt_models() {
+        let valid_bucket = NewBucketModel {
+            bucket_name: "clean-artifacts-2026".to_string(),
+            ..Default::default()
+        };
+        assert!(valid_bucket.validate().is_ok());
+        for bad in [
+            "ab",
+            &"x".repeat(64),
+            "has space",
+            "has/slash",
+            "has\\backslash",
+        ] {
+            let m = NewBucketModel {
+                bucket_name: bad.to_string(),
+                ..Default::default()
+            };
+            assert!(m.validate().is_err(), "bucket '{bad}' should fail");
+        }
+
+        let mut regions = S3RegionsModel::default();
+        assert_eq!(regions.filtered_regions().len(), 15);
+        regions.filter = "tokyo".to_string();
+        assert_eq!(regions.filtered_regions().len(), 1);
+        assert_eq!(regions.filtered_regions()[0].code, "ap-northeast-1");
+        regions.filter = "EU-WEST".to_string();
+        assert_eq!(regions.filtered_regions().len(), 2);
+
+        let mut oauth = OAuthSheetModel {
+            auth_url: Some("https://auth.example.test".to_string()),
+            state_token: "st-1".to_string(),
+            code_verifier: Some("SECRET_PKCE_VERIFIER".to_string()),
+            auth_code: "SECRET_OAUTH_CODE".to_string(),
+            in_progress: true,
+            completed: true,
+            ..Default::default()
+        };
+        let dbg = format!("{oauth:?}");
+        let json = serde_json::to_string(&oauth).expect("oauth json");
+        assert!(!dbg.contains("SECRET_PKCE_VERIFIER") && !dbg.contains("SECRET_OAUTH_CODE"));
+        assert!(!json.contains("SECRET_PKCE_VERIFIER") && !json.contains("SECRET_OAUTH_CODE"));
+        oauth.reset();
+        assert!(!oauth.in_progress && !oauth.completed && oauth.auth_code.is_empty());
+
+        let cert = super::super::tools::CertificateSheetModel {
+            sha256_fingerprint: "SHA256:certfp".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cert.accept_policy(),
+            TlsTrustPolicy::allow_fingerprint("SHA256:certfp")
         );
         assert_eq!(
-            connect.ssh_key_path.as_deref(),
-            Some("/Users/dev/.ssh/id_ed25519")
+            super::super::tools::CertificateSheetModel::default().accept_policy(),
+            TlsTrustPolicy::SystemRootsStrict
         );
         assert_eq!(
-            connect.form_fields.sftp_key_path.as_deref(),
-            Some("/Users/dev/.ssh/id_ed25519")
+            super::super::tools::parse_unknown_ssh_host_key_error(
+                "unknown SSH host key SHA256:AbCdEf123 for [::1]:2222 rejected",
+                "fallback.test",
+                22,
+            ),
+            Some(("SHA256:AbCdEf123".to_string(), "::1".to_string(), 2222))
         );
-        connect.ssh_key_passphrase = Some("KEY_PW".to_string());
-        connect.form_fields.s3_secret_access_key = Some("S3_SEC".to_string());
-        connect.clear_secrets();
-        assert!(connect.password_or_token.is_none());
-        assert!(connect.ssh_key_passphrase.is_none());
-        assert!(connect.form_fields.s3_secret_access_key.is_none());
     }
 }

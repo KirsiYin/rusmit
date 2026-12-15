@@ -705,137 +705,278 @@ mod tests {
     use crate::keys::{KeyGenSpec, SshKeyLoader};
 
     #[test]
-    fn mismatch_yields_host_key_mismatch() {
-        let mut verifier = HostKeyVerifier::new(true);
-        verifier.known_hosts.push(HostKeyRecord {
-            host: "127.0.0.1:2222".to_string(),
-            key_type: SshKeyType::Ed25519,
-            fingerprint_sha256: "SHA256:expected_fp".to_string(),
-        });
+    fn known_hosts_matches_host_plain_bracketed_hashed_and_markers_matrix() {
+        let kp1 = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "host1").expect("gen1");
+        let pk1 = kp1.public_key().clone();
+        let pub_line = pk1.to_openssh().expect("openssh");
 
-        let err = verifier
-            .verify_known_hosts(&HostKeyRecord {
-                host: "127.0.0.1:2222".to_string(),
-                key_type: SshKeyType::Ed25519,
-                fingerprint_sha256: "SHA256:rogue_fp".to_string(),
-            })
-            .expect_err("mismatch must fail closed");
-        assert_eq!(err.kind, ErrorKind::HostKeyMismatch);
-    }
-
-    #[test]
-    fn sshfp_algorithm_mapping() {
         assert_eq!(
-            SshfpAlgorithm::from_rfc_code(4).expect("ed25519"),
-            SshfpAlgorithm::Ed25519
+            format_known_host_token("git.example.com", 22),
+            "git.example.com"
         );
-        assert_eq!(SshfpAlgorithm::Ed25519.to_key_type(), SshKeyType::Ed25519);
         assert_eq!(
-            SshfpAlgorithm::from_rfc_code(99)
-                .expect_err("invalid sshfp code")
+            format_known_host_token("git.example.com", 2222),
+            "[git.example.com]:2222"
+        );
+
+        let hashed_22 = hash_known_host_entry("alpha.example.com", 22);
+        let hashed_2222 = hash_known_host_entry("alpha.example.com", 2222);
+        assert!(hashed_22.starts_with("|1|"));
+
+        let raw = format!(
+            "# comment\n\n*.corp.test,!blocked.corp.test,[bastion.corp.test]:2022 {pub_line} trailing note\n{hashed_22} {pub_line}\n{hashed_2222} {pub_line}\n|1|bad_b64|bad {pub_line}\n@cert-authority *.ca.test {pub_line}\nunknown-alg AAAA\n"
+        );
+        let entries = parse_known_hosts(&raw).expect("parse known_hosts");
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].comment.as_deref(), Some("host1 trailing note"));
+        assert_eq!(entries[4].marker, KnownHostMarker::CertAuthority);
+
+        let match_cases = [
+            (0usize, "api.corp.test", 22u16, true),
+            (0, "blocked.corp.test", 22, false),
+            (0, "bastion.corp.test", 2022, true),
+            (0, "bastion.corp.test", 22, true),
+            (1, "alpha.example.com", 22, true),
+            (1, "alpha.example.com", 2222, false),
+            (2, "alpha.example.com", 2222, true),
+            (3, "alpha.example.com", 22, false),
+            (4, "node.ca.test", 22, true),
+        ];
+        let mut checked = 0usize;
+        for (idx, host, port, expected) in &match_cases {
+            assert_eq!(entries[*idx].matches_host(host, *port), *expected);
+            checked += 1;
+        }
+        assert_eq!(checked, match_cases.len());
+
+        assert_eq!(
+            parse_known_hosts("example.com ssh-ed25519 @@@corrupt@@@")
+                .unwrap_err()
                 .kind,
             ErrorKind::MalformedResponse
         );
     }
 
     #[test]
-    fn hashed_known_hosts_roundtrip_and_revoked_rejection() {
-        let kp1 = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "host1").expect("gen1");
-        let kp2 = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "host2").expect("gen2");
+    fn tofu_strict_pinned_revoked_and_default_known_hosts_matrix() {
+        let kp1 = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "h1").expect("gen1");
+        let kp2 = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "h2").expect("gen2");
         let pk1 = kp1.public_key().clone();
         let pk2 = kp2.public_key().clone();
 
-        let kh_path = std::env::temp_dir().join(format!(
-            "rusmit_kh_{}.txt",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-
-        let mut writer_verifier = HostKeyVerifier::new(true);
-        writer_verifier
-            .record_host_key(&kh_path, "127.0.0.1", 2222, &pk1, true)
-            .expect("record hashed host key");
-
-        let contents = std::fs::read_to_string(&kh_path).expect("read known_hosts");
-        assert!(contents.starts_with("|1|"));
-        assert!(!contents.contains("127.0.0.1"));
-
-        let mut reader_verifier = HostKeyVerifier::new(true);
-        reader_verifier
-            .load_known_hosts_file(&kh_path)
-            .expect("load hashed known_hosts");
+        // Safe non-panicking load_default_known_hosts + missing file returns Ok(0)
+        let mut def_v = HostKeyVerifier::from_strict_mode(StrictHostKeyChecking::AcceptNew);
+        let _ = def_v.load_default_known_hosts();
+        let kh_dir = std::env::temp_dir().join(format!("rusmit_kh_{}", OsRng.next_u64()));
         assert_eq!(
-            reader_verifier
-                .verify_presented_key("127.0.0.1", 2222, &pk1)
-                .expect("trusted"),
-            HostKeyDecision::Trusted
+            def_v
+                .load_known_hosts_file(&kh_dir.join("missing"))
+                .expect("missing"),
+            0
         );
 
-        let mismatch = reader_verifier
-            .verify_presented_key("127.0.0.1", 2222, &pk2)
-            .expect_err("changed key must fail closed");
-        assert_eq!(mismatch.kind, ErrorKind::HostKeyMismatch);
+        // check_known_hosts_only returns None for unknown, TOFU accepts, strict rejects
+        assert_eq!(
+            def_v
+                .check_known_hosts_only("new.test", 22, &pk1)
+                .expect("check"),
+            None
+        );
+        assert_eq!(
+            def_v
+                .verify_presented_key("new.test", 22, &pk1)
+                .expect("tofu"),
+            HostKeyDecision::AcceptedNew
+        );
+        let strict_empty = HostKeyVerifier::new(true);
+        assert_eq!(
+            strict_empty
+                .verify_presented_key("new.test", 22, &pk1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
 
-        // @revoked entry
-        let mut revoked_verifier = HostKeyVerifier::new(false);
-        let pub_line = pk2.to_openssh().expect("openssh");
-        revoked_verifier
-            .load_known_hosts_str(&format!("@revoked [127.0.0.1]:2222 {pub_line}\n"))
-            .expect("parse revoked");
-        let rev_err = revoked_verifier
-            .verify_presented_key("127.0.0.1", 2222, &pk2)
-            .expect_err("revoked key rejected");
-        assert_eq!(rev_err.kind, ErrorKind::HostKeyMismatch);
+        // record_host_key (unhashed without trailing newline, then hashed) + reload
+        let kh_path = kh_dir.join("known_hosts");
+        std::fs::create_dir_all(&kh_dir).expect("mkdir");
+        let pub1 = pk1.to_openssh().expect("pub1");
+        std::fs::write(&kh_path, format!("seed.test {pub1}")).expect("no trailing nl");
+        let mut writer = HostKeyVerifier::new(true);
+        writer
+            .record_host_key(&kh_path, "127.0.0.1", 2222, &pk1, true)
+            .expect("rec hashed");
+        writer
+            .record_host_key(&kh_path, "plain.test", 22, &pk1, false)
+            .expect("rec plain");
 
-        // @revoked entry even when an earlier Regular entry exists for the same key
-        let mut revoked_after_regular = HostKeyVerifier::new(true);
-        let pub_line1 = pk1.to_openssh().expect("openssh1");
-        revoked_after_regular
-            .load_known_hosts_str(&format!(
-                "bastion.test {pub_line1}\n@revoked bastion.test {pub_line1}\n"
-            ))
-            .expect("parse regular then revoked");
-        let rev_after_err = revoked_after_regular
-            .verify_presented_key("bastion.test", 22, &pk1)
-            .expect_err("later @revoked entry must override earlier regular entry");
-        assert_eq!(rev_after_err.kind, ErrorKind::HostKeyMismatch);
+        let mut reader = HostKeyVerifier::new(true);
+        assert_eq!(reader.load_known_hosts_file(&kh_path).expect("load"), 3);
+        assert_eq!(
+            reader
+                .check_known_hosts_only("127.0.0.1", 2222, &pk1)
+                .expect("known"),
+            Some(HostKeyDecision::Trusted)
+        );
+        assert_eq!(
+            reader
+                .verify_presented_key("127.0.0.1", 2222, &pk2)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
 
-        let _ = std::fs::remove_file(&kh_path);
+        // Pinned SHA256 fingerprint (OpenSSH Base64 & hex) & @revoked precedence over Regular
+        let mut pinned = HostKeyVerifier::new(true);
+        pinned.add_pinned_fingerprint(public_key_sha256_fingerprint(&pk1));
+        assert_eq!(
+            pinned
+                .check_known_hosts_only("any.host", 22, &pk1)
+                .expect("pin ok"),
+            Some(HostKeyDecision::Trusted)
+        );
+        assert_eq!(
+            pinned
+                .check_known_hosts_only("any.host", 22, &pk2)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
+
+        let mut rev = HostKeyVerifier::new(false);
+        rev.load_known_hosts_str(&format!("rev.test {pub1}\n@revoked rev.test {pub1}\n"))
+            .expect("rev");
+        assert_eq!(
+            rev.check_known_hosts_only("rev.test", 22, &pk1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
+
+        // Legacy verify_known_hosts path
+        assert!(writer.verify_known_hosts(&writer.known_hosts[0]).is_ok());
+        assert_eq!(
+            writer
+                .verify_known_hosts(&HostKeyRecord {
+                    host: "plain.test".into(),
+                    key_type: SshKeyType::Ed25519,
+                    fingerprint_sha256: "SHA256:rogue".into(),
+                })
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
+        let _ = std::fs::remove_dir_all(&kh_dir);
     }
 
     #[tokio::test]
-    async fn sshfp_resolver_verifies_sha1_and_sha256() {
+    async fn sshfp_dig_parsing_algorithm_mapping_and_dns_verification_matrix() {
+        let alg_cases = [
+            (1u8, SshfpAlgorithm::Rsa, SshKeyType::Rsa),
+            (2, SshfpAlgorithm::Dsa, SshKeyType::Dsa),
+            (3, SshfpAlgorithm::Ecdsa, SshKeyType::Ecdsa),
+            (4, SshfpAlgorithm::Ed25519, SshKeyType::Ed25519),
+        ];
+        for (code, alg, kt) in &alg_cases {
+            assert_eq!(SshfpAlgorithm::from_rfc_code(*code).unwrap(), *alg);
+            assert_eq!(alg.to_key_type(), *kt);
+            assert_eq!(SshfpAlgorithm::from_key_type(*kt), Some(*alg));
+        }
+        assert_eq!(
+            SshfpAlgorithm::from_key_type(SshKeyType::Ed25519Sk),
+            Some(SshfpAlgorithm::Ed25519)
+        );
+        assert_eq!(
+            SshfpAlgorithm::from_key_type(SshKeyType::EcdsaSk),
+            Some(SshfpAlgorithm::Ecdsa)
+        );
+        assert_eq!(SshfpAlgorithm::from_key_type(SshKeyType::Pkcs11), None);
+        assert_eq!(
+            SshfpAlgorithm::from_rfc_code(99).unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+
+        // parse_dig_sshfp_output matrix
+        let dig_out = "; <<>> DiG <<>>\n4 2 AB CD\n3 1 112233\nshortline\n";
+        let parsed_dig = parse_dig_sshfp_output(dig_out).expect("parse dig");
+        assert_eq!(parsed_dig.len(), 2);
+        assert_eq!(parsed_dig[0].algorithm, SshfpAlgorithm::Ed25519);
+        assert_eq!(parsed_dig[0].fingerprint_hex, "abcd");
+        assert!(parse_dig_sshfp_output("bad 2 aabb").is_err());
+        assert!(parse_dig_sshfp_output("4 bad aabb").is_err());
+
+        let v = HostKeyVerifier::new(true);
+        assert_eq!(
+            v.verify_sshfp(4, "AABB", "aabb").unwrap(),
+            SshfpAlgorithm::Ed25519
+        );
+        assert_eq!(
+            v.verify_sshfp(4, "AABB", "ccdd").unwrap_err().kind,
+            ErrorKind::HostKeyMismatch
+        );
+
+        // StaticMockSshfpResolver (SHA-1 & SHA-256) + SystemSshfpDnsResolver validation
         let kp = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "sshfp").expect("gen");
         let pk = kp.public_key();
         let wire = pk.to_bytes().expect("wire");
+        let sha1_hex = hex::encode(Sha1::digest(&wire));
         let sha256_hex = hex::encode(Sha256::digest(&wire));
 
         let mut resolver = StaticMockSshfpResolver::new();
+        let cancel = CancellationToken::new();
+        assert!(
+            verify_sshfp_for_key("empty.test", pk, &resolver, &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
         resolver.insert(
             "sshfp.example.com",
-            vec![SshfpRecord {
-                algorithm: SshfpAlgorithm::Ed25519,
-                digest_type: 2,
-                fingerprint_hex: sha256_hex,
-            }],
+            vec![
+                SshfpRecord {
+                    algorithm: SshfpAlgorithm::Ed25519,
+                    digest_type: 1,
+                    fingerprint_hex: sha1_hex,
+                },
+                SshfpRecord {
+                    algorithm: SshfpAlgorithm::Ed25519,
+                    digest_type: 2,
+                    fingerprint_hex: sha256_hex,
+                },
+            ],
         );
-        let cancel = CancellationToken::new();
         let matched = verify_sshfp_for_key("sshfp.example.com", pk, &resolver, &cancel)
             .await
-            .expect("sshfp verifies");
-        assert_eq!(matched, vec![SshfpAlgorithm::Ed25519]);
+            .unwrap();
+        assert_eq!(matched.len(), 2);
 
-        let kp_other = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "other").expect("gen2");
-        let err = verify_sshfp_for_key(
-            "sshfp.example.com",
-            kp_other.public_key(),
-            &resolver,
-            &cancel,
-        )
-        .await
-        .expect_err("wrong key fails sshfp");
-        assert_eq!(err.kind, ErrorKind::HostKeyMismatch);
+        let other = SshKeyLoader::generate_key(KeyGenSpec::Ed25519, "o").expect("gen2");
+        assert_eq!(
+            verify_sshfp_for_key("sshfp.example.com", other.public_key(), &resolver, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostKeyMismatch
+        );
+
+        let pre = CancellationToken::new();
+        pre.cancel();
+        assert_eq!(
+            resolver
+                .lookup_sshfp("sshfp.example.com", &pre)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            SystemSshfpDnsResolver
+                .lookup_sshfp("bad;host", &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
     }
 }

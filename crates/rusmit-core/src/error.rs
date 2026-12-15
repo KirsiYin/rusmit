@@ -173,14 +173,161 @@ impl From<std::io::Error> for RusmitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ErrorKind::*;
+
+    fn error_constructor_cases() -> Vec<(RusmitError, ErrorKind, bool)> {
+        vec![
+            (
+                RusmitError::auth_failed("bad creds"),
+                AuthenticationFailed,
+                false,
+            ),
+            (
+                RusmitError::permission_denied("denied"),
+                PermissionDenied,
+                false,
+            ),
+            (RusmitError::not_found("gone"), NotFound, false),
+            (RusmitError::already_exists("dup"), AlreadyExists, false),
+            (RusmitError::invalid_path("bad path"), InvalidPath, false),
+            (
+                RusmitError::malformed_response("garbled"),
+                MalformedResponse,
+                false,
+            ),
+            (
+                RusmitError::tls_untrusted("self-signed"),
+                TlsUntrusted,
+                false,
+            ),
+            (
+                RusmitError::host_key_mismatch("changed"),
+                HostKeyMismatch,
+                false,
+            ),
+            (
+                RusmitError::rate_limited(Some(1200), "slow down"),
+                RateLimited {
+                    retry_after_ms: Some(1200),
+                },
+                true,
+            ),
+            (
+                RusmitError::rate_limited(None, "throttled"),
+                RateLimited {
+                    retry_after_ms: None,
+                },
+                true,
+            ),
+            (RusmitError::timeout("deadline"), Timeout, true),
+            (RusmitError::cancelled("aborted"), Cancelled, false),
+            (RusmitError::network_io("reset"), NetworkIo, true),
+            (
+                RusmitError::new(QuotaExceeded, "disk full"),
+                QuotaExceeded,
+                false,
+            ),
+            (
+                RusmitError::unsupported("no op"),
+                UnsupportedOperation,
+                false,
+            ),
+            (
+                RusmitError::configuration_invalid("bad cfg"),
+                ConfigurationInvalid,
+                false,
+            ),
+            (RusmitError::new(Internal, "bug"), Internal, false),
+        ]
+    }
 
     #[test]
-    fn cancelled_is_not_retryable() {
-        let err = RusmitError::cancelled("operation aborted").with_retryable(true);
-        assert_eq!(err.kind, ErrorKind::Cancelled);
-        assert!(!err.retryable);
+    fn error_constructors_retryability_and_display_matrix() {
+        let cases = error_constructor_cases();
+        let mut checked = 0usize;
+        for (err, expected_kind, expected_retryable) in &cases {
+            assert_eq!(err.kind, *expected_kind);
+            assert_eq!(expected_kind.default_retryable(), *expected_retryable);
+            assert_eq!(err.retryable, *expected_retryable);
+            assert!(err.to_string().contains(&err.message));
+            checked += 1;
+        }
+        assert_eq!(checked, 17);
 
-        let err2 = RusmitError::new(ErrorKind::Cancelled, "user cancelled");
-        assert!(!err2.retryable);
+        let cancelled_forced = RusmitError::cancelled("user stop").with_retryable(true);
+        assert!(!cancelled_forced.retryable);
+        assert_eq!(cancelled_forced.to_string(), "Cancelled: user stop");
+
+        let overridden = RusmitError::not_found("transient")
+            .with_retryable(true)
+            .with_protocol_code("550")
+            .with_context("bucket", "assets")
+            .with_context("op", "HEAD");
+        assert!(overridden.retryable);
+        assert_eq!(overridden.protocol_code.as_deref(), Some("550"));
+        assert_eq!(
+            overridden
+                .redacted_context
+                .get("bucket")
+                .map(String::as_str),
+            Some("assets")
+        );
+        assert_eq!(overridden.to_string(), "NotFound (550): transient");
+
+        let downgraded = RusmitError::network_io("permanent").with_retryable(false);
+        assert!(!downgraded.retryable);
+    }
+
+    #[test]
+    fn io_error_mapping_and_serde_context_matrix() {
+        let io_cases = [
+            (std::io::ErrorKind::NotFound, ErrorKind::NotFound, false),
+            (
+                std::io::ErrorKind::PermissionDenied,
+                ErrorKind::PermissionDenied,
+                false,
+            ),
+            (
+                std::io::ErrorKind::AlreadyExists,
+                ErrorKind::AlreadyExists,
+                false,
+            ),
+            (std::io::ErrorKind::TimedOut, ErrorKind::Timeout, true),
+            (
+                std::io::ErrorKind::InvalidInput,
+                ErrorKind::InvalidPath,
+                false,
+            ),
+            (
+                std::io::ErrorKind::InvalidData,
+                ErrorKind::InvalidPath,
+                false,
+            ),
+            (
+                std::io::ErrorKind::ConnectionReset,
+                ErrorKind::NetworkIo,
+                true,
+            ),
+        ];
+
+        let mut mapped = 0usize;
+        for (io_kind, expected_kind, expected_retry) in &io_cases {
+            let err = RusmitError::from(std::io::Error::new(*io_kind, "io failure"));
+            assert_eq!(err.kind, *expected_kind);
+            assert_eq!(err.retryable, *expected_retry);
+            mapped += 1;
+        }
+        assert_eq!(mapped, io_cases.len());
+
+        let bare = RusmitError::configuration_invalid("missing port");
+        assert!(bare.redacted_context.is_empty());
+        assert_eq!(bare.protocol_code, None);
+        assert!(std::error::Error::source(&bare).is_none());
+
+        let rich = RusmitError::tls_untrusted("unpinned")
+            .with_protocol_code("TLS_CERT")
+            .with_context("host", "example.test");
+        assert_eq!(rich.clone(), rich);
+        assert_ne!(rich, bare);
     }
 }

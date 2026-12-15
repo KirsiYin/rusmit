@@ -1,0 +1,2037 @@
+{
+  "version": 1,
+  "created_at_epoch": 1797358383,
+  "total_fingerprints": 290,
+  "entries": {
+    "0018f16e97689523": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1388,
+      "message": "Duplicated logic block (17 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2471, crates/rusmit-protocols/src/oauth_providers.rs:3262"
+    },
+    "00475d2571d4ad98": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-core/src/archive.rs",
+      "line": 639,
+      "message": "Function `zip_meta_aes_extra_error_mapping_and_temp_guard_matrix` exceeds complexity budget (lines=104 > 100)."
+    },
+    "01b2fc038de3edc7": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/host_key.rs",
+      "line": 873,
+      "message": "Function `sshfp_dig_parsing_algorithm_mapping_and_dns_verification_matrix` exceeds complexity budget (lines=109 > 100)."
+    },
+    "023224328250e0b6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1123,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1350"
+    },
+    "02702274d407308b": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 167,
+      "message": "Function `AzureConnection.build_string_to_sign` exceeds complexity budget (params=8 > 7)."
+    },
+    "05095af834a26724": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp_parsers.rs",
+      "line": 368,
+      "message": "Duplicated logic block (18 lines) also appears in: crates/rusmit-protocols/src/ftp_parsers.rs:1033"
+    },
+    "05f421aea7016d24": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 410,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:442"
+    },
+    "06d96e62978bf239": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 14,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/ui/activity_hud.rs:194"
+    },
+    "070eb1b2417fd3e1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1478,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:1765, crates/rusmit-protocols/src/oauth_providers.rs:2747, crates/rusmit-protocols/src/oauth_providers.rs:3628"
+    },
+    "080cc8b12fa5fcaa": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-core/src/archive.rs",
+      "line": 858,
+      "message": "Function `local_zip_negative_missing_corrupt_zipslip_and_cancel_matrix` exceeds complexity budget (lines=128 > 100)."
+    },
+    "094c29b5294eb2d8": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 518,
+      "message": "Function `SingleLineTextElement.prepaint` exceeds complexity budget (lines=127 > 100)."
+    },
+    "0a2f61f493682046": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1404,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1120, crates/rusmit-protocols/src/s3.rs:1635, crates/rusmit-protocols/src/swift.rs:996"
+    },
+    "0a871b61c2fb5deb": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 456,
+      "message": "Function `UiInputs.new` exceeds complexity budget (lines=627 > 100)."
+    },
+    "0ac93bd01790cd72": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-testkit/src/mock_servers.rs",
+      "line": 1227,
+      "message": "Function `serve_mock_ftp_client` exceeds complexity budget (CC=28 > 18, lines=108 > 100)."
+    },
+    "0bb35ae7577d48fd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 882,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1240"
+    },
+    "0c916836d1e63b66": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 895,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1187, crates/rusmit-protocols/src/swift.rs:1265"
+    },
+    "0d0777f5f4eb7f5b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1333,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1565, crates/rusmit-protocols/src/azure.rs:1646, crates/rusmit-protocols/src/b2.rs:1025"
+    },
+    "0d8ef7c2c2e45cbd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2104,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4933"
+    },
+    "0db253ed9bf46d8f": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-queue/src/activity.rs",
+      "line": 1355,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-vfs/src/local_fs.rs:549"
+    },
+    "0de8aa461d6c9601": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 346,
+      "message": "Function `render_files_tab` exceeds complexity budget (lines=165 > 100)."
+    },
+    "0e5eee376aeb4b44": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 221,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-gpui/src/ui/preferences_window.rs:432"
+    },
+    "0f3a446ef0a242b1": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-vfs/src/path.rs",
+      "line": 101,
+      "message": "Function `vfs_path_parse_segments_parent_join_and_invalid_matrix` exceeds complexity budget (lines=107 > 100)."
+    },
+    "101272252e052017": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-cli/src/lib.rs",
+      "line": 484,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-favorites/src/url_action.rs:201"
+    },
+    "104e8c7073b9943c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 361,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/s3.rs:789, crates/rusmit-protocols/src/swift.rs:401"
+    },
+    "127b2a936b8214bd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/webdav.rs",
+      "line": 760,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:1126"
+    },
+    "132d13763d845afa": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 1783,
+      "message": "Function `render_context_menu_overlay` exceeds complexity budget (lines=105 > 100)."
+    },
+    "1350582393b635b5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1615,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:1947, crates/rusmit-protocols/src/oauth_providers.rs:3472"
+    },
+    "13b74e54cfe063de": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1319,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1011, crates/rusmit-protocols/src/s3.rs:1538, crates/rusmit-protocols/src/sftp.rs:665"
+    },
+    "159d3d52f05db5bc": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2283,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1655, crates/rusmit-protocols/src/oauth_providers.rs:822, crates/rusmit-protocols/src/s3.rs:2854"
+    },
+    "16549a3a24967fee": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-core/src/predicate.rs",
+      "line": 128,
+      "message": "Function `skip_predicate_all_rule_kinds_disabled_and_error_matrix` exceeds complexity budget (lines=104 > 100)."
+    },
+    "1655d92feb1500e3": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 700,
+      "message": "Function `render_job_row` exceeds complexity budget (CC=24 > 18, lines=222 > 100)."
+    },
+    "171e957105315d10": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2202,
+      "message": "Duplicated logic block (38 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2660"
+    },
+    "172369e7a49403d6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-cli/src/lib.rs",
+      "line": 826,
+      "message": "Duplicated logic block (26 lines) also appears in: crates/rusmit-cli/src/lib.rs:927"
+    },
+    "17ed161c0487607c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 738,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-sync/src/compare.rs:972"
+    },
+    "188e141fcbef624c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/servers_view.rs",
+      "line": 421,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-gpui/src/ui/sync_view.rs:66"
+    },
+    "18b394665efd8307": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1769,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1821"
+    },
+    "18de8ccab6d773fd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 38,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:60"
+    },
+    "193b0592221ad988": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 522,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/engine.rs:538"
+    },
+    "1a24f8c833e6ae42": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 2788,
+      "message": "Function `RootWindowView.execute_menu_command` exceeds complexity budget (CC=42 > 18, lines=206 > 100)."
+    },
+    "1b5b5989fef62729": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3971,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4939"
+    },
+    "1bbed3c5f572f514": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3816,
+      "message": "Duplicated logic block (22 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4816"
+    },
+    "1bc2b6267f1f8c66": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/tools_sheets.rs",
+      "line": 520,
+      "message": "Function `render_view_options_popover` exceeds complexity budget (lines=331 > 100)."
+    },
+    "1d3d162b473f81ee": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 1152,
+      "message": "Function `CodeEditorInput.render` exceeds complexity budget (lines=137 > 100)."
+    },
+    "1d6231cf59518b78": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1096,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1375"
+    },
+    "1d9898dc7731adc9": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 46,
+      "message": "Function `render_dual_pane_workspace` exceeds complexity budget (lines=146 > 100)."
+    },
+    "1fc15a0f8c09cf08": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/webdav.rs",
+      "line": 957,
+      "message": "Duplicated logic block (21 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:1003"
+    },
+    "2396de44a143b6cb": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1416,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:879"
+    },
+    "23bdf0cd252d5fa6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1960,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1481"
+    },
+    "23fb5b623a23d08b": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/auth.rs",
+      "line": 1535,
+      "message": "Function `ssh_auth_pipeline_authenticate_all_stages_and_failure_ordering` exceeds complexity budget (lines=170 > 100)."
+    },
+    "258d935cd2453bb9": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 158,
+      "message": "Function `SigV4Signer.sign_request` exceeds complexity budget (params=12 > 7)."
+    },
+    "26132d060fc1f9f7": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/sftp.rs",
+      "line": 956,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/sftp.rs:1040"
+    },
+    "26166f075e50e681": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1117,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1542"
+    },
+    "277e1cab135eb472": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/tools_sheets.rs",
+      "line": 138,
+      "message": "Function `render_go_to_folder_sheet` exceeds complexity budget (lines=148 > 100)."
+    },
+    "280e1e0a3eac02f1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 841,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-gpui/src/ui/browser_pane.rs:1057"
+    },
+    "2830b9a713aa5e79": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 178,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-protocols/src/b2.rs:322"
+    },
+    "2b063865f9e6091a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1641,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1304, crates/rusmit-protocols/src/ftp.rs:1849, crates/rusmit-protocols/src/oauth_providers.rs:1942"
+    },
+    "2dceee02c765c9fd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp_parsers.rs",
+      "line": 657,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/ftp_parsers.rs:1346, crates/rusmit-protocols/src/ftp_parsers.rs:1417"
+    },
+    "2e15f582669dbb06": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/bundle.rs",
+      "line": 727,
+      "message": "Function `verify_bundle_cleanroom` exceeds complexity budget (lines=110 > 100)."
+    },
+    "2fcf690907ad14bd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-ssh/src/auth.rs",
+      "line": 176,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-ssh/src/auth.rs:245"
+    },
+    "2fdd1c1875cb60f5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3456,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4520, crates/rusmit-protocols/src/oauth_providers.rs:4547, crates/rusmit-protocols/src/oauth_providers.rs:4634"
+    },
+    "31d7a05e9dba2577": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 797,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/swift.rs:956"
+    },
+    "3429da280163c5be": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1657,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3512"
+    },
+    "3469c01bd4dd8ae5": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 2301,
+      "message": "Function `engine_local_filesystem_archive_hash_chmod_and_batch_rename` exceeds complexity budget (lines=109 > 100)."
+    },
+    "350c1b19240365ea": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 1856,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-gpui/src/ui/mod.rs:1893"
+    },
+    "35e1b9243d0a150e": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 2417,
+      "message": "Function `map_s3_error_response` exceeds complexity budget (CC=20 > 18)."
+    },
+    "36a5090a5f2774f1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3284,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4390"
+    },
+    "396c889ee907c374": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 161,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:808"
+    },
+    "39b4f81328ad461e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 392,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:426"
+    },
+    "3b813d050f68496b": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 2550,
+      "message": "Function `RootWindowView.submit_connect_sheet` exceeds complexity budget (lines=101 > 100)."
+    },
+    "3bd97e4ae5b6031a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1797,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1857"
+    },
+    "3d1fb23b6239aca0": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2047,
+      "message": "Duplicated logic block (26 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2466"
+    },
+    "3d37634aef2c15c2": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/vault.rs",
+      "line": 552,
+      "message": "Duplicated logic block (18 lines) also appears in: crates/rusmit-sync/src/vault.rs:627"
+    },
+    "3e3df78efe0f475d": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-vfs/src/local_fs.rs",
+      "line": 951,
+      "message": "Function `symlinks_chmod_archive_unarchive_trash_nodes_to_and_errors_matrix` exceeds complexity budget (lines=144 > 100)."
+    },
+    "3ee0ca19ba9222c9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1928,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2360"
+    },
+    "4321c7f640c80e28": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 245,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-gpui/src/ui/batch_rename_sheet.rs:135, crates/rusmit-gpui/src/ui/connect_sheet.rs:395, crates/rusmit-gpui/src/ui/connect_sheet.rs:472"
+    },
+    "4391c912c74c0c05": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/toolbar.rs",
+      "line": 9,
+      "message": "Function `render_toolbar` exceeds complexity budget (lines=644 > 100)."
+    },
+    "43d22c7173043648": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 347,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-gpui/src/ui/preferences_window.rs:771, crates/rusmit-gpui/src/ui/preferences_window.rs:943, crates/rusmit-gpui/src/ui/preferences_window.rs:1076"
+    },
+    "4435a6ed2e43f9b7": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 3023,
+      "message": "Function `RootWindowView.render_active_sheet_overlay` exceeds complexity budget (CC=28 > 18)."
+    },
+    "452a72a6b5daa060": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2526,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4422"
+    },
+    "45becad1200c0f01": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/rest.rs",
+      "line": 606,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/rest.rs:653"
+    },
+    "45e1c571cbbe63c9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 1289,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-sync/src/compare.rs:1340"
+    },
+    "45e82f08d657823b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/factory.rs",
+      "line": 380,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/factory.rs:399, crates/rusmit-protocols/src/factory.rs:418, crates/rusmit-protocols/src/factory.rs:438"
+    },
+    "491600472a20b641": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 463,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/s3.rs:809"
+    },
+    "4cef6bec9e03bd00": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-testkit/src/docker.rs",
+      "line": 577,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-testkit/src/docker.rs:761"
+    },
+    "4f26dec0b5087ff6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/batch_rename_sheet.rs",
+      "line": 51,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-gpui/src/ui/connect_sheet.rs:63"
+    },
+    "4f34fb23dc5b53f6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 805,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-protocols/src/swift.rs:843, crates/rusmit-protocols/src/swift.rs:928"
+    },
+    "4f3ecd88db0a5032": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-cli/src/lib.rs",
+      "line": 607,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-cli/src/lib.rs:642, crates/rusmit-cli/src/lib.rs:1531"
+    },
+    "4f40421c6a639a89": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-cli/src/lib.rs",
+      "line": 408,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:278"
+    },
+    "51e813470faec8e1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 332,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:961"
+    },
+    "5242d4c2cfe1a446": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 778,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-protocols/src/azure.rs:832"
+    },
+    "52cf5795b63ac4ce": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 1515,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-gpui/src/engine.rs:1638"
+    },
+    "555cd978dddaf1eb": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-favorites/src/store.rs",
+      "line": 680,
+      "message": "Function `json_store_crud_ordering_duplicate_upsert_secrets_and_errors_matrix` exceeds complexity budget (lines=123 > 100)."
+    },
+    "55e40f68804501b5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 3038,
+      "message": "Duplicated logic block (28 lines) also appears in: crates/rusmit-gpui/src/ui/mod.rs:3069, crates/rusmit-gpui/src/ui/mod.rs:3087"
+    },
+    "56d4786e64eab492": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1322,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1342, crates/rusmit-protocols/src/ftp.rs:1364, crates/rusmit-protocols/src/ftp.rs:1376"
+    },
+    "5728dfc1cb9fd4aa": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 2875,
+      "message": "Function `bucket_part_size_role_arn_and_sigv4_signing_matrix` exceeds complexity budget (lines=101 > 100)."
+    },
+    "58b56fd8a41a81dc": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 1148,
+      "message": "Function `render_column_view` exceeds complexity budget (lines=194 > 100)."
+    },
+    "5a8ff590b98dae8a": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/lib.rs",
+      "line": 358,
+      "message": "Function `isolated_engine_vfs_favorites_url_bonjour_and_ssh_matrix` exceeds complexity budget (lines=124 > 100)."
+    },
+    "5c789698eab4b1bc": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 427,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/s3.rs:857, crates/rusmit-protocols/src/swift.rs:512"
+    },
+    "5c8000bcd7846651": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/theme.rs",
+      "line": 292,
+      "message": "Function `paint_icon` exceeds complexity budget (CC=39 > 18, lines=269 > 100)."
+    },
+    "5c8aa5e7f1ec2784": {
+      "rule_id": "builtin.unused-export",
+      "category": "deadcode",
+      "file": "crates/rusmit-gpui/src/bundle.rs",
+      "line": 909,
+      "message": "Exported function `package_app_bundle` has 0 production AST references across the repository."
+    },
+    "5ce26fbb197091c1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1640,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3488"
+    },
+    "5da94bbb2a1f5a7e": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 770,
+      "message": "Function `render_transfers_tab` exceeds complexity budget (lines=171 > 100)."
+    },
+    "5e8245f698f24f82": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 703,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/engine.rs:824"
+    },
+    "5ee9c78d7ca64a1d": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 2339,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1417"
+    },
+    "60e9ca1f9e2fa6a3": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/config.rs",
+      "line": 390,
+      "message": "Function `apply_entry_directive` exceeds complexity budget (CC=22 > 18)."
+    },
+    "61c473b9be217d03": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2013,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:4879"
+    },
+    "6305e130789706a3": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-sync/src/vault.rs",
+      "line": 1393,
+      "message": "Function `local_and_git_workdir_sync_cursor_roundtrip_and_redaction` exceeds complexity budget (lines=106 > 100)."
+    },
+    "63a663adbcb55890": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 1630,
+      "message": "Function `render_modal_overlay` exceeds complexity budget (lines=103 > 100, params=8 > 7)."
+    },
+    "652163b95a20d798": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/state/tools.rs",
+      "line": 177,
+      "message": "Function `BatchRenameModel.recompute_preview` exceeds complexity budget (lines=110 > 100)."
+    },
+    "655a3b861f7e6424": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 1476,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1583"
+    },
+    "65ded73341bbfdf1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 1523,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1607"
+    },
+    "665c91612ea06a04": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2383,
+      "message": "Function `endpoint_resolution_error_mapping_and_xml_parsers_matrix` exceeds complexity budget (lines=130 > 100)."
+    },
+    "667f2086402e6b18": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/servers_view.rs",
+      "line": 680,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/ftp_parsers.rs:43, crates/rusmit-protocols/src/protocol.rs:23, crates/rusmit-protocols/src/protocol.rs:39"
+    },
+    "68c1ecc4866bbffa": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 2457,
+      "message": "Duplicated logic block (24 lines) also appears in: crates/rusmit-sync/src/compare.rs:2538"
+    },
+    "6a4598e1b9cf1cbb": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1885,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1520"
+    },
+    "6a6b19ff88a43982": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3364,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3552, crates/rusmit-protocols/src/oauth_providers.rs:3591, crates/rusmit-protocols/src/oauth_providers.rs:3647"
+    },
+    "6a941ceb39c91d54": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 644,
+      "message": "Duplicated logic block (33 lines) also appears in: crates/rusmit-protocols/src/azure.rs:712"
+    },
+    "6af269b9295f1511": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-cli/src/lib.rs",
+      "line": 450,
+      "message": "Function `map_url_scheme_to_protocol` exceeds complexity budget (CC=22 > 18)."
+    },
+    "6b8b4041e360ad61": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-testkit/src/docker.rs",
+      "line": 689,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-testkit/src/docker.rs:749"
+    },
+    "6e4926f4e422428a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 505,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:1108"
+    },
+    "6ebc8bc70cae8f33": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1560,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1240, crates/rusmit-protocols/src/ftp.rs:1789, crates/rusmit-protocols/src/oauth_providers.rs:1912"
+    },
+    "6fb56655bf132262": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 942,
+      "message": "Function `render_cloud_tab` exceeds complexity budget (lines=132 > 100)."
+    },
+    "70bbe346f5da05af": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-queue/src/activity.rs",
+      "line": 1280,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-queue/src/activity.rs:1444, crates/rusmit-queue/src/activity.rs:1645"
+    },
+    "738d94ec5d01e84c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 246,
+      "message": "Duplicated logic block (33 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1190"
+    },
+    "748eaa2bae636080": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-favorites/src/url_action.rs",
+      "line": 240,
+      "message": "Function `url_parsing_protocols_percent_encoding_port_defaults_and_schemes_matrix` exceeds complexity budget (lines=133 > 100)."
+    },
+    "74c6e6d9c5337f8d": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 1279,
+      "message": "Function `render_sync_vault_tab` exceeds complexity budget (lines=237 > 100)."
+    },
+    "74f429b97d2a527d": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 2315,
+      "message": "Function `RootWindowView.handle_pane_drop` exceeds complexity budget (lines=142 > 100)."
+    },
+    "7514076c1278c029": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2300,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2686"
+    },
+    "76181959d16ea293": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 193,
+      "message": "Function `render_single_pane` exceeds complexity budget (lines=371 > 100)."
+    },
+    "774d40ce4343c9c6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 215,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/ui/browser_pane.rs:787, crates/rusmit-gpui/src/ui/browser_pane.rs:1578, crates/rusmit-gpui/src/ui/mod.rs:2474"
+    },
+    "7753a910b2095fa3": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/protocol.rs",
+      "line": 200,
+      "message": "Function `ProtocolKind.from_sdef_code` exceeds complexity budget (CC=22 > 18)."
+    },
+    "77a541ffca43400c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1946,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1564, crates/rusmit-protocols/src/swift.rs:1467"
+    },
+    "78a1707cce3c53db": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 715,
+      "message": "Function `render_new_bucket_sheet` exceeds complexity budget (lines=188 > 100)."
+    },
+    "78b95f27a05e167c": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/ftp_parsers.rs",
+      "line": 201,
+      "message": "Function `parse_unix_mode_string` exceeds complexity budget (CC=21 > 18)."
+    },
+    "798ff82fef4c1409": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 219,
+      "message": "Function `AzureConnection.build_authorization_header` exceeds complexity budget (params=9 > 7)."
+    },
+    "7a3310626a8b841f": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/protocol.rs",
+      "line": 177,
+      "message": "Function `ProtocolKind.sdef_code` exceeds complexity budget (CC=20 > 18)."
+    },
+    "7a5e2f534d3d9086": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1747,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1815, crates/rusmit-protocols/src/azure.rs:2088"
+    },
+    "7b1a06e492511680": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 213,
+      "message": "Function `SigV4Signer.presign_url` exceeds complexity budget (params=11 > 7)."
+    },
+    "7b89489182c20447": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/session.rs",
+      "line": 1659,
+      "message": "Function `proxy_jump_multihop_pkcs11_sk_and_host_key_mismatch_matrix` exceeds complexity budget (lines=111 > 100)."
+    },
+    "7d309338ae1e0c78": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 344,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:973"
+    },
+    "7d40c130949d7a00": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 1084,
+      "message": "Function `UiInputs.all_text_inputs` exceeds complexity budget (lines=179 > 100)."
+    },
+    "7df3791a58e64a79": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3520,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3980"
+    },
+    "7e0deb1df4996dd9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-testkit/src/docker.rs",
+      "line": 383,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-testkit/src/docker.rs:397"
+    },
+    "7e55d2a7e75778a6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1545,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3396, crates/rusmit-protocols/src/oauth_providers.rs:4496"
+    },
+    "7f6ecc6ce5f32718": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 4135,
+      "message": "Function `headless_menu_command_dispatch_covers_views_and_sheets` exceeds complexity budget (lines=114 > 100)."
+    },
+    "7f7ef3803f6d7b9b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 473,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-gpui/src/ui/connect_sheet.rs:1097"
+    },
+    "7fb79cef8b346eb9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/theme.rs",
+      "line": 403,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/ui/theme.rs:537"
+    },
+    "8029d63bb75d221d": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1240,
+      "message": "Duplicated logic block (17 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:696"
+    },
+    "80582c892cb63ad2": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 1073,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-gpui/src/ui/browser_pane.rs:1493, crates/rusmit-gpui/src/ui/servers_view.rs:223"
+    },
+    "828e2b57430f7852": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1666,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2132"
+    },
+    "82b091767caeaa56": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 1025,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1058"
+    },
+    "83054314c6cfe8d0": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 498,
+      "message": "Function `render_conflict_sheet` exceeds complexity budget (lines=201 > 100)."
+    },
+    "8329f76833effeb3": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 13,
+      "message": "Function `render_connect_sheet` exceeds complexity budget (lines=701 > 100)."
+    },
+    "83689f64d9c1d1fc": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/webdav.rs",
+      "line": 855,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:897, crates/rusmit-protocols/src/webdav.rs:924, crates/rusmit-protocols/src/webdav.rs:953"
+    },
+    "85ebf40b8dfbf0e0": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 1321,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1890"
+    },
+    "867897d6c1f8b757": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/theme.rs",
+      "line": 470,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/ui/theme.rs:541"
+    },
+    "86ae231f1c5dfe81": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 481,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-protocols/src/s3.rs:830, crates/rusmit-protocols/src/swift.rs:482"
+    },
+    "86c5028d3d58bc00": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/remote_editor_view.rs",
+      "line": 312,
+      "message": "Function `render_quicklook_overlay` exceeds complexity budget (lines=148 > 100)."
+    },
+    "86d0ce51531c144a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2276,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1648, crates/rusmit-protocols/src/s3.rs:2847"
+    },
+    "875f676060c3342c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/sftp.rs",
+      "line": 532,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/sftp.rs:567, crates/rusmit-protocols/src/sftp.rs:610, crates/rusmit-protocols/src/sftp.rs:702"
+    },
+    "8b8bed830be5d5de": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 1063,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/engine.rs:1075"
+    },
+    "8bfc4ac3a97a095d": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1249,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/b2.rs:972, crates/rusmit-protocols/src/s3.rs:1491"
+    },
+    "8d56a96a58ff4200": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-testkit/src/mock_servers.rs",
+      "line": 923,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-testkit/src/mock_servers.rs:967"
+    },
+    "8f0b75b30d1d8e01": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1230,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1470"
+    },
+    "8f1051c3693262b8": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 1020,
+      "message": "Function `render_icon_view` exceeds complexity budget (lines=123 > 100)."
+    },
+    "8ff4022c69ab9142": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 379,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/s3.rs:708, crates/rusmit-protocols/src/swift.rs:430"
+    },
+    "9048281cf74ed3cd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/theme.rs",
+      "line": 390,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/ui/theme.rs:475, crates/rusmit-gpui/src/ui/theme.rs:517"
+    },
+    "923353b174b6c7b8": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 397,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:1021"
+    },
+    "93205e1337369d7d": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1592,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:1918, crates/rusmit-protocols/src/oauth_providers.rs:3444, crates/rusmit-protocols/src/oauth_providers.rs:3791"
+    },
+    "93751fc3b689fb71": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1708,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3580"
+    },
+    "943790ff5c875b2e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 1542,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1426"
+    },
+    "948b68e2836ca9a1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 866,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/swift.rs:1074"
+    },
+    "94b792bafae8b302": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1417,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1133, crates/rusmit-protocols/src/s3.rs:1648, crates/rusmit-protocols/src/swift.rs:1009"
+    },
+    "94c10ba2640f4614": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/rest.rs",
+      "line": 668,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:1186"
+    },
+    "95ad133b17ad5fbf": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 273,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/b2.rs:599"
+    },
+    "95c0b31fefae4ca2": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2598,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2625"
+    },
+    "96e77f37c94aed04": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 704,
+      "message": "Function `render_outline_view` exceeds complexity budget (lines=254 > 100)."
+    },
+    "9836270365d24807": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 3820,
+      "message": "Function `dispatch_menu_command` exceeds complexity budget (CC=53 > 18, lines=262 > 100)."
+    },
+    "98a1b57b84c2e2a0": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1972,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1577, crates/rusmit-protocols/src/s3.rs:2395, crates/rusmit-protocols/src/swift.rs:1506"
+    },
+    "99efd18036dff664": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 891,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:890"
+    },
+    "9a47eb305e189ec9": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 2758,
+      "message": "Function `parse_sts_assume_role_xml` exceeds complexity budget (CC=19 > 18)."
+    },
+    "9af7c1f72e93104f": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-core/src/trust.rs",
+      "line": 153,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-testkit/src/docker.rs:157"
+    },
+    "9c85742f6b7ea773": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/sync_view.rs",
+      "line": 13,
+      "message": "Function `render_sync_sheet` exceeds complexity budget (lines=436 > 100)."
+    },
+    "9d479bca5f83ecb0": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/lib.rs",
+      "line": 484,
+      "message": "Function `isolated_engine_remote_editor_staging_queue_and_sync_matrix` exceeds complexity budget (lines=143 > 100)."
+    },
+    "9db5611e68908e8e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1584,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1817, crates/rusmit-protocols/src/swift.rs:1205"
+    },
+    "9fbdd7e1a9df7442": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 169,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/azure.rs:222"
+    },
+    "9fd1aac74a4da027": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/servers_view.rs",
+      "line": 373,
+      "message": "Function `render_favorites_editor_sheet` exceeds complexity budget (lines=302 > 100)."
+    },
+    "a0ec31054895a65f": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3140,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3288, crates/rusmit-protocols/src/oauth_providers.rs:3380, crates/rusmit-protocols/src/oauth_providers.rs:3565"
+    },
+    "a262a44a95f4da25": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-testkit/src/mock_servers.rs",
+      "line": 1744,
+      "message": "Function `mock_oauth_cloud_drives_and_ftp_server_roundtrip` exceeds complexity budget (lines=131 > 100)."
+    },
+    "a31617a43c700ca5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1736,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1802, crates/rusmit-protocols/src/azure.rs:2075, crates/rusmit-protocols/src/s3.rs:2512"
+    },
+    "a575d0d844bd80b7": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-queue/src/activity.rs",
+      "line": 192,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-queue/src/activity.rs:209, crates/rusmit-queue/src/activity.rs:226"
+    },
+    "a747cb619ddfccb6": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 205,
+      "message": "Function `build_app_menus` exceeds complexity budget (lines=123 > 100)."
+    },
+    "a76652a94d34f702": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/sftp.rs",
+      "line": 752,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:991"
+    },
+    "a7ad4c905b124ab5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1326,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1800, crates/rusmit-protocols/src/ftp.rs:1860"
+    },
+    "a8294c5725c50b7b": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 14,
+      "message": "Function `render_activity_popover` exceeds complexity budget (lines=179 > 100)."
+    },
+    "a8e4e883f7a085e5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1428,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1144, crates/rusmit-protocols/src/s3.rs:1659"
+    },
+    "a907192ba7227ecb": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 2623,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-vfs/src/local_fs.rs:483, crates/rusmit-vfs/src/local_fs.rs:510"
+    },
+    "acc6e0d3b7f05ed1": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 495,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/b2.rs:729"
+    },
+    "ace3e2bfaaea0898": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/factory.rs",
+      "line": 493,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/factory.rs:534"
+    },
+    "addcfeaddc1bba29": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-queue/src/activity.rs",
+      "line": 1244,
+      "message": "Duplicated logic block (18 lines) also appears in: crates/rusmit-queue/src/activity.rs:1412, crates/rusmit-queue/src/activity.rs:1599"
+    },
+    "ae6ef54b0dae6243": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-ssh/src/session.rs",
+      "line": 627,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-ssh/src/session.rs:1065"
+    },
+    "b102432a45a54355": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-core/src/mime.rs",
+      "line": 7,
+      "message": "Function `MimeTypeRegistry.classify_extension` exceeds complexity budget (CC=60 > 18)."
+    },
+    "b1491ced15eef443": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp_parsers.rs",
+      "line": 818,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/ftp_parsers.rs:1258"
+    },
+    "b2a2912efb607fc6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/swift.rs",
+      "line": 563,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/swift.rs:778"
+    },
+    "b2a3a5f4e6ed48ff": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 3108,
+      "message": "Function `RootWindowView.render` exceeds complexity budget (lines=671 > 100)."
+    },
+    "b2ae2d6bbc5e124e": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/browser_pane.rs",
+      "line": 1347,
+      "message": "Function `render_gallery_view` exceeds complexity budget (lines=215 > 100)."
+    },
+    "b342b3697b089e67": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/connection.rs",
+      "line": 307,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1879, crates/rusmit-protocols/src/sftp.rs:1083"
+    },
+    "b366540eeb05103c": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 1288,
+      "message": "Function `render_oauth_status_sheet` exceeds complexity budget (lines=295 > 100)."
+    },
+    "b3f3288e345205df": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/sftp.rs",
+      "line": 685,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/sftp.rs:852"
+    },
+    "b47bda4cd27bc371": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 381,
+      "message": "Function `render_group_error_sheet` exceeds complexity budget (lines=116 > 100)."
+    },
+    "b4bedb395f014a9b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 1210,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/swift.rs:606"
+    },
+    "b680b6fea177d1c6": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/state/mod.rs",
+      "line": 96,
+      "message": "Function `ShortcutRegistry.default_clean_room` exceeds complexity budget (lines=363 > 100)."
+    },
+    "b8a2c16060e80ad0": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 1517,
+      "message": "Function `render_welcome_sheet` exceeds complexity budget (lines=132 > 100)."
+    },
+    "b91ddb438cdf7637": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/host_key.rs",
+      "line": 761,
+      "message": "Function `tofu_strict_pinned_revoked_and_default_known_hosts_matrix` exceeds complexity budget (lines=110 > 100)."
+    },
+    "b935f383fe212b27": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1776,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3639"
+    },
+    "b9ff9c0c238929f8": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2194,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2652"
+    },
+    "ba5955937d598588": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/rest.rs",
+      "line": 667,
+      "message": "Duplicated logic block (23 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:1185"
+    },
+    "ba693f2f55cc5ebc": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1079,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/b2.rs:760, crates/rusmit-protocols/src/swift.rs:658"
+    },
+    "bb6893cddd0524bb": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 975,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:796"
+    },
+    "bb749eafbcf328b4": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 597,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-gpui/src/engine.rs:1099"
+    },
+    "bb9e0750ff1a6a60": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 757,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/ui/mod.rs:3402"
+    },
+    "bd4043d950c4fb24": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/servers_view.rs",
+      "line": 10,
+      "message": "Function `render_servers_view_sheet` exceeds complexity budget (lines=362 > 100)."
+    },
+    "be1c949d1909f1df": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/main.rs",
+      "line": 164,
+      "message": "Function `run_smoke_ui_audit` exceeds complexity budget (lines=411 > 100)."
+    },
+    "c2851249dd70f4f0": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/bundle.rs",
+      "line": 656,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/bundle.rs:668"
+    },
+    "c5f49da2aa86f08b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/widgets.rs",
+      "line": 370,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/ui/widgets.rs:402, crates/rusmit-gpui/src/ui/widgets.rs:997, crates/rusmit-gpui/src/ui/widgets.rs:1026"
+    },
+    "c63f8fbac6431961": {
+      "rule_id": "builtin.import-cycle",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 1,
+      "message": "Circular runtime import detected (15 files): crates/rusmit-gpui/src/ui/activity_hud.rs -> crates/rusmit-gpui/src/ui/mod.rs -> crates/rusmit-gpui/src/ui/activity_hud.rs"
+    },
+    "c6f9256f96ba1ac5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 985,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1049, crates/rusmit-protocols/src/b2.rs:1340, crates/rusmit-protocols/src/s3.rs:1916"
+    },
+    "c78d78f04fc92997": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/servers_view.rs",
+      "line": 676,
+      "message": "Function `protocol_short_label` exceeds complexity budget (CC=20 > 18)."
+    },
+    "c80bbc530078cd2e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-queue/src/activity.rs",
+      "line": 1061,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-sync/src/compare.rs:2189"
+    },
+    "c8b350cef4bddf19": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/remote_editor_view.rs",
+      "line": 15,
+      "message": "Function `render_remote_editor_sheet` exceeds complexity budget (lines=296 > 100)."
+    },
+    "c8c80502879985a0": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/activity_hud.rs",
+      "line": 194,
+      "message": "Function `render_activity_window_sheet` exceeds complexity budget (lines=186 > 100)."
+    },
+    "cb39647e7afd3b94": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 512,
+      "message": "Function `render_keys_tab` exceeds complexity budget (lines=257 > 100)."
+    },
+    "cc34d49639e2fdf6": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1402,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3276"
+    },
+    "cdc712e80067cde6": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-ssh/src/auth.rs",
+      "line": 1268,
+      "message": "Function `sk_signer_presence_pkcs11_add_key_and_dynamic_backend_matrix` exceeds complexity budget (lines=144 > 100)."
+    },
+    "ce454f2a87944445": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 1326,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-sync/src/compare.rs:1377"
+    },
+    "ce9ec13e403249d6": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/tools_sheets.rs",
+      "line": 12,
+      "message": "Function `render_raw_command_sheet` exceeds complexity budget (lines=125 > 100)."
+    },
+    "cf5555da4144bd48": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 1123,
+      "message": "Function `render_certificate_trust_sheet` exceeds complexity budget (lines=164 > 100)."
+    },
+    "d13676d542d64345": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-core/src/mime.rs",
+      "line": 102,
+      "message": "Function `mime_and_uttype_extension_and_path_matrix` exceeds complexity budget (lines=105 > 100)."
+    },
+    "d30711d7dc775e64": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1769,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/azure.rs:2115"
+    },
+    "d4d92d5736226243": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-core/src/trust.rs",
+      "line": 482,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-core/src/trust.rs:536"
+    },
+    "d5ec439f4d119e0b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 225,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1170"
+    },
+    "d6fcf46660bab18e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1258,
+      "message": "Duplicated logic block (18 lines) also appears in: crates/rusmit-protocols/src/azure.rs:1285"
+    },
+    "d876c044ef09381f": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2033,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1635, crates/rusmit-protocols/src/s3.rs:2454"
+    },
+    "d89640ac2077def9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1025,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-protocols/src/b2.rs:701, crates/rusmit-protocols/src/s3.rs:1309"
+    },
+    "d95137e53c2f15a5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2022,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1624"
+    },
+    "d9faab25f2be85fe": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1647,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1712"
+    },
+    "dd8e9809f27d31fe": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 729,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-sync/src/compare.rs:961"
+    },
+    "dda2209c94e9f724": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1597,
+      "message": "Duplicated logic block (42 lines) also appears in: crates/rusmit-protocols/src/b2.rs:1260, crates/rusmit-protocols/src/s3.rs:1830, crates/rusmit-protocols/src/swift.rs:1216"
+    },
+    "de802ffab5b6b108": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2078,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2515"
+    },
+    "e00f91f8312504a4": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1434,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1665"
+    },
+    "e0233a9097344770": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1994,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2417"
+    },
+    "e0e4007f6634d3c1": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 2412,
+      "message": "Function `engine_remote_vfs_commands_and_transcript_lifecycle` exceeds complexity budget (lines=138 > 100)."
+    },
+    "e1d3574513b142d9": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 716,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-sync/src/compare.rs:1173"
+    },
+    "e1ee745000f55843": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 904,
+      "message": "Function `render_s3_regions_sheet` exceeds complexity budget (lines=120 > 100)."
+    },
+    "e31d5e95872d9908": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/inspector_sheet.rs",
+      "line": 137,
+      "message": "Function `render_get_info_body` exceeds complexity budget (lines=328 > 100)."
+    },
+    "e3980d3355c1e6bd": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 157,
+      "message": "Duplicated logic block (16 lines) also appears in: crates/rusmit-gpui/src/ui/connect_sheet.rs:198, crates/rusmit-gpui/src/ui/connect_sheet.rs:319"
+    },
+    "e3fbe2c242b76102": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 1154,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/b2.rs:819, crates/rusmit-protocols/src/s3.rs:1426, crates/rusmit-protocols/src/swift.rs:722"
+    },
+    "e4531900f58ce270": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 602,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-sync/src/compare.rs:1238"
+    },
+    "e63cf3507e44d652": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 658,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1267"
+    },
+    "e747a70a15f1541b": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/b2.rs",
+      "line": 768,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-protocols/src/swift.rs:666"
+    },
+    "e7a73fab7b00144f": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/transcript_drawer.rs",
+      "line": 9,
+      "message": "Function `render_transcript_drawer` exceeds complexity budget (lines=235 > 100)."
+    },
+    "e85784336194ba3c": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 2458,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-gpui/src/ui/remote_editor_view.rs:541"
+    },
+    "e8a9416ddf3ac40e": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/connect_sheet.rs",
+      "line": 1431,
+      "message": "Duplicated logic block (15 lines) also appears in: crates/rusmit-gpui/src/ui/connect_sheet.rs:1489"
+    },
+    "e8c78493e46b731a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-core/src/archive.rs",
+      "line": 366,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-core/src/archive.rs:513"
+    },
+    "e8cc9c4f68a955af": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/azure.rs",
+      "line": 2119,
+      "message": "Duplicated logic block (28 lines) also appears in: crates/rusmit-protocols/src/s3.rs:2553"
+    },
+    "eb03b68c66bff41f": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 1526,
+      "message": "Function `RootWindowView.sync_inputs_from_state` exceeds complexity budget (lines=307 > 100)."
+    },
+    "eeb6f60e9e0ac23d": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 610,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1619"
+    },
+    "efc614971c12d1c4": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/tools_sheets.rs",
+      "line": 384,
+      "message": "Function `render_new_item_sheet` exceeds complexity budget (lines=135 > 100)."
+    },
+    "efc924cab1794605": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 2002,
+      "message": "Function `S3IamConnection.assume_role` exceeds complexity budget (params=8 > 7)."
+    },
+    "f0066dd66bb195f8": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 131,
+      "message": "Function `keybinding_for_command` exceeds complexity budget (CC=54 > 18)."
+    },
+    "f1ea420b01702995": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 115,
+      "message": "Function `render_general_tab` exceeds complexity budget (lines=230 > 100)."
+    },
+    "f1f50779d6045da8": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/s3.rs",
+      "line": 1060,
+      "message": "Duplicated logic block (17 lines) also appears in: crates/rusmit-protocols/src/s3.rs:1133"
+    },
+    "f2b70a1d86c82fb8": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1926,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2897, crates/rusmit-protocols/src/oauth_providers.rs:3799, crates/rusmit-protocols/src/oauth_providers.rs:4798"
+    },
+    "f2f7fd0193784a91": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/places_bar.rs",
+      "line": 13,
+      "message": "Function `render_places_bar` exceeds complexity budget (lines=472 > 100)."
+    },
+    "f412c26afc472ec4": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 790,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/webdav.rs:206"
+    },
+    "f4e52ee63457a503": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-protocols/src/protocol.rs",
+      "line": 261,
+      "message": "Function `protocol_matrix_covers_all_families_variants_ports_tls_and_sdef` exceeds complexity budget (lines=172 > 100)."
+    },
+    "f6225d26bf786ce5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-testkit/src/docker.rs",
+      "line": 556,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-testkit/src/docker.rs:883"
+    },
+    "f6650e73ab7fa6b5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 993,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1029"
+    },
+    "f791ec98cee7a634": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/preferences_window.rs",
+      "line": 1075,
+      "message": "Function `render_rules_tab` exceeds complexity budget (lines=119 > 100)."
+    },
+    "f8fac152e1fb3305": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 1228,
+      "message": "Duplicated logic block (11 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:1291"
+    },
+    "f92502ebdf3783e5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 3420,
+      "message": "Duplicated logic block (10 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:3607, crates/rusmit-protocols/src/oauth_providers.rs:3666, crates/rusmit-protocols/src/oauth_providers.rs:3744"
+    },
+    "f96a6d463da92939": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/oauth_providers.rs",
+      "line": 2646,
+      "message": "Duplicated logic block (14 lines) also appears in: crates/rusmit-protocols/src/oauth_providers.rs:2886"
+    },
+    "fa37684e9d494021": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/ui/batch_rename_sheet.rs",
+      "line": 10,
+      "message": "Function `render_batch_rename_sheet` exceeds complexity budget (lines=327 > 100)."
+    },
+    "fbee892c4cdc62f0": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/mod.rs",
+      "line": 1350,
+      "message": "Duplicated logic block (12 lines) also appears in: crates/rusmit-gpui/src/ui/mod.rs:1377"
+    },
+    "fc67d07d28a4328a": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp.rs",
+      "line": 1346,
+      "message": "Duplicated logic block (8 lines) also appears in: crates/rusmit-protocols/src/ftp.rs:1397, crates/rusmit-protocols/src/ftp.rs:1459, crates/rusmit-protocols/src/ftp.rs:1513"
+    },
+    "fc96f91a1d8e76b3": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/ftp_parsers.rs",
+      "line": 217,
+      "message": "Duplicated logic block (17 lines) also appears in: crates/rusmit-protocols/src/ftp_parsers.rs:229"
+    },
+    "fc9d21f87b04f7aa": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-gpui/src/ui/batch_rename_sheet.rs",
+      "line": 39,
+      "message": "Duplicated logic block (19 lines) also appears in: crates/rusmit-gpui/src/ui/connect_sheet.rs:51, crates/rusmit-gpui/src/ui/preferences_window.rs:34, crates/rusmit-gpui/src/ui/servers_view.rs:409"
+    },
+    "fce436f3eba8c29b": {
+      "rule_id": "ast.function-complexity",
+      "category": "convention",
+      "file": "crates/rusmit-gpui/src/engine.rs",
+      "line": 2623,
+      "message": "Function `engine_transfers_drag_drop_conflict_resume_and_folder_sync` exceeds complexity budget (lines=146 > 100)."
+    },
+    "fe00b069898bae66": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-sync/src/compare.rs",
+      "line": 2445,
+      "message": "Duplicated logic block (13 lines) also appears in: crates/rusmit-sync/src/compare.rs:2499"
+    },
+    "fea783955fd77cc5": {
+      "rule_id": "builtin.duplicate-block",
+      "category": "duplicate",
+      "file": "crates/rusmit-protocols/src/sftp.rs",
+      "line": 929,
+      "message": "Duplicated logic block (9 lines) also appears in: crates/rusmit-protocols/src/sftp.rs:1012"
+    }
+  }
+}

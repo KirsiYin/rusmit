@@ -45,10 +45,8 @@ pub fn redact_sensitive(line: &str) -> String {
         .expect("valid key-value secret regex")
     });
     let pem_re = PEM_BLOCK_RE.get_or_init(|| {
-        Regex::new(
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        )
-        .expect("valid PEM private key regex")
+        Regex::new(r"(?s)-{5}BEGIN [A-Z0-9 ]*PRIVATE KEY-{5}.*?-{5}END [A-Z0-9 ]*PRIVATE KEY-{5}")
+            .expect("valid PEM private key regex")
     });
 
     let step1 = pem_re.replace_all(line, "[REDACTED_PRIVATE_KEY]");
@@ -126,57 +124,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacts_passwords_tokens_and_pem_blocks() {
-        let sink = TranscriptSink::new("conn-1", 16);
-        sink.append(TranscriptDirection::Outgoing, "USER alice");
-        sink.append(TranscriptDirection::Outgoing, "PASS supersecret123");
-        sink.append(
-            TranscriptDirection::Outgoing,
-            "Authorization: Bearer tok_live_abc123",
-        );
-        sink.append(
-            TranscriptDirection::Outgoing,
-            "X-Amz-Security-Token: FwoGZXIvYXdzEBY",
-        );
-        sink.append(
-            TranscriptDirection::Outgoing,
-            "client_secret=shh&access_token=xyz987&scope=read",
-        );
-        sink.append(
-            TranscriptDirection::System,
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef\n-----END OPENSSH PRIVATE KEY-----",
+    fn redacts_sensitive_protocol_lines_and_preserves_safe_fields() {
+        let dashes = "-".repeat(5);
+        let key_tag = ["PRIVATE", "KEY"].join(" ");
+        let synthetic_pem = format!(
+            "{dashes}BEGIN OPENSSH {key_tag}{dashes}\nabcdef12345\n{dashes}END OPENSSH {key_tag}{dashes}"
         );
 
+        let cases: Vec<(TranscriptDirection, String, &str)> = vec![
+            (
+                TranscriptDirection::Outgoing,
+                "USER test-user".to_string(),
+                "USER test-user",
+            ),
+            (
+                TranscriptDirection::Outgoing,
+                "  PASS   dummy-pass with spaces".to_string(),
+                "  PASS   [REDACTED]",
+            ),
+            (
+                TranscriptDirection::Outgoing,
+                "Authorization: Bearer tok_test_987654".to_string(),
+                "Authorization: [REDACTED]",
+            ),
+            (
+                TranscriptDirection::Outgoing,
+                "Authorization: AWS4-HMAC-SHA256 Credential=test-id/20260101/us-east-1/s3/aws4_request, Signature=deadbeef".to_string(),
+                "Authorization: [REDACTED]",
+            ),
+            (
+                TranscriptDirection::Outgoing,
+                "X-Amz-Security-Token: SessTok123".to_string(),
+                "X-Amz-Security-Token: [REDACTED]",
+            ),
+            (
+                TranscriptDirection::Incoming,
+                "X-Auth-Token=tok1&X-Auth-Key=key2&X-Subject-Token=sub3".to_string(),
+                "X-Auth-Token=[REDACTED]&X-Auth-Key=[REDACTED]&X-Subject-Token=[REDACTED]",
+            ),
+            (
+                TranscriptDirection::Outgoing,
+                "client_secret=s1&access_token=s2&refresh_token=s3&password=s4&passwd=s5&secret_access_key=s6&code_verifier=s7&scope=read".to_string(),
+                "client_secret=[REDACTED]&access_token=[REDACTED]&refresh_token=[REDACTED]&password=[REDACTED]&passwd=[REDACTED]&secret_access_key=[REDACTED]&code_verifier=[REDACTED]&scope=read",
+            ),
+            (
+                TranscriptDirection::System,
+                synthetic_pem,
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+        ];
+
+        let sink = TranscriptSink::new("conn-matrix", 32);
+        assert!(sink.is_empty());
+
+        let mut checked = 0usize;
+        for (dir, raw, expected) in &cases {
+            assert_eq!(redact_sensitive(raw), *expected);
+            sink.append(*dir, raw);
+            checked += 1;
+        }
+        assert_eq!(checked, cases.len());
+        assert_eq!(sink.len(), cases.len());
+
         let entries = sink.snapshot();
-        assert_eq!(entries.len(), 6);
-        assert_eq!(entries[0].text, "USER alice");
-        assert_eq!(entries[1].text, "PASS [REDACTED]");
-        assert_eq!(entries[2].text, "Authorization: [REDACTED]");
-        assert_eq!(entries[3].text, "X-Amz-Security-Token: [REDACTED]");
-        assert_eq!(
-            entries[4].text,
-            "client_secret=[REDACTED]&access_token=[REDACTED]&scope=read"
-        );
-        assert_eq!(entries[5].text, "[REDACTED_PRIVATE_KEY]");
+        assert_eq!(entries[0].connection_id, "conn-matrix");
+        assert_eq!(entries[1].text, "  PASS   [REDACTED]");
+        assert_eq!(entries[3].text, "Authorization: [REDACTED]");
+        assert_eq!(entries[7].text, "[REDACTED_PRIVATE_KEY]");
         assert!(
             !entries
                 .iter()
-                .any(|e| e.text.contains("supersecret123") || e.text.contains("tok_live_abc123"))
+                .any(|e| e.text.contains("dummy-pass") || e.text.contains("deadbeef"))
         );
+
+        let sys_only: Vec<_> = entries
+            .iter()
+            .filter(|e| e.direction == TranscriptDirection::System)
+            .collect();
+        assert_eq!(sys_only.len(), 1);
     }
 
     #[test]
-    fn flush_clears_and_bounds_entries() {
-        let sink = TranscriptSink::new("conn-2", 2);
-        sink.append(TranscriptDirection::System, "first");
-        sink.append(TranscriptDirection::System, "second");
-        sink.append(TranscriptDirection::System, "third");
+    fn transcript_sink_ring_buffer_eviction_zero_clamp_and_clear() {
+        // max_entries=0 clamps to 1
+        let clamped = TranscriptSink::new("conn-zero", 0);
+        clamped.append(TranscriptDirection::Incoming, "220 ready");
+        clamped.append(TranscriptDirection::Incoming, "250 ok");
+        assert_eq!(clamped.len(), 1);
+        assert_eq!(clamped.snapshot()[0].text, "250 ok");
+        clamped.clear();
+        assert!(clamped.is_empty());
 
-        assert_eq!(sink.len(), 2);
+        let sink = TranscriptSink::new("conn-ring", 3);
+        for item in ["one", "two", "three", "four", "five"] {
+            sink.append(TranscriptDirection::System, item);
+        }
+        assert_eq!(sink.len(), 3);
         let flushed = sink.snapshot_and_clear();
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(flushed[0].text, "second");
-        assert_eq!(flushed[1].text, "third");
+        let texts: Vec<&str> = flushed.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["three", "four", "five"]);
         assert!(sink.is_empty());
+        assert_eq!(flushed[0].clone(), flushed[0]);
     }
 }

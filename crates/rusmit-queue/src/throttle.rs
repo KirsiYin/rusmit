@@ -172,53 +172,114 @@ mod tests {
     use rusmit_core::ErrorKind;
 
     #[test]
-    fn token_bucket_computes_delay() {
-        let throttle = BandwidthThrottle {
-            upload_kib_per_sec: Some(100), // 102_400 B/s
-            download_kib_per_sec: None,
-        };
-        let delay = throttle.delay_for_bytes(TransferDirection::Upload, 204_800, Duration::ZERO);
-        assert_eq!(delay, Duration::from_secs(2));
+    fn bandwidth_throttle_limits_and_delays_matrix() {
+        let unl = BandwidthThrottle::unlimited();
+        assert_eq!(unl.limit_bytes_per_sec(TransferDirection::Upload), None);
+        assert_eq!(unl.limit_bytes_per_sec(TransferDirection::Download), None);
         assert_eq!(
-            throttle.delay_for_bytes(TransferDirection::Download, 204_800, Duration::ZERO),
+            unl.delay_for_bytes(TransferDirection::Upload, 1_000_000, Duration::ZERO),
+            Duration::ZERO
+        );
+
+        let zero_cfg = BandwidthThrottle {
+            upload_kib_per_sec: Some(0),
+            download_kib_per_sec: Some(100),
+        };
+        assert_eq!(
+            zero_cfg.limit_bytes_per_sec(TransferDirection::Upload),
+            None
+        );
+        assert_eq!(
+            zero_cfg.limit_bytes_per_sec(TransferDirection::Download),
+            Some(102_400)
+        );
+        assert_eq!(
+            zero_cfg.delay_for_bytes(TransferDirection::Download, 204_800, Duration::ZERO),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            zero_cfg.delay_for_bytes(
+                TransferDirection::Download,
+                204_800,
+                Duration::from_millis(500)
+            ),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            zero_cfg.delay_for_bytes(TransferDirection::Download, 204_800, Duration::from_secs(3)),
             Duration::ZERO
         );
     }
 
     #[tokio::test]
-    async fn shared_throttle_paces_concurrent_workers_and_supports_dynamic_update_and_cancel() {
-        let shared = SharedBandwidthThrottle::new(BandwidthThrottle {
-            upload_kib_per_sec: Some(20), // 20_480 B/s -> 4096 B takes 200ms per chunk
-            download_kib_per_sec: None,
-        });
+    async fn pace_and_shared_throttle_limits_dynamic_updates_and_cancellation() {
         let cancel = CancellationToken::new();
+        let default_shared = SharedBandwidthThrottle::default();
+        assert_eq!(default_shared.limits(), BandwidthThrottle::unlimited());
+        default_shared
+            .pace_chunk(TransferDirection::Download, 0, &cancel)
+            .await
+            .expect("zero chunk immediate");
 
-        let t0 = Instant::now();
-        let s1 = shared.clone();
-        let s2 = shared.clone();
-        let c1 = cancel.clone();
-        let c2 = cancel.clone();
+        let direct = BandwidthThrottle {
+            upload_kib_per_sec: Some(100),
+            download_kib_per_sec: Some(0),
+        };
+        direct
+            .pace(TransferDirection::Download, 4096, Duration::ZERO, &cancel)
+            .await
+            .expect("0 kib/s unlimited");
+        direct
+            .pace(TransferDirection::Upload, 2048, Duration::ZERO, &cancel)
+            .await
+            .expect("20ms pace ok");
 
-        tokio::try_join!(
-            s1.pace_chunk(TransferDirection::Upload, 2048, &c1),
-            s2.pace_chunk(TransferDirection::Upload, 2048, &c2),
-        )
-        .expect("concurrent pace succeeds");
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(160),
-            "expected shared pacing >= 160ms, got {:?}",
-            elapsed
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            direct
+                .pace(
+                    TransferDirection::Upload,
+                    102_400,
+                    Duration::ZERO,
+                    &pre_cancelled
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            default_shared
+                .pace_chunk(TransferDirection::Upload, 1024, &pre_cancelled)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
         );
 
-        // Dynamic update to unlimited removes delay
+        let shared = SharedBandwidthThrottle::new(BandwidthThrottle {
+            upload_kib_per_sec: Some(20),
+            download_kib_per_sec: Some(500),
+        });
+        assert_eq!(shared.limits().upload_kib_per_sec, Some(20));
+
+        let t0 = Instant::now();
+        tokio::try_join!(
+            shared.pace_chunk(TransferDirection::Upload, 2048, &cancel),
+            shared.pace_chunk(TransferDirection::Upload, 2048, &cancel),
+            shared.pace_chunk(TransferDirection::Download, 2048, &cancel),
+        )
+        .expect("concurrent upload + independent download pace");
+        assert!(t0.elapsed() >= Duration::from_millis(160));
+
         shared.set_limits(BandwidthThrottle::unlimited());
+        assert_eq!(shared.limits(), BandwidthThrottle::unlimited());
         shared
             .pace_chunk(TransferDirection::Upload, 1_048_576, &cancel)
             .await
             .expect("unlimited fast");
 
-        // Cancellation aborts throttled sleep immediately
         shared.set_limits(BandwidthThrottle {
             upload_kib_per_sec: Some(1),
             download_kib_per_sec: None,
@@ -229,10 +290,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
             trigger.cancel();
         });
-        let err = shared
-            .pace_chunk(TransferDirection::Upload, 100 * 1024, &c_abort)
-            .await
-            .expect_err("cancelled pace must fail");
-        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(
+            shared
+                .pace_chunk(TransferDirection::Upload, 100 * 1024, &c_abort)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
     }
 }

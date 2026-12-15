@@ -1,7 +1,7 @@
 use rusmit_core::{ErrorKind, RusmitError, RusmitResult};
 use rusmit_favorites::{BonjourServiceRecord, FavoriteRecord, HistoryEntry, PlaceBookmark};
 use rusmit_protocols::ProtocolKind;
-use rusmit_vfs::{NodeKind, VfsNode, VfsPath};
+use rusmit_vfs::{VfsNode, VfsPath};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -684,5 +684,256 @@ pub fn validate_non_empty_name(name: &str) -> RusmitResult<String> {
     Ok(trimmed.to_string())
 }
 
-#[allow(dead_code)]
-fn _keep_node_kind_used(_k: NodeKind) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use rusmit_vfs::NodeKind;
+
+    fn make_node(name: &str, kind: NodeKind, size: u64, ts_secs: i64) -> VfsNode {
+        let path = VfsPath::parse(&format!("/{name}")).expect("valid vfs path");
+        let mut node = VfsNode::new(name, path, kind, size);
+        node.modified_at = chrono::Utc.timestamp_opt(ts_secs, 0).single();
+        node
+    }
+
+    #[test]
+    fn view_modes_endpoints_quick_filter_and_name_validation() {
+        assert_eq!(SelectedPane::Left.opposite(), SelectedPane::Right);
+        assert_eq!(SelectedPane::Right.opposite(), SelectedPane::Left);
+        assert_eq!(FileViewMode::default(), FileViewMode::Outline);
+        let mode_labels: Vec<&str> = FileViewMode::ALL.into_iter().map(|m| m.label()).collect();
+        assert_eq!(mode_labels, vec!["Columns", "List", "Icons", "Gallery"]);
+
+        let mut pane = PaneState::default();
+        assert!(!pane.endpoint.is_remote());
+        assert_eq!(pane.endpoint.label(), "Local");
+        pane.current_path = VfsPath::parse("/tmp/work").expect("path");
+        assert_eq!(pane.resolve_fs_path(), Some(PathBuf::from("/tmp/work")));
+
+        pane.endpoint = PaneEndpointKind::Remote {
+            protocol: ProtocolKind::Sftp,
+            host: "sftp.example.test".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            connection_id: None,
+        };
+        assert!(pane.endpoint.is_remote());
+        assert_eq!(pane.endpoint.label(), "SFTP (sftp.example.test)");
+        assert_eq!(pane.resolve_fs_path(), None);
+
+        let sample = make_node("Report_2026.csv", NodeKind::File, 128, 1_700_000_000);
+        let filter_cases = [
+            (false, "zzz", false, true),
+            (true, "   ", true, true),
+            (true, "report", false, true),
+            (true, "report", true, false),
+            (true, "Report_2026", true, true),
+        ];
+        let matched: Vec<bool> = filter_cases
+            .into_iter()
+            .map(|(active, q, cs, _)| {
+                QuickFilterState {
+                    active,
+                    query: q.to_string(),
+                    case_sensitive: cs,
+                }
+                .matches_node(&sample)
+            })
+            .collect();
+        let expected: Vec<bool> = filter_cases.into_iter().map(|c| c.3).collect();
+        assert_eq!(matched, expected);
+
+        assert_eq!(
+            validate_non_empty_name("  release_v1  ").expect("valid"),
+            "release_v1"
+        );
+        for bad in ["", "   ", "sub/dir", "win\\dir", "bad\0name"] {
+            assert!(validate_non_empty_name(bad).is_err(), "accepted '{bad}'");
+        }
+    }
+
+    #[test]
+    fn pane_sort_matrix_visibility_and_column_browser() {
+        let raw_nodes = vec![
+            make_node("zeta.txt", NodeKind::File, 300, 100),
+            make_node("docs", NodeKind::Folder, 0, 400),
+            make_node(".env", NodeKind::File, 50, 500),
+            make_node("alpha.rs", NodeKind::File, 900, 200),
+            make_node("assets", NodeKind::Folder, 0, 50),
+        ];
+
+        let mut pane = PaneState {
+            view_mode: FileViewMode::Column,
+            ..Default::default()
+        };
+        let target_sel = VfsPath::parse("/alpha.rs").expect("sel");
+        pane.select_single(target_sel);
+        pane.set_nodes(raw_nodes);
+        assert_eq!(pane.status_summary, "4 items, 1 selected");
+        assert_eq!(pane.column_browser.columns.len(), 1);
+        assert_eq!(pane.column_browser.columns[0].entries.len(), 4);
+
+        let names = |p: &PaneState| -> Vec<String> {
+            p.visible_nodes()
+                .into_iter()
+                .map(|n| n.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&pane), vec!["assets", "docs", "alpha.rs", "zeta.txt"]);
+
+        pane.set_sort(SortColumn::Name);
+        assert_eq!(pane.view_options.sort_direction, SortDirection::Descending);
+        assert_eq!(names(&pane), vec!["docs", "assets", "zeta.txt", "alpha.rs"]);
+
+        pane.view_options.show_folders_first = false;
+        pane.set_sort(SortColumn::Size);
+        assert_eq!(pane.view_options.sort_direction, SortDirection::Ascending);
+        assert_eq!(names(&pane), vec!["assets", "docs", "zeta.txt", "alpha.rs"]);
+
+        pane.set_sort(SortColumn::Size);
+        assert_eq!(names(&pane)[0], "alpha.rs");
+
+        pane.set_sort(SortColumn::DateModified);
+        assert_eq!(names(&pane), vec!["assets", "zeta.txt", "alpha.rs", "docs"]);
+
+        pane.set_sort(SortColumn::Kind);
+        assert_eq!(pane.view_options.sort_column, SortColumn::Kind);
+
+        pane.show_hidden = true;
+        assert_eq!(pane.visible_nodes().len(), 5);
+        pane.quick_filter = QuickFilterState {
+            active: true,
+            query: "ENV".to_string(),
+            case_sensitive: false,
+        };
+        assert_eq!(names(&pane), vec![".env"]);
+
+        let sub1 = VfsPath::parse("/docs").expect("docs");
+        let sub2 = VfsPath::parse("/docs/api").expect("api");
+        pane.column_browser.push_column(0, sub1.clone(), Vec::new());
+        pane.column_browser.push_column(1, sub2, Vec::new());
+        assert_eq!(pane.column_browser.columns.len(), 3);
+        let alt = VfsPath::parse("/assets").expect("assets");
+        pane.column_browser.push_column(0, alt.clone(), Vec::new());
+        assert_eq!(pane.column_browser.columns.len(), 2);
+        assert_eq!(pane.column_browser.columns[0].selected_path, Some(alt));
+    }
+
+    #[test]
+    fn pane_navigation_history_breadcrumbs_selection_and_errors() {
+        let mut pane = PaneState::default();
+        assert_eq!(pane.breadcrumbs().len(), 1);
+        assert_eq!(pane.go_up(), None);
+        assert_eq!(pane.go_back(), None);
+        assert_eq!(pane.go_forward(), None);
+
+        let p_a = VfsPath::parse("/a.txt").expect("a");
+        let p_b = VfsPath::parse("/b.txt").expect("b");
+        pane.toggle_selection(p_a.clone());
+        pane.toggle_selection(p_b.clone());
+        assert_eq!(pane.selected_paths.len(), 2);
+        pane.toggle_selection(p_a);
+        assert_eq!(pane.selected_paths, vec![p_b]);
+        pane.clear_selection();
+        assert!(pane.selected_paths.is_empty());
+
+        let var_dir = VfsPath::parse("/var").expect("var");
+        let app_dir = VfsPath::parse("/var/www/app").expect("app");
+        pane.select_single(var_dir.clone());
+        pane.navigate_to(var_dir.clone());
+        assert!(pane.selected_paths.is_empty());
+        pane.navigate_to(var_dir.clone());
+        assert_eq!(pane.history_back.len(), 1);
+
+        pane.navigate_to(app_dir);
+        let crumbs: Vec<String> = pane.breadcrumbs().into_iter().map(|b| b.label).collect();
+        assert_eq!(crumbs, vec!["/", "var", "www", "app"]);
+        assert_eq!(
+            pane.go_up().map(|p| p.as_str().to_string()),
+            Some("/var/www".to_string())
+        );
+        assert_eq!(
+            pane.go_back().map(|p| p.as_str().to_string()),
+            Some("/var/www/app".to_string())
+        );
+        assert_eq!(
+            pane.go_forward().map(|p| p.as_str().to_string()),
+            Some("/var/www".to_string())
+        );
+
+        let denied = RusmitError::new(ErrorKind::PermissionDenied, "denied");
+        pane.set_error(&denied);
+        assert!(pane.no_access.blocked);
+        assert_eq!(pane.no_access.title, "Permission Denied");
+        assert!(pane.no_access.can_retry);
+
+        let cancelled = RusmitError::cancelled("stopped");
+        let na_cancel = NoAccessState::from_error(&cancelled);
+        assert!(!na_cancel.can_retry);
+        assert_eq!(
+            NoAccessState::from_error(&RusmitError::not_found("gone")).title,
+            "Folder Not Found"
+        );
+    }
+
+    #[test]
+    fn tab_split_ratio_and_dual_pane_tab_lifecycle() {
+        let mut tab = TabState::default();
+        assert!((tab.split_ratio - DEFAULT_SPLIT_RATIO).abs() < 1e-6);
+        tab.set_split_ratio(0.05);
+        assert!((tab.split_ratio - MIN_SPLIT_RATIO).abs() < 1e-6);
+        tab.set_split_ratio(0.95);
+        assert!((tab.split_ratio - MAX_SPLIT_RATIO).abs() < 1e-6);
+        tab.set_split_ratio(0.62);
+        tab.set_split_ratio(f32::NAN);
+        tab.set_split_ratio(f32::INFINITY);
+        assert!((tab.split_ratio - 0.62).abs() < 1e-6);
+        tab.reset_split_ratio();
+        assert!((tab.split_ratio - DEFAULT_SPLIT_RATIO).abs() < 1e-6);
+
+        let child_cancel = tab.new_child_cancel();
+        tab.cancel_token.cancel();
+        assert!(child_cancel.is_cancelled());
+
+        let mut dp = DualPaneState::default();
+        assert_eq!(dp.tabs.len(), 1);
+        assert!(!dp.select_tab(9));
+        let idx1 = dp.add_tab("Staging");
+        let idx2 = dp.add_tab("Production");
+        assert_eq!((idx1, idx2, dp.active_tab_index), (1, 2, 2));
+        dp.next_tab();
+        assert_eq!(dp.active_tab_index, 0);
+        dp.prev_tab();
+        assert_eq!(dp.active_tab_index, 2);
+
+        dp.focus_pane(SelectedPane::Right);
+        assert_eq!(dp.active_tab().active_pane, SelectedPane::Right);
+        dp.toggle_split_pane();
+        assert!(!dp.active_tab().split_mode);
+
+        dp.active_tab_mut().right_pane.current_path = VfsPath::parse("/srv").expect("srv");
+        dp.active_tab_mut().right_pane.nodes = vec![
+            make_node("shared", NodeKind::Folder, 0, 1),
+            make_node("readme.md", NodeKind::File, 10, 1),
+        ];
+        assert_eq!(dp.linked_peer_target(SelectedPane::Left, "shared"), None);
+        dp.active_tab_mut().link_folder_navigation = true;
+        assert_eq!(
+            dp.linked_peer_target(SelectedPane::Left, "shared")
+                .map(|p| p.as_str().to_string()),
+            Some("/srv/shared".to_string())
+        );
+        assert_eq!(dp.linked_peer_target(SelectedPane::Left, "readme.md"), None);
+
+        assert!(!dp.close_tab(99));
+        let tok2 = dp.tabs[2].cancel_token.clone();
+        assert!(dp.close_tab(2));
+        assert!(tok2.is_cancelled());
+        assert_eq!(dp.active_tab_index, 1);
+        assert!(dp.close_tab(1));
+        assert!(dp.close_tab(0));
+        assert_eq!(dp.tabs.len(), 1);
+        assert_eq!(dp.active_tab_index, 0);
+    }
+}

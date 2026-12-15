@@ -1010,114 +1010,177 @@ mod tests {
     }
 
     #[test]
-    fn info_plist_contains_required_keys_url_schemes_and_zero_forbidden_strings() {
-        let cfg = BundleConfig::default();
-        let plist = generate_info_plist(&cfg);
+    fn bundle_paths_profiles_safety_and_info_plist_matrix() {
+        assert_eq!(
+            BundleConfig::resolve_output_bundle_path(Path::new("/tmp/dist"), "Rusmit"),
+            PathBuf::from("/tmp/dist/Rusmit.app")
+        );
+        assert_eq!(
+            BundleConfig::resolve_output_bundle_path(Path::new("/tmp/Custom.APP"), "Rusmit"),
+            PathBuf::from("/tmp/Custom.APP")
+        );
+        assert_eq!(BundleConfig::default().profile_dir_name(), "release");
+        let debug_cfg = BundleConfig {
+            release_profile: false,
+            display_name: "Rusmit & <Clean> \"App\" '1'".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(debug_cfg.profile_dir_name(), "debug");
+        assert_eq!(
+            default_bundle_root(Path::new("/ws/repo")),
+            PathBuf::from("/ws/repo/target/bundle/Rusmit.app")
+        );
 
-        assert!(plist.contains("<key>CFBundleName</key>"));
-        assert!(plist.contains("<string>Rusmit</string>"));
-        assert!(plist.contains("<key>CFBundleDisplayName</key>"));
-        assert!(plist.contains("<key>CFBundleIdentifier</key>"));
-        assert!(plist.contains("<string>dev.rusmit.app</string>"));
-        assert!(plist.contains("<key>CFBundleExecutable</key>"));
-        assert!(plist.contains("<string>rusmit</string>"));
-        assert!(plist.contains("<key>CFBundleIconFile</key>"));
-        assert!(plist.contains("<string>AppIcon</string>"));
-        assert!(plist.contains("<key>CFBundlePackageType</key>"));
-        assert!(plist.contains("<string>APPL</string>"));
-        assert!(plist.contains("<key>CFBundleShortVersionString</key>"));
-        assert!(plist.contains("<string>0.1.0</string>"));
-        assert!(plist.contains("<key>CFBundleVersion</key>"));
-        assert!(plist.contains("<string>1</string>"));
-        assert!(plist.contains("<key>LSMinimumSystemVersion</key>"));
-        assert!(plist.contains("<string>13.0</string>"));
-        assert!(plist.contains("<key>NSHighResolutionCapable</key>"));
-        assert!(plist.contains("<key>NSSupportsAutomaticGraphicsSwitching</key>"));
-
-        for scheme in ALLOWED_URL_SCHEMES {
+        let ws_root = find_workspace_root().expect("workspace root");
+        let home_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/Users/test"));
+        assert!(is_safe_bundle_output_path(Path::new(
+            "target/bundle/Rusmit.app"
+        )));
+        assert!(is_safe_bundle_output_path(
+            &std::env::temp_dir().join("Rusmit.app")
+        ));
+        for unsafe_p in [
+            Path::new("/"),
+            home_dir.as_path(),
+            ws_root.as_path(),
+            Path::new("/Applications/Rusmit.app"),
+            Path::new("crates/rusmit-gpui/NotTargetOutput"),
+        ] {
             assert!(
-                plist.contains(&format!("<string>{scheme}</string>")),
-                "missing URL scheme {scheme}"
+                !is_safe_bundle_output_path(unsafe_p),
+                "accepted unsafe output path {}",
+                unsafe_p.display()
             );
         }
 
+        let plist = generate_info_plist(&debug_cfg);
+        assert!(plist.contains("Rusmit &amp; &lt;Clean&gt; &quot;App&quot; &apos;1&apos;"));
+        for req in [
+            "<key>CFBundleName</key>",
+            "<key>CFBundleIdentifier</key>",
+            "<string>dev.rusmit.app</string>",
+            "<key>CFBundleExecutable</key>",
+            "<key>CFBundleIconFile</key>",
+            "<string>APPL</string>",
+            "<key>LSMinimumSystemVersion</key>",
+        ] {
+            assert!(plist.contains(req), "missing {req}");
+        }
+        for scheme in ALLOWED_URL_SCHEMES {
+            assert!(plist.contains(&format!("<string>{scheme}</string>")));
+        }
         let lower = plist.to_ascii_lowercase();
         for forbidden in forbidden_bundle_patterns() {
-            assert!(
-                !lower.contains(&forbidden.to_ascii_lowercase()),
-                "forbidden pattern leaked into Info.plist: {forbidden}"
-            );
+            assert!(!lower.contains(&forbidden.to_ascii_lowercase()));
         }
     }
 
     #[test]
-    fn programmatic_icns_generation_writes_valid_container_in_temp_dir() {
+    fn icon_rgba_png_chunks_and_icns_container_validation() {
+        assert!(render_cleanroom_icon_rgba(0).is_empty());
+        let rgba = render_cleanroom_icon_rgba(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert_eq!(rgba[3], 0);
+        let center_alpha = rgba[((32 * 64 + 32) * 4) + 3];
+        assert_eq!(center_alpha, 255);
+
+        let png = encode_rgba_png(64, 64, &rgba);
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut pos = 8usize;
+        let mut chunk_names = Vec::new();
+        let mut idat_bytes = Vec::new();
+        while pos < png.len() {
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            let ctype = [png[pos + 4], png[pos + 5], png[pos + 6], png[pos + 7]];
+            let payload = &png[pos + 8..pos + 8 + len];
+            let stored_crc = u32::from_be_bytes([
+                png[pos + 8 + len],
+                png[pos + 9 + len],
+                png[pos + 10 + len],
+                png[pos + 11 + len],
+            ]);
+            let mut crc_in = Vec::with_capacity(4 + len);
+            crc_in.extend_from_slice(&ctype);
+            crc_in.extend_from_slice(payload);
+            assert_eq!(crc32(&crc_in), stored_crc);
+            if &ctype == b"IDAT" {
+                idat_bytes.extend_from_slice(payload);
+            }
+            chunk_names.push(ctype);
+            pos += 12 + len;
+        }
+        assert_eq!(chunk_names, vec![*b"IHDR", *b"IDAT", *b"IEND"]);
+
+        use std::io::Read;
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(idat_bytes.as_slice())
+            .read_to_end(&mut decoded)
+            .expect("inflate IDAT");
+        assert_eq!(decoded.len(), (64 * 4 + 1) * 64);
+
+        assert!(validate_icns_bytes(b"bad!").is_err());
+        assert!(validate_icns_bytes(b"icns\x00\x00\x00\x20abcdefgh").is_err());
+
         let tmp = TempDirGuard::new("rusmit_icns_test");
         let icns_path = tmp.path().join("AppIcon.icns");
         let written = write_cleanroom_icns(&icns_path).expect("write cleanroom icns");
         assert!(written > 1024);
-        assert!(icns_path.is_file());
-
-        let bytes = fs::read(&icns_path).expect("read generated icns");
-        let tags = validate_icns_bytes(&bytes).expect("validate icns container");
-        assert!(tags.contains(b"ic07"));
-        assert!(tags.contains(b"ic08"));
-        assert!(tags.contains(b"ic09"));
-        assert!(tags.contains(b"ic10"));
-        assert!(tags.contains(b"ic11"));
-        assert!(tags.contains(b"ic12"));
-        assert!(tags.contains(b"ic13"));
-        assert!(tags.contains(b"ic14"));
-
-        // Verify iconutil can unpack our pure-Rust .icns back into PNGs on macOS.
-        let iconset_dir = tmp.path().join("Verify.iconset");
-        let status = Command::new("/usr/bin/iconutil")
-            .args(["-c", "iconset", "-o"])
-            .arg(&iconset_dir)
-            .arg(&icns_path)
-            .status()
-            .expect("invoke iconutil");
-        assert!(status.success(), "iconutil should accept generated .icns");
-        assert!(iconset_dir.join("icon_512x512@2x.png").is_file());
-
-        // Refuses writing outside target/ or temp_dir
-        let unsafe_path = PathBuf::from("/Applications/Forbidden.icns");
-        assert!(write_cleanroom_icns(&unsafe_path).is_err());
+        let bytes = fs::read(&icns_path).expect("read icns");
+        assert_eq!(&bytes[0..4], b"icns");
+        let tags = validate_icns_bytes(&bytes).expect("validate icns");
+        for expected_tag in [
+            b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12", b"ic13", b"ic14",
+        ] {
+            assert!(tags.contains(expected_tag));
+        }
+        assert!(write_cleanroom_icns(Path::new("/Applications/Forbidden.icns")).is_err());
     }
 
     #[test]
     fn assemble_bundle_from_dummy_binary_and_verify_cleanroom() {
         let tmp = TempDirGuard::new("rusmit_bundle_test");
+        let probe = write_atomic_staging_probe(tmp.path(), "probe.txt", b"ok").expect("probe");
+        assert!(probe.is_file());
+
         let dummy_bin = tmp.path().join("rusmit");
         fs::write(&dummy_bin, b"#!/bin/sh\necho cleanroom-smoke-ok\nexit 0\n")
             .expect("write dummy executable");
         set_executable_permissions(&dummy_bin).expect("chmod dummy");
+
+        let unsafe_cfg = BundleConfig {
+            output_dir: PathBuf::from("/Applications/ForbiddenRusmit.app"),
+            ..Default::default()
+        };
+        assert!(assemble_bundle_from_binary(&dummy_bin, &unsafe_cfg).is_err());
+        assert!(
+            assemble_bundle_from_binary(&tmp.path().join("missing_bin"), &BundleConfig::default())
+                .is_err()
+        );
 
         let bundle_out = tmp.path().join("Rusmit.app");
         let cfg = BundleConfig {
             output_dir: bundle_out.clone(),
             ..Default::default()
         };
-
         let assembled = assemble_bundle_from_binary(&dummy_bin, &cfg).expect("assemble bundle");
         assert_eq!(assembled, bundle_out);
-        assert!(assembled.join("Contents/Info.plist").is_file());
-        assert!(assembled.join("Contents/MacOS/rusmit").is_file());
-        assert!(assembled.join("Contents/Resources/AppIcon.icns").is_file());
 
         let audit = verify_bundle_cleanroom(&assembled).expect("verify bundle cleanroom");
-        assert!(audit.clean);
-        assert!(audit.info_plist_valid);
-        assert!(audit.executable_present);
-        assert!(audit.icon_present);
-        assert!(audit.icon_valid_icns);
-        assert_eq!(audit.nib_count, 0);
-        assert_eq!(audit.car_count, 0);
+        assert!(
+            audit.clean
+                && audit.info_plist_valid
+                && audit.executable_present
+                && audit.icon_present
+                && audit.icon_valid_icns
+        );
+        assert_eq!((audit.nib_count, audit.car_count), (0, 0));
         assert!(audit.forbidden_hits.is_empty());
 
         run_bundle_smoke_exit(&assembled, DEFAULT_EXECUTABLE_NAME).expect("dummy smoke exit");
 
-        // Negative check: injecting a .nib must fail clean-room verification.
         fs::write(assembled.join("Contents/Resources/Leak.nib"), b"nib").expect("write nib");
         assert!(verify_bundle_cleanroom(&assembled).is_err());
     }

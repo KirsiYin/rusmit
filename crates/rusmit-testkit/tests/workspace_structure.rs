@@ -1,8 +1,9 @@
-use rusmit_testkit::workspace_root_from_manifest;
+use rusmit_testkit::{bootstrap_ready, workspace_root_from_manifest};
 use std::fs;
 
 #[test]
 fn workspace_layout_and_infra_present() {
+    assert!(bootstrap_ready());
     let root = workspace_root_from_manifest();
 
     let cargo_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");

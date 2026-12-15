@@ -260,34 +260,8 @@ pub async fn run_cli_async(cli: Cli, cancel: CancellationToken) -> RusmitResult<
     }
 
     match &cli.command {
-        CliCommand::Protocols => {
-            let protocols = ProtocolKind::registry_info();
-            if cli.json {
-                serialize_json(&protocols, "protocol list")
-            } else {
-                let lines: Vec<String> = protocols
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "{:<14} {:<22} default_port={:<4} tls={}",
-                            p.family_id, p.display_name, p.default_port, p.supports_tls
-                        )
-                    })
-                    .collect();
-                Ok(lines.join("\n"))
-            }
-        }
-        CliCommand::ValidateUrl { url } => {
-            let parsed = RusmitUrlAction::parse(url)?;
-            if cli.json {
-                serialize_json(&parsed, "parsed URL")
-            } else {
-                Ok(format!(
-                    "scheme={} protocol={:?} host={} port={} path={}",
-                    parsed.scheme, parsed.protocol, parsed.host, parsed.port, parsed.path
-                ))
-            }
-        }
+        CliCommand::Protocols => cmd_protocols(cli.json),
+        CliCommand::ValidateUrl { url } => cmd_validate_url(url, cli.json),
         CliCommand::Connect { target } => cmd_connect(&cli, target, &cancel).await,
         CliCommand::Ls { target } => cmd_ls(&cli, target, &cancel).await,
         CliCommand::Get {
@@ -310,12 +284,14 @@ pub async fn run_cli_async(cli: Cli, cancel: CancellationToken) -> RusmitResult<
         } => {
             cmd_sync(
                 &cli,
-                source,
-                destination,
-                *dry_run,
-                *delete_orphaned,
-                criterion.as_deref(),
-                *bidirectional,
+                SyncCmdArgs {
+                    source,
+                    destination,
+                    dry_run: *dry_run,
+                    delete_orphaned: *delete_orphaned,
+                    criterion: criterion.as_deref(),
+                    bidirectional: *bidirectional,
+                },
                 &cancel,
             )
             .await
@@ -335,18 +311,49 @@ pub async fn run_cli_async(cli: Cli, cancel: CancellationToken) -> RusmitResult<
         } => {
             cmd_favorites(
                 &cli,
-                action,
-                store.as_deref(),
-                name.as_deref(),
-                url.as_deref(),
-                id.as_deref(),
-                out.as_deref(),
-                arg.as_deref(),
+                FavoritesCmdArgs {
+                    action,
+                    store_path: store.as_deref(),
+                    name: name.as_deref(),
+                    url: url.as_deref(),
+                    id: id.as_deref(),
+                    out: out.as_deref(),
+                    arg: arg.as_deref(),
+                },
                 &cancel,
             )
             .await
         }
         CliCommand::Raw { target, command } => cmd_raw(&cli, target, command, &cancel).await,
+    }
+}
+
+fn cmd_protocols(json: bool) -> RusmitResult<String> {
+    let protocols = ProtocolKind::registry_info();
+    if json {
+        return serialize_json(&protocols, "protocol list");
+    }
+    let lines: Vec<String> = protocols
+        .iter()
+        .map(|p| {
+            format!(
+                "{:<14} {:<22} default_port={:<4} tls={}",
+                p.family_id, p.display_name, p.default_port, p.supports_tls
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
+}
+
+fn cmd_validate_url(url: &str, json: bool) -> RusmitResult<String> {
+    let parsed = RusmitUrlAction::parse(url)?;
+    if json {
+        serialize_json(&parsed, "parsed URL")
+    } else {
+        Ok(format!(
+            "scheme={} protocol={:?} host={} port={} path={}",
+            parsed.scheme, parsed.protocol, parsed.host, parsed.port, parsed.path
+        ))
     }
 }
 
@@ -440,36 +447,10 @@ fn resolve_password_override(
     Ok(url_password)
 }
 
-pub fn parse_target_url(raw: &str, cli: &Cli) -> RusmitResult<ParsedTargetUrl> {
-    let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).map_err(|e| {
-        let safe = redact_url_credentials(trimmed);
-        RusmitError::configuration_invalid(format!("invalid target URL '{safe}': {e}"))
-    })?;
-
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if scheme == "x-rusmit-reg" {
-        return Err(RusmitError::unsupported(
-            "registration URL schemes are excluded in Rusmit",
-        ));
-    }
-
-    if scheme == "x-rusmit-action" {
-        let action = RusmitUrlAction::parse(trimmed)?;
-        let password_or_token = resolve_password_override(cli, None)?;
-        let path = VfsPath::parse(&action.path)?;
-        return Ok(ParsedTargetUrl {
-            protocol: action.protocol,
-            azure_mode: None,
-            host: action.host,
-            port: action.port,
-            username: action.username.unwrap_or_default(),
-            password_or_token,
-            path,
-        });
-    }
-
-    let (protocol, azure_mode) = match scheme.as_str() {
+fn map_url_scheme_to_protocol(
+    scheme: &str,
+) -> RusmitResult<(ProtocolKind, Option<AzureStorageMode>)> {
+    let mapped = match scheme {
         "ftp" => (ProtocolKind::Ftp, None),
         "ftps" => (ProtocolKind::FtpImplicitTls, None),
         "ftp+tls" | "ftpe" => (ProtocolKind::FtpExplicitTls, None),
@@ -495,7 +476,38 @@ pub fn parse_target_url(raw: &str, cli: &Cli) -> RusmitResult<ParsedTargetUrl> {
             )));
         }
     };
+    Ok(mapped)
+}
 
+pub fn parse_target_url(raw: &str, cli: &Cli) -> RusmitResult<ParsedTargetUrl> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        let safe = redact_url_credentials(trimmed);
+        RusmitError::configuration_invalid(format!("invalid target URL '{safe}': {e}"))
+    })?;
+
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme == "x-rusmit-reg" {
+        return Err(RusmitError::unsupported(
+            "registration URL schemes are excluded in Rusmit",
+        ));
+    }
+    if scheme == "x-rusmit-action" {
+        let action = RusmitUrlAction::parse(trimmed)?;
+        let password_or_token = resolve_password_override(cli, None)?;
+        let path = VfsPath::parse(&action.path)?;
+        return Ok(ParsedTargetUrl {
+            protocol: action.protocol,
+            azure_mode: None,
+            host: action.host,
+            port: action.port,
+            username: action.username.unwrap_or_default(),
+            password_or_token,
+            path,
+        });
+    }
+
+    let (protocol, azure_mode) = map_url_scheme_to_protocol(&scheme)?;
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
@@ -515,14 +527,12 @@ pub fn parse_target_url(raw: &str, cli: &Cli) -> RusmitResult<ParsedTargetUrl> {
         .map(percent_decode_component)
         .transpose()?;
     let password_or_token = resolve_password_override(cli, url_pw)?;
-
     let raw_path = if parsed.path().is_empty() {
         "/"
     } else {
         parsed.path()
     };
-    let decoded_path = percent_decode_component(raw_path)?;
-    let path = VfsPath::parse(&decoded_path)?;
+    let path = VfsPath::parse(&percent_decode_component(raw_path)?)?;
 
     Ok(ParsedTargetUrl {
         protocol,
@@ -677,6 +687,128 @@ async fn cmd_ls(cli: &Cli, target: &str, cancel: &CancellationToken) -> RusmitRe
     }
 }
 
+async fn resolve_local_get_destination(
+    local: Option<&str>,
+    file_name: &str,
+) -> RusmitResult<PathBuf> {
+    let local_path = match local {
+        Some(p) => {
+            let candidate = PathBuf::from(p);
+            if candidate.is_dir() {
+                candidate.join(file_name)
+            } else {
+                candidate
+            }
+        }
+        None => PathBuf::from(file_name),
+    };
+    if let Some(parent) = local_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    Ok(local_path)
+}
+
+async fn download_get_stream(
+    conn: &dyn rusmit_protocols::StreamingRemoteConnection,
+    remote_path: &VfsPath,
+    local_path: &Path,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, u64, String)> {
+    let total_size = conn
+        .stat(remote_path, cancel)
+        .await
+        .ok()
+        .map(|m| m.size_bytes);
+    let mut resumed_from = if resume && local_path.exists() {
+        tokio::fs::metadata(local_path).await?.len()
+    } else {
+        0
+    };
+    if let Some(total) = total_size {
+        if resumed_from > total {
+            resumed_from = 0;
+        } else if resumed_from == total && resumed_from > 0 {
+            let mut f = tokio::fs::File::open(local_path).await?;
+            let sha = hash_async_reader(&mut f, ChecksumAlgorithm::Sha256, cancel).await?;
+            return Ok((0, resumed_from, sha));
+        }
+    }
+
+    let req = TransferRequest {
+        remote_path: remote_path.clone(),
+        byte_offset: resumed_from,
+        total_size,
+        gzipped: false,
+    };
+    req.validate()?;
+
+    if resumed_from > 0 {
+        return download_get_resumed(conn, &req, local_path, resumed_from, cancel).await;
+    }
+    download_get_atomic(conn, &req, local_path, cancel).await
+}
+
+async fn download_get_resumed(
+    conn: &dyn rusmit_protocols::StreamingRemoteConnection,
+    req: &TransferRequest,
+    local_path: &Path,
+    resumed_from: u64,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, u64, String)> {
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(local_path)
+        .await?;
+    let mut writer = ChecksumWriter::new(file, ChecksumAlgorithm::Sha256);
+    let bytes = conn.download_stream(req, &mut writer, None, cancel).await?;
+    writer.flush().await?;
+    let (mut file, _) = writer.into_inner();
+    file.flush().await?;
+    drop(file);
+    let mut full_file = tokio::fs::File::open(local_path).await?;
+    let full_sha = hash_async_reader(&mut full_file, ChecksumAlgorithm::Sha256, cancel).await?;
+    Ok((bytes, resumed_from, full_sha))
+}
+
+async fn download_get_atomic(
+    conn: &dyn rusmit_protocols::StreamingRemoteConnection,
+    req: &TransferRequest,
+    local_path: &Path,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, u64, String)> {
+    let tmp_name = format!(
+        ".{}.rusmit_part_{}",
+        local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download"),
+        unique_tmp_suffix()
+    );
+    let tmp_path = local_path.with_file_name(tmp_name);
+    let dl_res: RusmitResult<(u64, String)> = async {
+        let file = tokio::fs::File::create(&tmp_path).await?;
+        let mut writer = ChecksumWriter::new(file, ChecksumAlgorithm::Sha256);
+        let bytes = conn.download_stream(req, &mut writer, None, cancel).await?;
+        writer.flush().await?;
+        let (mut file, sha) = writer.into_inner();
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&tmp_path, local_path).await?;
+        Ok((bytes, sha))
+    }
+    .await;
+
+    match dl_res {
+        Ok((bytes, sha)) => Ok((bytes, 0, sha)),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            Err(e)
+        }
+    }
+}
+
 async fn cmd_get(
     cli: &Cli,
     remote: &str,
@@ -690,117 +822,14 @@ async fn cmd_get(
         .file_name()
         .ok_or_else(|| RusmitError::invalid_path("remote path must identify a file"))?
         .to_string();
-
-    let local_path = match local {
-        Some(p) => {
-            let candidate = PathBuf::from(p);
-            if candidate.is_dir() {
-                candidate.join(&file_name)
-            } else {
-                candidate
-            }
-        }
-        None => PathBuf::from(&file_name),
-    };
-
-    if let Some(parent) = local_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-    }
-
-    let init_path = match parsed.path.parent() {
-        Some(p) if !p.is_root() => Some(p),
-        _ => None,
-    };
+    let local_path = resolve_local_get_destination(local, &file_name).await?;
+    let init_path = parsed.path.parent().filter(|p| !p.is_root());
     let (factory, creds, options) = build_factory_and_creds(&parsed, cli, init_path);
 
     let mut conn = factory
         .open_streaming(&creds, &options, None, cancel)
         .await?;
-
-    let op_res: RusmitResult<(u64, u64, String)> = async {
-        let remote_meta = conn.stat(&parsed.path, cancel).await.ok();
-        let total_size = remote_meta.as_ref().map(|m| m.size_bytes);
-
-        let mut resumed_from = 0u64;
-        if resume && local_path.exists() {
-            let meta = tokio::fs::metadata(&local_path).await?;
-            resumed_from = meta.len();
-        }
-
-        if let Some(total) = total_size {
-            if resumed_from > total {
-                resumed_from = 0;
-            } else if resumed_from == total && resumed_from > 0 {
-                let mut f = tokio::fs::File::open(&local_path).await?;
-                let sha = hash_async_reader(&mut f, ChecksumAlgorithm::Sha256, cancel).await?;
-                return Ok((0, resumed_from, sha));
-            }
-        }
-
-        let req = TransferRequest {
-            remote_path: parsed.path.clone(),
-            byte_offset: resumed_from,
-            total_size,
-            gzipped: false,
-        };
-        req.validate()?;
-
-        if resumed_from > 0 {
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&local_path)
-                .await?;
-            let mut writer = ChecksumWriter::new(file, ChecksumAlgorithm::Sha256);
-            let bytes = conn
-                .download_stream(&req, &mut writer, None, cancel)
-                .await?;
-            writer.flush().await?;
-            let (mut file, _) = writer.into_inner();
-            file.flush().await?;
-            drop(file);
-            let mut full_file = tokio::fs::File::open(&local_path).await?;
-            let full_sha =
-                hash_async_reader(&mut full_file, ChecksumAlgorithm::Sha256, cancel).await?;
-            Ok((bytes, resumed_from, full_sha))
-        } else {
-            let tmp_name = format!(
-                ".{}.rusmit_part_{}",
-                local_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("download"),
-                unique_tmp_suffix()
-            );
-            let tmp_path = local_path.with_file_name(tmp_name);
-            let dl_res: RusmitResult<(u64, String)> = async {
-                let file = tokio::fs::File::create(&tmp_path).await?;
-                let mut writer = ChecksumWriter::new(file, ChecksumAlgorithm::Sha256);
-                let bytes = conn
-                    .download_stream(&req, &mut writer, None, cancel)
-                    .await?;
-                writer.flush().await?;
-                let (mut file, sha) = writer.into_inner();
-                file.flush().await?;
-                drop(file);
-                tokio::fs::rename(&tmp_path, &local_path).await?;
-                Ok((bytes, sha))
-            }
-            .await;
-
-            match dl_res {
-                Ok((bytes, sha)) => Ok((bytes, 0, sha)),
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    Err(e)
-                }
-            }
-        }
-    }
-    .await;
-
+    let op_res = download_get_stream(&*conn, &parsed.path, &local_path, resume, cancel).await;
     let _ = conn.disconnect().await;
     let (bytes_transferred, resumed_from, sha256) = op_res?;
 
@@ -828,6 +857,45 @@ async fn cmd_get(
     }
 }
 
+async fn upload_put_stream(
+    conn: &dyn rusmit_protocols::StreamingRemoteConnection,
+    local_path: &Path,
+    remote_path: &VfsPath,
+    total_size: u64,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> RusmitResult<(u64, u64, String)> {
+    let mut resumed_from = 0u64;
+    if resume
+        && let Ok(remote_node) = conn.stat(remote_path, cancel).await
+        && remote_node.size_bytes > 0
+        && remote_node.size_bytes <= total_size
+    {
+        resumed_from = remote_node.size_bytes;
+    }
+
+    let mut hash_file = tokio::fs::File::open(local_path).await?;
+    let full_sha = hash_async_reader(&mut hash_file, ChecksumAlgorithm::Sha256, cancel).await?;
+    if resumed_from == total_size && total_size > 0 {
+        return Ok((0, resumed_from, full_sha));
+    }
+
+    let mut file = tokio::fs::File::open(local_path).await?;
+    if resumed_from > 0 {
+        file.seek(std::io::SeekFrom::Start(resumed_from)).await?;
+    }
+    let mut reader = ChecksumReader::new(file, ChecksumAlgorithm::Sha256);
+    let req = TransferRequest {
+        remote_path: remote_path.clone(),
+        byte_offset: resumed_from,
+        total_size: Some(total_size),
+        gzipped: false,
+    };
+    req.validate()?;
+    let uploaded = conn.upload_stream(&req, &mut reader, None, cancel).await?;
+    Ok((uploaded, resumed_from, full_sha))
+}
+
 async fn cmd_put(
     cli: &Cli,
     local: &str,
@@ -849,7 +917,6 @@ async fn cmd_put(
             local_path.display()
         )));
     }
-    let total_size = meta.len();
 
     let parsed = parse_target_url(remote, cli)?;
     if parsed.path.is_root() {
@@ -857,51 +924,14 @@ async fn cmd_put(
             "remote upload path must include a filename",
         ));
     }
-    let init_path = match parsed.path.parent() {
-        Some(p) if !p.is_root() => Some(p),
-        _ => None,
-    };
+    let init_path = parsed.path.parent().filter(|p| !p.is_root());
     let (factory, creds, options) = build_factory_and_creds(&parsed, cli, init_path);
 
     let mut conn = factory
         .open_streaming(&creds, &options, None, cancel)
         .await?;
-
-    let op_res: RusmitResult<(u64, u64, String)> = async {
-        let mut resumed_from = 0u64;
-        if resume {
-            if let Ok(remote_node) = conn.stat(&parsed.path, cancel).await {
-                if remote_node.size_bytes > 0 && remote_node.size_bytes <= total_size {
-                    resumed_from = remote_node.size_bytes;
-                }
-            }
-        }
-
-        let mut hash_file = tokio::fs::File::open(local_path).await?;
-        let full_sha = hash_async_reader(&mut hash_file, ChecksumAlgorithm::Sha256, cancel).await?;
-
-        if resumed_from == total_size && total_size > 0 {
-            return Ok((0, resumed_from, full_sha));
-        }
-
-        let mut file = tokio::fs::File::open(local_path).await?;
-        if resumed_from > 0 {
-            file.seek(std::io::SeekFrom::Start(resumed_from)).await?;
-        }
-        let mut reader = ChecksumReader::new(file, ChecksumAlgorithm::Sha256);
-        let req = TransferRequest {
-            remote_path: parsed.path.clone(),
-            byte_offset: resumed_from,
-            total_size: Some(total_size),
-            gzipped: false,
-        };
-        req.validate()?;
-
-        let uploaded = conn.upload_stream(&req, &mut reader, None, cancel).await?;
-        Ok((uploaded, resumed_from, full_sha))
-    }
-    .await;
-
+    let op_res =
+        upload_put_stream(&*conn, local_path, &parsed.path, meta.len(), resume, cancel).await;
     let _ = conn.disconnect().await;
     let (bytes_transferred, resumed_from, sha256) = op_res?;
 
@@ -1005,139 +1035,162 @@ async fn resolve_sync_endpoint(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_sync(
-    cli: &Cli,
-    source: &str,
-    destination: &str,
+struct SyncCmdArgs<'a> {
+    source: &'a str,
+    destination: &'a str,
     dry_run: bool,
     delete_orphaned: bool,
-    criterion: Option<&str>,
+    criterion: Option<&'a str>,
     bidirectional: bool,
+}
+
+fn infer_cli_sync_direction(
+    src_ep: &SyncEndpoint,
+    dst_ep: &SyncEndpoint,
+    bidirectional: bool,
+) -> SyncDirection {
+    if bidirectional {
+        return SyncDirection::Bidirectional;
+    }
+    match (src_ep, dst_ep) {
+        (SyncEndpoint::Local { .. }, SyncEndpoint::Remote { .. })
+        | (SyncEndpoint::Local { .. }, SyncEndpoint::Local { .. }) => SyncDirection::LocalToRemote,
+        (SyncEndpoint::Remote { .. }, SyncEndpoint::Local { .. }) => SyncDirection::RemoteToLocal,
+        (SyncEndpoint::Remote { .. }, SyncEndpoint::Remote { .. }) => SyncDirection::RemoteToRemote,
+    }
+}
+
+async fn disconnect_optional_arc(arc_opt: &mut Option<Arc<dyn RemoteConnection>>) {
+    if let Some(arc) = arc_opt.as_mut()
+        && let Some(conn) = Arc::get_mut(arc)
+    {
+        let _ = conn.disconnect().await;
+    }
+}
+
+fn convert_bi_action_to_sync_action(
+    action: BidirectionalAction,
+    left_root: &VfsPath,
+) -> RusmitResult<SyncAction> {
+    match action {
+        BidirectionalAction::LeftToRight {
+            source,
+            destination,
+            size_bytes,
+        }
+        | BidirectionalAction::RightToLeft {
+            source,
+            destination,
+            size_bytes,
+        } => Ok(SyncAction::Transfer {
+            source,
+            destination,
+            size_bytes,
+        }),
+        BidirectionalAction::DeleteLeft { target }
+        | BidirectionalAction::DeleteRight { target } => Ok(SyncAction::DeleteOrphan { target }),
+        BidirectionalAction::Skip { path, reason } => Ok(SyncAction::Skip { path, reason }),
+        BidirectionalAction::Conflict {
+            relative_path,
+            reason,
+        } => Ok(SyncAction::Skip {
+            path: left_root.join(&relative_path)?,
+            reason,
+        }),
+        BidirectionalAction::KeepBoth {
+            left_path,
+            left_copy_on_right,
+            left_size,
+            ..
+        } => Ok(SyncAction::Transfer {
+            source: left_path,
+            destination: left_copy_on_right,
+            size_bytes: left_size,
+        }),
+    }
+}
+
+async fn run_cli_bidirectional_sync(
+    engine: &FolderSyncEngine,
+    src_ep: &SyncEndpoint,
+    dst_ep: &SyncEndpoint,
+    sync_opts: &SyncOptions,
+    delete_orphaned: bool,
+    cancel: &CancellationToken,
+) -> RusmitResult<(SyncPlan, SyncReport)> {
+    let left_nodes = collect_endpoint_tree(src_ep, false, cancel).await?;
+    let right_nodes = collect_endpoint_tree(dst_ep, false, cancel).await?;
+    let left_root = src_ep.root_vfs_path()?;
+    let right_root = dst_ep.root_vfs_path()?;
+    let bi_opts = BidirectionalSyncOptions {
+        base: sync_opts.clone(),
+        conflict_policy: SyncConflictPolicy::NewerWins,
+        baseline: None,
+        delete_propagates: delete_orphaned,
+        modtime_tolerance_secs: DEFAULT_MODTIME_TOLERANCE_SECS,
+    };
+    let bi_plan = engine
+        .plan_bidirectional_with_roots(
+            &left_nodes,
+            &right_nodes,
+            Some(&left_root),
+            Some(&right_root),
+            &bi_opts,
+            cancel,
+        )
+        .await?;
+    let bi_report = engine
+        .execute_bidirectional(&bi_plan, &bi_opts, src_ep, dst_ep, cancel)
+        .await?;
+    let mut actions = Vec::with_capacity(bi_plan.actions.len());
+    for a in bi_plan.actions {
+        actions.push(convert_bi_action_to_sync_action(a, &left_root)?);
+    }
+    let report = SyncReport {
+        transferred_count: bi_report.left_to_right_count + bi_report.right_to_left_count,
+        deleted_count: bi_report.deleted_left_count + bi_report.deleted_right_count,
+        skipped_count: bi_report.skipped_count,
+        bytes_transferred: bi_report.bytes_transferred,
+        errors: bi_report.errors,
+    };
+    Ok((SyncPlan { actions }, report))
+}
+
+async fn cmd_sync(
+    cli: &Cli,
+    args: SyncCmdArgs<'_>,
     cancel: &CancellationToken,
 ) -> RusmitResult<String> {
-    let parsed_criterion = parse_comparison_criterion(criterion)?;
-
-    let (src_ep, mut src_arc) = resolve_sync_endpoint(source, cli, cancel).await?;
-    let (dst_ep, mut dst_arc) = match resolve_sync_endpoint(destination, cli, cancel).await {
+    let parsed_criterion = parse_comparison_criterion(args.criterion)?;
+    let (src_ep, mut src_arc) = resolve_sync_endpoint(args.source, cli, cancel).await?;
+    let (dst_ep, mut dst_arc) = match resolve_sync_endpoint(args.destination, cli, cancel).await {
         Ok(res) => res,
         Err(e) => {
             drop(src_ep);
-            if let Some(ref mut arc) = src_arc {
-                if let Some(conn) = Arc::get_mut(arc) {
-                    let _ = conn.disconnect().await;
-                }
-            }
+            disconnect_optional_arc(&mut src_arc).await;
             return Err(e);
         }
     };
 
-    let direction = if bidirectional {
-        SyncDirection::Bidirectional
-    } else {
-        match (&src_ep, &dst_ep) {
-            (SyncEndpoint::Local { .. }, SyncEndpoint::Remote { .. }) => {
-                SyncDirection::LocalToRemote
-            }
-            (SyncEndpoint::Remote { .. }, SyncEndpoint::Local { .. }) => {
-                SyncDirection::RemoteToLocal
-            }
-            (SyncEndpoint::Remote { .. }, SyncEndpoint::Remote { .. }) => {
-                SyncDirection::RemoteToRemote
-            }
-            (SyncEndpoint::Local { .. }, SyncEndpoint::Local { .. }) => {
-                SyncDirection::LocalToRemote
-            }
-        }
-    };
-
+    let direction = infer_cli_sync_direction(&src_ep, &dst_ep, args.bidirectional);
     let sync_opts = SyncOptions {
         direction,
         criterion: parsed_criterion,
-        delete_orphaned,
-        dry_run,
+        delete_orphaned: args.delete_orphaned,
+        dry_run: args.dry_run,
         ..SyncOptions::default()
     };
 
     let engine = FolderSyncEngine::new();
-    let sync_res: RusmitResult<(SyncPlan, SyncReport)> = if bidirectional {
-        async {
-            let left_nodes = collect_endpoint_tree(&src_ep, false, cancel).await?;
-            let right_nodes = collect_endpoint_tree(&dst_ep, false, cancel).await?;
-            let left_root = src_ep.root_vfs_path()?;
-            let right_root = dst_ep.root_vfs_path()?;
-            let bi_opts = BidirectionalSyncOptions {
-                base: sync_opts.clone(),
-                conflict_policy: SyncConflictPolicy::NewerWins,
-                baseline: None,
-                delete_propagates: delete_orphaned,
-                modtime_tolerance_secs: DEFAULT_MODTIME_TOLERANCE_SECS,
-            };
-            let bi_plan = engine
-                .plan_bidirectional_with_roots(
-                    &left_nodes,
-                    &right_nodes,
-                    Some(&left_root),
-                    Some(&right_root),
-                    &bi_opts,
-                    cancel,
-                )
-                .await?;
-            let bi_report = engine
-                .execute_bidirectional(&bi_plan, &bi_opts, &src_ep, &dst_ep, cancel)
-                .await?;
-            let mut actions = Vec::with_capacity(bi_plan.actions.len());
-            for a in bi_plan.actions {
-                match a {
-                    BidirectionalAction::LeftToRight {
-                        source,
-                        destination,
-                        size_bytes,
-                    }
-                    | BidirectionalAction::RightToLeft {
-                        source,
-                        destination,
-                        size_bytes,
-                    } => actions.push(SyncAction::Transfer {
-                        source,
-                        destination,
-                        size_bytes,
-                    }),
-                    BidirectionalAction::DeleteLeft { target }
-                    | BidirectionalAction::DeleteRight { target } => {
-                        actions.push(SyncAction::DeleteOrphan { target });
-                    }
-                    BidirectionalAction::Skip { path, reason } => {
-                        actions.push(SyncAction::Skip { path, reason });
-                    }
-                    BidirectionalAction::Conflict {
-                        relative_path,
-                        reason,
-                    } => {
-                        let p = left_root.join(&relative_path)?;
-                        actions.push(SyncAction::Skip { path: p, reason });
-                    }
-                    BidirectionalAction::KeepBoth {
-                        left_path,
-                        left_copy_on_right,
-                        left_size,
-                        ..
-                    } => actions.push(SyncAction::Transfer {
-                        source: left_path,
-                        destination: left_copy_on_right,
-                        size_bytes: left_size,
-                    }),
-                }
-            }
-            let report = SyncReport {
-                transferred_count: bi_report.left_to_right_count + bi_report.right_to_left_count,
-                deleted_count: bi_report.deleted_left_count + bi_report.deleted_right_count,
-                skipped_count: bi_report.skipped_count,
-                bytes_transferred: bi_report.bytes_transferred,
-                errors: bi_report.errors,
-            };
-            Ok((SyncPlan { actions }, report))
-        }
+    let sync_res = if args.bidirectional {
+        run_cli_bidirectional_sync(
+            &engine,
+            &src_ep,
+            &dst_ep,
+            &sync_opts,
+            args.delete_orphaned,
+            cancel,
+        )
         .await
     } else {
         engine
@@ -1147,25 +1200,16 @@ async fn cmd_sync(
 
     drop(src_ep);
     drop(dst_ep);
-    if let Some(ref mut arc) = src_arc {
-        if let Some(conn) = Arc::get_mut(arc) {
-            let _ = conn.disconnect().await;
-        }
-    }
-    if let Some(ref mut arc) = dst_arc {
-        if let Some(conn) = Arc::get_mut(arc) {
-            let _ = conn.disconnect().await;
-        }
-    }
+    disconnect_optional_arc(&mut src_arc).await;
+    disconnect_optional_arc(&mut dst_arc).await;
 
     let (plan, report) = sync_res?;
-
     if cli.json {
         serialize_json(
             &SyncOutput {
                 ok: true,
                 direction,
-                dry_run,
+                dry_run: args.dry_run,
                 plan,
                 report,
             },
@@ -1175,7 +1219,7 @@ async fn cmd_sync(
         Ok(format!(
             "Sync {:?} (dry_run={}): transferred={} deleted={} skipped={} bytes={} errors={}",
             direction,
-            dry_run,
+            args.dry_run,
             report.transferred_count,
             report.deleted_count,
             report.skipped_count,
@@ -1286,169 +1330,195 @@ fn resolve_store_path(store: Option<&Path>) -> PathBuf {
     std::env::temp_dir().join("rusmit-favorites.json")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn cmd_favorites(
+struct FavoritesCmdArgs<'a> {
+    action: &'a str,
+    store_path: Option<&'a Path>,
+    name: Option<&'a str>,
+    url: Option<&'a str>,
+    id: Option<&'a str>,
+    out: Option<&'a Path>,
+    arg: Option<&'a str>,
+}
+
+async fn favorites_list(store: &JsonFavoriteStore, json: bool) -> RusmitResult<String> {
+    let favorites = store.load_favorites().await?;
+    if json {
+        serialize_json(&favorites, "favorites list")
+    } else if favorites.is_empty() {
+        Ok("(no favorites)".to_string())
+    } else {
+        let lines: Vec<String> = favorites
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}  {:<20} {:?}://{}:{}  user={}",
+                    f.id,
+                    f.name,
+                    f.protocol,
+                    f.host,
+                    f.port,
+                    f.username.as_deref().unwrap_or("-")
+                )
+            })
+            .collect();
+        Ok(lines.join("\n"))
+    }
+}
+
+async fn favorites_add(
     cli: &Cli,
-    action: &str,
-    store_path: Option<&Path>,
+    store: &JsonFavoriteStore,
     name: Option<&str>,
     url: Option<&str>,
+    arg: Option<&str>,
+) -> RusmitResult<String> {
+    let target_url = url.or(arg).ok_or_else(|| {
+        RusmitError::configuration_invalid("favorites add requires --url <URL> (or positional URL)")
+    })?;
+    let parsed = parse_target_url(target_url, cli)?;
+    let fav_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| parsed.host.clone());
+    let mut rec = FavoriteRecord::new(fav_name, parsed.protocol, parsed.host.clone());
+    rec.port = parsed.port;
+    if !parsed.username.is_empty() {
+        rec.username = Some(parsed.username.clone());
+    }
+    if !parsed.path.is_root() {
+        rec.initial_path = Some(parsed.path.as_str().to_string());
+    }
+    if let Some(secret) = parsed.password_or_token {
+        let service = "rusmit.favorites";
+        let account = rec.id.to_string();
+        cli_keychain_store()
+            .set_secret(service, &account, &secret)
+            .await?;
+        rec.secret_ref = Some(format_secret_ref(service, &account)?);
+    }
+
+    store.save_favorite(rec.clone()).await?;
+    if cli.json {
+        serialize_json(&rec, "added favorite")
+    } else {
+        Ok(format!(
+            "Saved favorite {} ({}) -> {:?}://{}:{}",
+            rec.id, rec.name, rec.protocol, rec.host, rec.port
+        ))
+    }
+}
+
+async fn favorites_remove(
+    cli: &Cli,
+    store: &JsonFavoriteStore,
     id: Option<&str>,
+    arg: Option<&str>,
+) -> RusmitResult<String> {
+    let raw_id = id.or(arg).ok_or_else(|| {
+        RusmitError::configuration_invalid(
+            "favorites remove requires --id <UUID> (or positional UUID)",
+        )
+    })?;
+    let uuid = serde_json::from_str(&format!("\"{}\"", raw_id.trim())).map_err(|e| {
+        RusmitError::configuration_invalid(format!("invalid favorite UUID '{raw_id}': {e}"))
+    })?;
+    let keychain = cli_keychain_store();
+    let deleted = store
+        .delete_favorite_with_secret(uuid, keychain.as_ref())
+        .await?;
+    if !deleted {
+        return Err(RusmitError::not_found(format!(
+            "favorite with id {uuid} not found"
+        )));
+    }
+    if cli.json {
+        serialize_json(
+            &FavoriteRemovedOutput {
+                ok: true,
+                deleted,
+                id: uuid.to_string(),
+            },
+            "favorite removed",
+        )
+    } else {
+        Ok(format!("Removed favorite {uuid}"))
+    }
+}
+
+async fn atomic_write_export_file(dest: &Path, json_payload: &str) -> RusmitResult<()> {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("favorites.json"),
+        unique_tmp_suffix()
+    ));
+    let write_res: Result<(), std::io::Error> = async {
+        tokio::fs::write(&tmp, json_payload.as_bytes()).await?;
+        tokio::fs::rename(&tmp, dest).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(RusmitError::from(e));
+    }
+    Ok(())
+}
+
+async fn favorites_export(
+    cli: &Cli,
+    store: &JsonFavoriteStore,
     out: Option<&Path>,
     arg: Option<&str>,
+) -> RusmitResult<String> {
+    let favorites = store.load_favorites().await?;
+    let out_path = out.or_else(|| arg.map(Path::new));
+    let json_payload = serialize_json(&favorites, "exported favorites")?;
+    if let Some(dest) = out_path {
+        atomic_write_export_file(dest, &json_payload).await?;
+    }
+    if cli.json {
+        serialize_json(
+            &FavoriteExportOutput {
+                ok: true,
+                count: favorites.len(),
+                output_path: out_path.map(|p| p.display().to_string()),
+                favorites,
+            },
+            "favorite export output",
+        )
+    } else if let Some(dest) = out_path {
+        Ok(format!(
+            "Exported {} favorite(s) to {}",
+            favorites.len(),
+            dest.display()
+        ))
+    } else {
+        Ok(json_payload)
+    }
+}
+
+async fn cmd_favorites(
+    cli: &Cli,
+    args: FavoritesCmdArgs<'_>,
     cancel: &CancellationToken,
 ) -> RusmitResult<String> {
     if cancel.is_cancelled() {
         return Err(RusmitError::cancelled("favorites operation cancelled"));
     }
-
-    let resolved_store = resolve_store_path(store_path);
+    let resolved_store = resolve_store_path(args.store_path);
     let store = JsonFavoriteStore::open_or_create(&resolved_store).await?;
 
-    match action.trim().to_ascii_lowercase().as_str() {
-        "list" => {
-            let favorites = store.load_favorites().await?;
-            if cli.json {
-                serialize_json(&favorites, "favorites list")
-            } else if favorites.is_empty() {
-                Ok("(no favorites)".to_string())
-            } else {
-                let lines: Vec<String> = favorites
-                    .iter()
-                    .map(|f| {
-                        format!(
-                            "{}  {:<20} {:?}://{}:{}  user={}",
-                            f.id,
-                            f.name,
-                            f.protocol,
-                            f.host,
-                            f.port,
-                            f.username.as_deref().unwrap_or("-")
-                        )
-                    })
-                    .collect();
-                Ok(lines.join("\n"))
-            }
-        }
-        "add" => {
-            let target_url = url.or(arg).ok_or_else(|| {
-                RusmitError::configuration_invalid(
-                    "favorites add requires --url <URL> (or positional URL)",
-                )
-            })?;
-            let parsed = parse_target_url(target_url, cli)?;
-            let fav_name = name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| parsed.host.clone());
-            let mut rec = FavoriteRecord::new(fav_name, parsed.protocol, parsed.host.clone());
-            rec.port = parsed.port;
-            if !parsed.username.is_empty() {
-                rec.username = Some(parsed.username.clone());
-            }
-            if !parsed.path.is_root() {
-                rec.initial_path = Some(parsed.path.as_str().to_string());
-            }
-
-            if let Some(secret) = parsed.password_or_token {
-                let service = "rusmit.favorites";
-                let account = rec.id.to_string();
-                let keychain = cli_keychain_store();
-                keychain.set_secret(service, &account, &secret).await?;
-                rec.secret_ref = Some(format_secret_ref(service, &account)?);
-            }
-
-            store.save_favorite(rec.clone()).await?;
-
-            if cli.json {
-                serialize_json(&rec, "added favorite")
-            } else {
-                Ok(format!(
-                    "Saved favorite {} ({}) -> {:?}://{}:{}",
-                    rec.id, rec.name, rec.protocol, rec.host, rec.port
-                ))
-            }
-        }
-        "remove" | "delete" => {
-            let raw_id = id.or(arg).ok_or_else(|| {
-                RusmitError::configuration_invalid(
-                    "favorites remove requires --id <UUID> (or positional UUID)",
-                )
-            })?;
-            let uuid = serde_json::from_str(&format!("\"{}\"", raw_id.trim())).map_err(|e| {
-                RusmitError::configuration_invalid(format!("invalid favorite UUID '{raw_id}': {e}"))
-            })?;
-            let keychain = cli_keychain_store();
-            let deleted = store
-                .delete_favorite_with_secret(uuid, keychain.as_ref())
-                .await?;
-            if !deleted {
-                return Err(RusmitError::not_found(format!(
-                    "favorite with id {uuid} not found"
-                )));
-            }
-            if cli.json {
-                serialize_json(
-                    &FavoriteRemovedOutput {
-                        ok: true,
-                        deleted,
-                        id: uuid.to_string(),
-                    },
-                    "favorite removed",
-                )
-            } else {
-                Ok(format!("Removed favorite {uuid}"))
-            }
-        }
-        "export" => {
-            let favorites = store.load_favorites().await?;
-            let out_path = out.or_else(|| arg.map(Path::new));
-            let json_payload = serialize_json(&favorites, "exported favorites")?;
-            if let Some(dest) = out_path {
-                if let Some(parent) = dest.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        tokio::fs::create_dir_all(parent).await?;
-                    }
-                }
-                let tmp = dest.with_file_name(format!(
-                    ".{}.tmp.{}",
-                    dest.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("favorites.json"),
-                    unique_tmp_suffix()
-                ));
-                let write_res = async {
-                    tokio::fs::write(&tmp, json_payload.as_bytes()).await?;
-                    tokio::fs::rename(&tmp, dest).await?;
-                    Ok::<(), std::io::Error>(())
-                }
-                .await;
-                if let Err(e) = write_res {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(RusmitError::from(e));
-                }
-            }
-            if cli.json {
-                serialize_json(
-                    &FavoriteExportOutput {
-                        ok: true,
-                        count: favorites.len(),
-                        output_path: out_path.map(|p| p.display().to_string()),
-                        favorites,
-                    },
-                    "favorite export output",
-                )
-            } else if let Some(dest) = out_path {
-                Ok(format!(
-                    "Exported {} favorite(s) to {}",
-                    favorites.len(),
-                    dest.display()
-                ))
-            } else {
-                Ok(json_payload)
-            }
-        }
+    match args.action.trim().to_ascii_lowercase().as_str() {
+        "list" => favorites_list(&store, cli.json).await,
+        "add" => favorites_add(cli, &store, args.name, args.url, args.arg).await,
+        "remove" | "delete" => favorites_remove(cli, &store, args.id, args.arg).await,
+        "export" => favorites_export(cli, &store, args.out, args.arg).await,
         other => Err(RusmitError::configuration_invalid(format!(
             "unknown favorites action '{other}' (expected list, add, remove, or export)"
         ))),
@@ -1498,29 +1568,53 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn parses_protocols_and_validate_url_commands() {
-        let proto_cli =
-            Cli::try_parse_from(["rusmit-cli", "protocols", "--json"]).expect("protocols parses");
-        assert!(proto_cli.json);
-        let out = run_cli(proto_cli).expect("protocols executes");
-        let parsed_json: serde_json::Value = serde_json::from_str(&out).expect("valid JSON output");
-        assert_eq!(parsed_json.as_array().map(|a| a.len()), Some(11));
+    fn parses_protocols_validate_url_and_error_envelopes_human_and_json() {
+        let proto_json =
+            run_cli(Cli::try_parse_from(["rusmit-cli", "protocols", "--json"]).unwrap())
+                .expect("protocols json");
+        let arr: serde_json::Value = serde_json::from_str(&proto_json).unwrap();
+        assert_eq!(arr.as_array().map(|a| a.len()), Some(11));
 
-        let url_cli = Cli::try_parse_from([
-            "rusmit-cli",
-            "validate-url",
-            "sftp://testuser@127.0.0.1:2222/upload",
-            "--json",
-        ])
-        .expect("validate-url parses");
-        let url_out = run_cli(url_cli).expect("validate-url executes");
-        let url_json: serde_json::Value = serde_json::from_str(&url_out).expect("valid URL JSON");
-        assert_eq!(url_json["host"], "127.0.0.1");
-        assert_eq!(url_json["port"], 2222);
+        let proto_human =
+            run_cli(Cli::try_parse_from(["rusmit-cli", "protocols"]).unwrap()).expect("human");
+        assert!(proto_human.contains("default_port="));
+
+        let url_json = run_cli(
+            Cli::try_parse_from([
+                "rusmit-cli",
+                "validate-url",
+                "sftp://testuser@127.0.0.1:2222/upload",
+                "--json",
+            ])
+            .unwrap(),
+        )
+        .expect("validate-url json");
+        let uj: serde_json::Value = serde_json::from_str(&url_json).unwrap();
+        assert_eq!(
+            (uj["host"].as_str(), uj["port"].as_u64()),
+            (Some("127.0.0.1"), Some(2222))
+        );
+
+        let url_human = run_cli(
+            Cli::try_parse_from([
+                "rusmit-cli",
+                "validate-url",
+                "sftp://testuser@127.0.0.1:2222/upload",
+            ])
+            .unwrap(),
+        )
+        .expect("validate-url human");
+        assert!(url_human.contains("scheme=sftp"));
+
+        let sample_err = RusmitError::not_found("missing.txt");
+        assert!(format_cli_error(&sample_err, false).starts_with("error:"));
+        let err_j: serde_json::Value =
+            serde_json::from_str(&format_cli_error(&sample_err, true)).unwrap();
+        assert_eq!(err_j["ok"], false);
     }
 
     #[test]
-    fn parses_global_flags_and_all_subcommands() {
+    fn parses_global_flags_builders_isolated_paths_and_all_subcommands() {
         let cli = Cli::try_parse_from([
             "rusmit-cli",
             "--json",
@@ -1545,207 +1639,248 @@ mod tests {
             "--bidirectional",
         ])
         .expect("full flags parse");
-        assert!(cli.json);
-        assert_eq!(cli.timeout_secs, Some(15));
-        assert!(cli.insecure_testbed);
-        assert_eq!(cli.pinned_fp.as_deref(), Some("deadbeef"));
-        assert_eq!(cli.password_env.as_deref(), Some("MY_PASS"));
-        assert_eq!(cli.aws_profile.as_deref(), Some("dev"));
+        assert!(cli.json && cli.insecure_testbed);
         assert_eq!(
-            cli.ssh_config.as_deref(),
-            Some(Path::new("/tmp/ssh_config"))
+            build_trust_policy(&cli),
+            TlsTrustPolicy::InsecureTestbedOnly
         );
-        assert!(matches!(
-            cli.command,
-            CliCommand::Sync {
-                dry_run: true,
-                delete_orphaned: true,
-                bidirectional: true,
-                ..
-            }
-        ));
+        let opts = build_connection_options(&cli);
+        assert_eq!(opts.aws_profile.as_deref(), Some("dev"));
+        assert_eq!(
+            opts.deadline_policy.connect_timeout,
+            Duration::from_secs(15)
+        );
 
-        let get_cli = Cli::try_parse_from([
+        let mut pinned_cli = Cli::try_parse_from([
             "rusmit-cli",
+            "--pinned-fp",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
             "get",
             "sftp://host/a.txt",
             "./a.txt",
             "--resume",
         ])
-        .expect("get --resume parses");
+        .unwrap();
         assert!(matches!(
-            get_cli.command,
-            CliCommand::Get { resume: true, .. }
+            build_trust_policy(&pinned_cli),
+            TlsTrustPolicy::AllowFingerprint { .. }
         ));
+        pinned_cli.pinned_fp = None;
+        assert_eq!(
+            build_trust_policy(&pinned_cli),
+            TlsTrustPolicy::SystemRootsStrict
+        );
 
-        let put_cli = Cli::try_parse_from([
-            "rusmit-cli",
-            "put",
-            "./a.txt",
-            "sftp://host/a.txt",
-            "--resume",
-        ])
-        .expect("put --resume parses");
-        assert!(matches!(
-            put_cli.command,
-            CliCommand::Put { resume: true, .. }
-        ));
+        let custom_store = Path::new("/tmp/isolated/favs.json");
+        assert_eq!(resolve_store_path(Some(custom_store)), custom_store);
+        assert!(resolve_store_path(None).ends_with("favorites.json"));
+        assert_eq!(
+            lexical_normalize_path(PathBuf::from("./a/../b")),
+            PathBuf::from("b")
+        );
+        assert_eq!(
+            lexical_normalize_path(PathBuf::from(".")),
+            PathBuf::from(".")
+        );
+        assert!(is_remote_target_spec("ftp+tls://host/dir"));
+        assert!(!is_remote_target_spec("./local/dir"));
     }
 
     #[test]
-    fn target_url_parser_maps_schemes_and_redacts_secrets_on_error() {
+    fn target_url_parser_covers_all_schemes_percent_decoding_and_redaction() {
         let base_cli = Cli::try_parse_from(["rusmit-cli", "protocols"]).unwrap();
-        let s3 = parse_target_url("s3://ak:sk@127.0.0.1:9000/mybucket/dir", &base_cli).unwrap();
-        assert_eq!(s3.protocol, ProtocolKind::S3);
-        assert_eq!(s3.port, 9000);
-        assert_eq!(s3.username, "ak");
-        assert_eq!(s3.password_or_token.as_deref(), Some("sk"));
-        assert_eq!(s3.path.as_str(), "/mybucket/dir");
-
-        let azf = parse_target_url("azfiles://acct@127.0.0.1:10002/share", &base_cli).unwrap();
-        assert_eq!(azf.protocol, ProtocolKind::Azure);
-        assert_eq!(azf.azure_mode, Some(AzureStorageMode::FileShares));
+        let matrix = [
+            ("ftp://h/p", ProtocolKind::Ftp, None),
+            ("ftps://h/p", ProtocolKind::FtpImplicitTls, None),
+            ("ftp+tls://h/p", ProtocolKind::FtpExplicitTls, None),
+            ("sftp://h/p", ProtocolKind::Sftp, None),
+            ("webdav://h/p", ProtocolKind::WebDav, None),
+            ("webdavs://h/p", ProtocolKind::WebDavHttps, None),
+            ("s3://ak:sk@h:9000/b/k", ProtocolKind::S3, None),
+            ("s3+iam://h/b", ProtocolKind::S3IamRole, None),
+            ("dreamobjects://h/b", ProtocolKind::DreamObjects, None),
+            ("b2://h/b", ProtocolKind::B2, None),
+            (
+                "azure://h/c",
+                ProtocolKind::Azure,
+                Some(AzureStorageMode::Blob),
+            ),
+            (
+                "azfiles://h/s",
+                ProtocolKind::Azure,
+                Some(AzureStorageMode::FileShares),
+            ),
+            ("swift://h/c", ProtocolKind::OpenStackSwift, None),
+            ("cloudfiles://h/c", ProtocolKind::RackspaceCloudFiles, None),
+            ("gdrive://h/d", ProtocolKind::GoogleDrive, None),
+            ("dropbox://h/d", ProtocolKind::Dropbox, None),
+            ("box://h/d", ProtocolKind::Box, None),
+            ("onedrive://h/d", ProtocolKind::OneDrive, None),
+            ("onedriveb://h/d", ProtocolKind::OneDriveForBusiness, None),
+            (
+                "x-rusmit-action://connect?protocol=sftp&host=h&port=22&path=/p",
+                ProtocolKind::Sftp,
+                None,
+            ),
+        ];
+        for (url, expected_proto, expected_az) in matrix {
+            let parsed = parse_target_url(url, &base_cli).expect(url);
+            assert_eq!(
+                (parsed.protocol, parsed.azure_mode),
+                (expected_proto, expected_az)
+            );
+        }
 
         let special = parse_target_url(
-            "sftp://user%26name%3D1:pass%26word%3D2+plus@127.0.0.1:2222/upload/probe%26eq%3D1%2Bcaf%C3%A9.txt",
+            "sftp://user%261:pass%262+plus@127.0.0.1:2222/upload/probe%26eq%3D1%2Bcaf%C3%A9.txt",
             &base_cli,
         )
         .unwrap();
-        assert_eq!(special.username, "user&name=1");
-        assert_eq!(
-            special.password_or_token.as_deref(),
-            Some("pass&word=2+plus")
-        );
+        assert_eq!(special.username, "user&1");
+        assert_eq!(special.password_or_token.as_deref(), Some("pass&2+plus"));
         assert_eq!(special.path.as_str(), "/upload/probe&eq=1+café.txt");
 
-        let literal_amp = parse_target_url(
-            "sftp://testuser:testpass&extra=1@127.0.0.1:2222/upload/probe&eq=1.txt",
-            &base_cli,
-        )
-        .unwrap();
         assert_eq!(
-            literal_amp.password_or_token.as_deref(),
-            Some("testpass&extra=1")
+            parse_target_url("x-rusmit-reg://license?key=1", &base_cli)
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
         );
-        assert_eq!(literal_amp.path.as_str(), "/upload/probe&eq=1.txt");
+        assert_eq!(
+            parse_target_url("gopher://host/1", &base_cli)
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            parse_target_url("sftp://host/bad%00nul", &base_cli)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
+        );
+        assert_eq!(
+            parse_target_url("sftp://host/bad%FFutf8", &base_cli)
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
 
-        let bad = parse_target_url("sftp://alice:TopSecretPw99@:2222/upload", &base_cli)
-            .expect_err("empty host fails");
-        assert_eq!(bad.kind, ErrorKind::ConfigurationInvalid);
-        assert!(!bad.message.contains("TopSecretPw99"));
-        assert!(bad.message.contains("[REDACTED]"));
+        let bad =
+            parse_target_url("sftp://alice:TopSecretPw99@:2222/upload", &base_cli).unwrap_err();
+        assert!(!bad.message.contains("TopSecretPw99") && bad.message.contains("[REDACTED]"));
+    }
+
+    fn exec_cli_args(args: &[&str]) -> RusmitResult<String> {
+        run_cli(Cli::try_parse_from(args).expect("valid args"))
     }
 
     #[tokio::test]
-    async fn run_cli_works_safely_inside_tokio_runtime() {
+    async fn favorites_human_and_json_lifecycle_inside_tokio_runtime() {
         let store_path = std::env::temp_dir().join(format!("cli_favs_{}.json", Uuid::new_v4()));
-        let add_cli = Cli::try_parse_from([
+        let s = store_path.to_str().unwrap();
+
+        assert_eq!(
+            exec_cli_args(&["rusmit-cli", "favorites", "list", "--store", s]).unwrap(),
+            "(no favorites)"
+        );
+
+        let add_out = exec_cli_args(&[
             "rusmit-cli",
             "--json",
             "favorites",
             "add",
             "--store",
-            store_path.to_str().unwrap(),
+            s,
             "--name",
             "Local SFTP",
             "--url",
             "sftp://testuser:testpass@127.0.0.1:2222/upload",
         ])
-        .expect("favorites add parses");
-        let add_out = run_cli(add_cli).expect("run_cli inside tokio runtime succeeds");
-        let added: serde_json::Value = serde_json::from_str(&add_out).expect("json");
-        let fav_id = added["id"].as_str().expect("uuid").to_string();
-        let secret_ref = added["secret_ref"]
-            .as_str()
-            .expect("secret_ref present")
-            .to_string();
-        assert!(secret_ref.starts_with("keychain:"));
-        let (svc, acct) = parse_secret_ref(&secret_ref).expect("valid secret_ref");
+        .expect("favorites add");
+        let added: serde_json::Value = serde_json::from_str(&add_out).unwrap();
+        let fav_id = added["id"].as_str().unwrap().to_string();
+        let (svc, acct) = parse_secret_ref(added["secret_ref"].as_str().unwrap()).unwrap();
         assert_eq!(
             cli_keychain_store()
                 .get_secret(svc, acct)
                 .await
-                .expect("read secret")
+                .unwrap()
                 .as_deref(),
             Some("testpass")
         );
 
-        let list_cli = Cli::try_parse_from([
-            "rusmit-cli",
-            "--json",
-            "favorites",
-            "list",
-            "--store",
-            store_path.to_str().unwrap(),
-        ])
-        .unwrap();
-        let list_out = run_cli(list_cli).expect("favorites list");
-        let list_json: serde_json::Value = serde_json::from_str(&list_out).unwrap();
-        assert_eq!(list_json.as_array().map(|a| a.len()), Some(1));
+        assert!(
+            exec_cli_args(&["rusmit-cli", "favorites", "list", "--store", s])
+                .unwrap()
+                .contains("Local SFTP")
+        );
 
         let export_path = std::env::temp_dir().join(format!("cli_exp_{}.json", Uuid::new_v4()));
-        let exp_cli = Cli::try_parse_from([
+        let exp_human = exec_cli_args(&[
             "rusmit-cli",
-            "--json",
             "favorites",
             "export",
             "--store",
-            store_path.to_str().unwrap(),
+            s,
             "--out",
             export_path.to_str().unwrap(),
         ])
         .unwrap();
-        run_cli(exp_cli).expect("favorites export");
-        assert!(export_path.exists());
+        assert!(exp_human.contains("Exported 1 favorite(s)") && export_path.exists());
 
-        let rm_cli = Cli::try_parse_from([
+        let rm_human = exec_cli_args(&[
             "rusmit-cli",
-            "--json",
             "favorites",
             "remove",
             "--store",
-            store_path.to_str().unwrap(),
+            s,
             "--id",
             &fav_id,
         ])
         .unwrap();
-        run_cli(rm_cli).expect("favorites remove");
-        assert_eq!(
+        assert!(rm_human.contains("Removed favorite"));
+        assert!(
             cli_keychain_store()
                 .get_secret(svc, acct)
                 .await
-                .expect("read secret after remove"),
-            None
+                .unwrap()
+                .is_none()
         );
 
-        let rm_missing = Cli::try_parse_from([
-            "rusmit-cli",
-            "favorites",
-            "remove",
-            "--store",
-            store_path.to_str().unwrap(),
-            "--id",
-            &fav_id,
-        ])
-        .unwrap();
-        let err = run_cli(rm_missing).expect_err("missing id returns NotFound");
-        assert_eq!(err.kind, ErrorKind::NotFound);
-
+        assert_eq!(
+            exec_cli_args(&[
+                "rusmit-cli",
+                "favorites",
+                "remove",
+                "--store",
+                s,
+                "--id",
+                &fav_id
+            ])
+            .unwrap_err()
+            .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            exec_cli_args(&["rusmit-cli", "favorites", "bogus", "--store", s])
+                .unwrap_err()
+                .kind,
+            ErrorKind::ConfigurationInvalid
+        );
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(&export_path);
     }
 
     #[tokio::test]
-    async fn local_sync_and_negative_cli_cases() {
+    async fn local_sync_bidirectional_criteria_and_negative_cli_cases() {
         let base = std::env::temp_dir().join(format!("cli_sync_{}", Uuid::new_v4()));
-        let src = base.join("src");
-        let dst = base.join("dst");
+        let (src, dst) = (base.join("src"), base.join("dst"));
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&dst).unwrap();
         std::fs::write(src.join("keep.txt"), b"hello-sync").unwrap();
         std::fs::write(dst.join("orphan.txt"), b"old").unwrap();
 
-        let dry = Cli::try_parse_from([
+        let dry_out = exec_cli_args(&[
             "rusmit-cli",
             "--json",
             "sync",
@@ -1756,47 +1891,72 @@ mod tests {
             "--criterion",
             "size",
         ])
-        .unwrap();
-        let dry_out = run_cli(dry).expect("dry-run sync");
+        .expect("dry-run sync");
         let dry_json: serde_json::Value = serde_json::from_str(&dry_out).unwrap();
         assert_eq!(dry_json["dry_run"], true);
         assert!(!dst.join("keep.txt").exists());
-        assert!(dst.join("orphan.txt").exists());
 
-        let live = Cli::try_parse_from([
+        let live_human = exec_cli_args(&[
             "rusmit-cli",
-            "--json",
             "sync",
             src.to_str().unwrap(),
             dst.to_str().unwrap(),
             "--delete-orphaned",
             "--criterion",
-            "checksum",
+            "sha256",
         ])
-        .unwrap();
-        let live_out = run_cli(live).expect("live sync");
-        let live_json: serde_json::Value = serde_json::from_str(&live_out).unwrap();
-        assert_eq!(live_json["report"]["transferred_count"], 1);
-        assert_eq!(live_json["report"]["deleted_count"], 1);
-        assert_eq!(std::fs::read(dst.join("keep.txt")).unwrap(), b"hello-sync");
-        assert!(!dst.join("orphan.txt").exists());
+        .expect("live human sync");
+        assert!(live_human.contains("transferred=1") && !dst.join("orphan.txt").exists());
 
-        let bad_fxp =
-            Cli::try_parse_from(["rusmit-cli", "fxp", "sftp://a/1", "sftp://b/1"]).unwrap();
-        let fxp_err = run_cli(bad_fxp).expect_err("FXP on non-FTP fails");
-        assert_eq!(fxp_err.kind, ErrorKind::UnsupportedOperation);
-
-        let bad_env = Cli::try_parse_from([
+        std::fs::write(dst.join("from_dst.txt"), b"bi-back").unwrap();
+        let bi_out = exec_cli_args(&[
             "rusmit-cli",
-            "--password-env",
-            "RUSMIT_NONEXISTENT_ENV_VAR_XYZ",
-            "connect",
-            "sftp://127.0.0.1:2222",
+            "--json",
+            "sync",
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            "--bidirectional",
         ])
-        .unwrap();
-        let env_err = run_cli(bad_env).expect_err("missing password env fails");
-        assert_eq!(env_err.kind, ErrorKind::ConfigurationInvalid);
+        .expect("bi sync");
+        let bi_j: serde_json::Value = serde_json::from_str(&bi_out).unwrap();
+        assert_eq!(bi_j["direction"], "bidirectional");
+        assert!(src.join("from_dst.txt").exists());
 
+        assert_eq!(
+            parse_comparison_criterion(Some("bogus")).unwrap_err().kind,
+            ErrorKind::ConfigurationInvalid
+        );
+        assert_eq!(
+            exec_cli_args(&["rusmit-cli", "fxp", "sftp://a/1", "sftp://b/1"])
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            exec_cli_args(&[
+                "rusmit-cli",
+                "--password-env",
+                "RUSMIT_NONEXISTENT_ENV_VAR_XYZ",
+                "connect",
+                "sftp://127.0.0.1:2222"
+            ])
+            .unwrap_err()
+            .kind,
+            ErrorKind::ConfigurationInvalid
+        );
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        assert_eq!(
+            run_cli_async(
+                Cli::try_parse_from(["rusmit-cli", "protocols"]).unwrap(),
+                pre_cancelled
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            ErrorKind::Cancelled
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,9 @@
+rules:
+  - id: rust.dbg-macro-leftover
+    severity: warning
+    category: convention
+    languages: ["rs"]
+    exclude_paths: ["**/tests/**", "**/*_test.rs"]
+    pattern: '\bdbg!\s*\('
+    message: "Leftover dbg!() macro in production Rust code."
+    reuse_hint: "Remove debug macro or use tracing/log macros."

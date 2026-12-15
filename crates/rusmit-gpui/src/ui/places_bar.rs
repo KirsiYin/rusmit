@@ -605,3 +605,42 @@ impl RootWindowView {
         );
     }
 }
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_bonjour_protocol_and_label_matrix() {
+        let cases = [
+            ("_sftp-ssh._tcp.local.", ProtocolKind::Sftp, "SFTP"),
+            ("_ssh._tcp.local.", ProtocolKind::Sftp, "SFTP"),
+            ("_ftp._tcp.local.", ProtocolKind::Ftp, "FTP / FTPS"),
+            ("_FTP._TCP.LOCAL.", ProtocolKind::Ftp, "FTP / FTPS"),
+            ("_webdav._tcp.local.", ProtocolKind::WebDav, "WebDAV"),
+            ("_http._tcp.local.", ProtocolKind::WebDav, "WebDAV"),
+            ("_https._tcp.local.", ProtocolKind::WebDavHttps, "WebDAV"),
+            (
+                "_webdavs._https._tcp.local.",
+                ProtocolKind::WebDavHttps,
+                "WebDAV",
+            ),
+            ("_unknown._tcp.local.", ProtocolKind::Sftp, "SFTP"),
+        ];
+        let actual: Vec<(ProtocolKind, &str)> = cases
+            .iter()
+            .map(|(stype, _, _)| {
+                let rec = BonjourServiceRecord {
+                    instance_name: "TestBox".to_string(),
+                    service_type: (*stype).to_string(),
+                    host: "box.local".to_string(),
+                    port: 22,
+                };
+                (infer_bonjour_protocol(&rec), bonjour_protocol_label(&rec))
+            })
+            .collect();
+        let expected: Vec<(ProtocolKind, &str)> =
+            cases.iter().map(|(_, p, lbl)| (*p, *lbl)).collect();
+        assert_eq!(actual, expected);
+    }
+}

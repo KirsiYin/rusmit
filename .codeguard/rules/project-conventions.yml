@@ -1,0 +1,36 @@
+rules:
+  - id: project.rs.no-stdout-in-domain-crates
+    severity: error
+    category: convention
+    languages: ["rs"]
+    include_paths:
+      - "crates/rusmit-core/src/**/*.rs"
+      - "crates/rusmit-vfs/src/**/*.rs"
+      - "crates/rusmit-ssh/src/**/*.rs"
+      - "crates/rusmit-protocols/src/**/*.rs"
+      - "crates/rusmit-queue/src/**/*.rs"
+      - "crates/rusmit-sync/src/**/*.rs"
+      - "crates/rusmit-favorites/src/**/*.rs"
+    exclude_paths:
+      - "**/tests/**"
+    pattern: '\b(println|eprintln)!\s*\('
+    message: "Domain and protocol library crates must not print directly to stdout/stderr."
+    reuse_hint: "Use tracing macros or return structured RusmitError values."
+
+  - id: project.rs.no-todo-unimplemented
+    severity: error
+    category: convention
+    languages: ["rs"]
+    exclude_paths:
+      - "**/tests/**"
+    pattern: '\b(todo|unimplemented)!\s*\('
+    message: "Production Rust code must not contain todo!() or unimplemented!() panics."
+    reuse_hint: "Return RusmitError::unsupported(...) or complete the implementation."
+
+  - id: project.rs.no-mem-transmute
+    severity: error
+    category: security
+    languages: ["rs"]
+    pattern: '\btransmute\s*(::<|\()'
+    message: "Unsafe std::mem::transmute is forbidden."
+    reuse_hint: "Use safe typed conversions or checked byte parsers."

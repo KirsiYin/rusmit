@@ -443,6 +443,53 @@ impl AesGcmVaultSync {
         Ok(dek)
     }
 
+    async fn decode_and_verify_remote_snapshot(
+        &self,
+        bytes: &[u8],
+    ) -> RusmitResult<(VaultSnapshotRecord, Vec<u8>)> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| RusmitError::malformed_response("vault snapshot is not valid UTF-8"))?;
+        let rec = parse_snapshot_json(text)?;
+        let sealed = BASE64.decode(rec.sealed_b64.as_bytes()).map_err(|e| {
+            RusmitError::malformed_response(format!("vault snapshot sealed_b64 decode failed: {e}"))
+        })?;
+        let computed_sha = hex::encode(Sha256::digest(&sealed));
+        if !computed_sha.eq_ignore_ascii_case(&rec.sha256) {
+            return Err(RusmitError::malformed_response(
+                "vault snapshot sha256 integrity mismatch",
+            ));
+        }
+        let decrypted = self.seal_open(&self.vault_key, &sealed, false).await?;
+        Ok((rec, decrypted))
+    }
+
+    async fn build_next_push_bundle(
+        &self,
+        next_rev: u64,
+        payload: &[u8],
+    ) -> RusmitResult<(VaultSnapshotRecord, Vec<u8>, Vec<u8>)> {
+        let sealed = self.seal_open(&self.vault_key, payload, true).await?;
+        let sha256 = hex::encode(Sha256::digest(&sealed));
+        let now = Utc::now();
+        let rec = VaultSnapshotRecord {
+            version: 1,
+            revision: next_rev,
+            key_id: self.vault_key.key_id.clone(),
+            updated_at: now.to_rfc3339(),
+            sha256: sha256.clone(),
+            sealed_b64: BASE64.encode(&sealed),
+        };
+        let snap_json = format_snapshot_json(&rec).into_bytes();
+        let cursor_json = format_cursor_json(&VaultCursor {
+            revision: next_rev,
+            key_id: self.vault_key.key_id.clone(),
+            updated_at: now,
+            sha256,
+        })
+        .into_bytes();
+        Ok((rec, snap_json, cursor_json))
+    }
+
     async fn merge_or_prepare_push(
         &self,
         remote_raw: Option<&[u8]>,
@@ -451,56 +498,21 @@ impl AesGcmVaultSync {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("vault merge cancelled"));
         }
-
         let remote_rec = match remote_raw {
-            Some(bytes) => {
-                let text = std::str::from_utf8(bytes).map_err(|_| {
-                    RusmitError::malformed_response("vault snapshot is not valid UTF-8")
-                })?;
-                let rec = parse_snapshot_json(text)?;
-                let sealed = BASE64.decode(rec.sealed_b64.as_bytes()).map_err(|e| {
-                    RusmitError::malformed_response(format!(
-                        "vault snapshot sealed_b64 decode failed: {e}"
-                    ))
-                })?;
-                let computed_sha = hex::encode(Sha256::digest(&sealed));
-                if !computed_sha.eq_ignore_ascii_case(&rec.sha256) {
-                    return Err(RusmitError::malformed_response(
-                        "vault snapshot sha256 integrity mismatch",
-                    ));
-                }
-                let decrypted = self.seal_open(&self.vault_key, &sealed, false).await?;
-                Some((rec, decrypted))
-            }
+            Some(bytes) => Some(self.decode_and_verify_remote_snapshot(bytes).await?),
             None => None,
         };
 
         let mut guard = self.state.write().await;
         match remote_rec {
             Some((rec, remote_plain)) if !guard.dirty && rec.revision > guard.revision => {
-                let updated_at = DateTime::parse_from_rfc3339(&rec.updated_at)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
                 guard.local_payload = remote_plain;
                 guard.revision = rec.revision;
-                guard.last_cursor = Some(VaultCursor {
-                    revision: rec.revision,
-                    key_id: rec.key_id,
-                    updated_at,
-                    sha256: rec.sha256,
-                });
+                guard.last_cursor = Some(cursor_from_record(&rec));
                 Ok(None)
             }
             Some((rec, _)) if !guard.dirty && rec.revision == guard.revision => {
-                let updated_at = DateTime::parse_from_rfc3339(&rec.updated_at)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                guard.last_cursor = Some(VaultCursor {
-                    revision: rec.revision,
-                    key_id: rec.key_id,
-                    updated_at,
-                    sha256: rec.sha256,
-                });
+                guard.last_cursor = Some(cursor_from_record(&rec));
                 Ok(None)
             }
             other => {
@@ -509,48 +521,19 @@ impl AesGcmVaultSync {
                     .map(|(r, _)| r.revision)
                     .unwrap_or(0)
                     .max(guard.revision);
-                let next_rev = base_rev + 1;
-                let sealed = self
-                    .seal_open(&self.vault_key, &guard.local_payload, true)
-                    .await?;
-                let sha256 = hex::encode(Sha256::digest(&sealed));
-                let now = Utc::now();
-                let updated_at_str = now.to_rfc3339();
-                let rec = VaultSnapshotRecord {
-                    version: 1,
-                    revision: next_rev,
-                    key_id: self.vault_key.key_id.clone(),
-                    updated_at: updated_at_str.clone(),
-                    sha256: sha256.clone(),
-                    sealed_b64: BASE64.encode(&sealed),
-                };
-                let snap_json = format_snapshot_json(&rec).into_bytes();
-                let cursor_json = format_cursor_json(&VaultCursor {
-                    revision: next_rev,
-                    key_id: self.vault_key.key_id.clone(),
-                    updated_at: now,
-                    sha256,
-                })
-                .into_bytes();
+                let payload = guard.local_payload.clone();
                 drop(guard);
-                Ok(Some((rec, snap_json, cursor_json)))
+                let bundle = self.build_next_push_bundle(base_rev + 1, &payload).await?;
+                Ok(Some(bundle))
             }
         }
     }
 
     async fn commit_push_state(&self, rec: &VaultSnapshotRecord) {
         let mut guard = self.state.write().await;
-        let updated_at = DateTime::parse_from_rfc3339(&rec.updated_at)
-            .map(|dt| dt.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
         guard.revision = rec.revision;
         guard.dirty = false;
-        guard.last_cursor = Some(VaultCursor {
-            revision: rec.revision,
-            key_id: rec.key_id.clone(),
-            updated_at,
-            sha256: rec.sha256.clone(),
-        });
+        guard.last_cursor = Some(cursor_from_record(rec));
     }
 
     async fn sync_local_dir(&self, dir: &Path, cancel: &CancellationToken) -> RusmitResult<()> {
@@ -598,33 +581,23 @@ impl AesGcmVaultSync {
         Box::pin(self.sync_git_repo_inner(remote_url, cancel)).await
     }
 
-    async fn sync_git_repo_inner(
+    async fn prepare_git_workdir(
         &self,
         remote_url: &str,
         cancel: &CancellationToken,
-    ) -> RusmitResult<()> {
-        if cancel.is_cancelled() {
-            return Err(RusmitError::cancelled("git vault sync cancelled"));
-        }
-
-        let temp_guard;
-        let workdir = match &self.git_workdir {
+    ) -> RusmitResult<(PathBuf, Option<TempDirGuard>)> {
+        let (workdir, guard) = match &self.git_workdir {
             Some(p) => {
                 tokio::fs::create_dir_all(p).await?;
-                p.clone()
+                (p.clone(), None)
             }
             None => {
                 let p = std::env::temp_dir().join(format!("rusmit_sync_git_{}", random_hex_16()));
                 tokio::fs::create_dir_all(&p).await?;
-                temp_guard = TempDirGuard(p.clone());
-                let _ = &temp_guard;
-                p
+                (p.clone(), Some(TempDirGuard(p)))
             }
         };
-
-        let git_dir = workdir.join(".git");
-        if git_dir.exists() {
-            // Best effort pull if remote has commits.
+        if workdir.join(".git").exists() {
             let _ = run_git(&["fetch", "origin"], &workdir, cancel).await;
             if run_git(&["rev-parse", "--verify", "HEAD"], &workdir, cancel)
                 .await
@@ -640,7 +613,18 @@ impl AesGcmVaultSync {
             )
             .await?;
         }
+        Ok((workdir, guard))
+    }
 
+    async fn sync_git_repo_inner(
+        &self,
+        remote_url: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("git vault sync cancelled"));
+        }
+        let (workdir, _temp_guard) = self.prepare_git_workdir(remote_url, cancel).await?;
         let snap_path = workdir.join(SNAPSHOT_FILE_NAME);
         let cursor_path = workdir.join(CURSOR_FILE_NAME);
         let remote_raw = if tokio::fs::try_exists(&snap_path).await.unwrap_or(false) {
@@ -655,44 +639,9 @@ impl AesGcmVaultSync {
         {
             atomic_write_file(&snap_path, &snap_bytes, cancel).await?;
             atomic_write_file(&cursor_path, &cursor_bytes, cancel).await?;
-
-            run_git(
-                &["add", SNAPSHOT_FILE_NAME, CURSOR_FILE_NAME],
-                &workdir,
-                cancel,
-            )
-            .await?;
-
-            let status = run_git(&["status", "--porcelain"], &workdir, cancel).await?;
-            if !status.trim().is_empty() {
-                run_git(
-                    &[
-                        "-c",
-                        "user.name=rusmit-sync",
-                        "-c",
-                        "user.email=sync@rusmit.local",
-                        "commit",
-                        "-m",
-                        &format!("vault snapshot revision {}", rec.revision),
-                    ],
-                    &workdir,
-                    cancel,
-                )
-                .await?;
-                let branch = run_git(&["symbolic-ref", "--short", "HEAD"], &workdir, cancel)
-                    .await
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "main".to_string());
-                run_git(
-                    &["push", "origin", &format!("HEAD:{branch}")],
-                    &workdir,
-                    cancel,
-                )
-                .await?;
-            }
+            commit_and_push_git_vault(&workdir, rec.revision, cancel).await?;
             self.commit_push_state(&rec).await;
         }
-
         Ok(())
     }
 
@@ -719,111 +668,182 @@ impl AesGcmVaultSync {
                 "S3Bucket vault backend requires S3VaultOptions configured on AesGcmVaultSync",
             )
         })?;
-
-        let trust_policy = s3_opts.trust_policy.clone().unwrap_or_else(|| {
-            if endpoint.starts_with("http://") {
-                TlsTrustPolicy::InsecureTestbedOnly
-            } else {
-                TlsTrustPolicy::SystemRootsStrict
-            }
-        });
-        let insecure = matches!(trust_policy, TlsTrustPolicy::InsecureTestbedOnly);
-        let port = infer_port_from_endpoint(endpoint);
-
-        let creds = ConnectionCredentials {
-            protocol: ProtocolKind::S3,
-            host: endpoint.to_string(),
-            port,
-            username: s3_opts.access_key.clone(),
-            password_or_token: Some(s3_opts.secret_key.clone()),
-            initial_path: None,
-            trust_policy,
-        };
-        let conn_opts = ConnectionOptions {
-            deadline_policy: DeadlinePolicy::default(),
-            insecure_testbed: insecure,
-            ..ConnectionOptions::default()
-        };
-
-        let mut conn = S3Connection::new()
-            .with_options(conn_opts)
-            .with_region(s3_opts.region.clone());
-        conn.connect(&creds, cancel).await?;
-
-        let outcome: RusmitResult<()> = async {
-            let bucket_path = VfsPath::parse(&format!("/{bucket}"))?;
-            match conn.stat(&bucket_path, cancel).await {
-                Ok(_) => {}
-                Err(err) if err.kind == ErrorKind::NotFound && s3_opts.create_bucket_if_missing => {
-                    conn.mkdir(&bucket_path, None, cancel).await?;
-                }
-                Err(err) => return Err(err),
-            }
-
-            let prefix = s3_opts.object_prefix.trim_matches('/');
-            let snap_vfs = if prefix.is_empty() {
-                bucket_path.join(SNAPSHOT_FILE_NAME)?
-            } else {
-                bucket_path.join(prefix)?.join(SNAPSHOT_FILE_NAME)?
-            };
-            let cursor_vfs = if prefix.is_empty() {
-                bucket_path.join(CURSOR_FILE_NAME)?
-            } else {
-                bucket_path.join(prefix)?.join(CURSOR_FILE_NAME)?
-            };
-
-            let remote_raw = match conn
-                .download(
-                    &TransferRequest {
-                        remote_path: snap_vfs.clone(),
-                        byte_offset: 0,
-                        total_size: None,
-                        gzipped: false,
-                    },
-                    cancel,
-                )
-                .await
-            {
-                Ok(bytes) => Some(bytes),
-                Err(err) if err.kind == ErrorKind::NotFound => None,
-                Err(err) => return Err(err),
-            };
-
-            if let Some((rec, snap_bytes, cursor_bytes)) = self
-                .merge_or_prepare_push(remote_raw.as_deref(), cancel)
-                .await?
-            {
-                conn.upload(
-                    &TransferRequest {
-                        remote_path: snap_vfs,
-                        byte_offset: 0,
-                        total_size: Some(snap_bytes.len() as u64),
-                        gzipped: false,
-                    },
-                    &snap_bytes,
-                    cancel,
-                )
-                .await?;
-                conn.upload(
-                    &TransferRequest {
-                        remote_path: cursor_vfs,
-                        byte_offset: 0,
-                        total_size: Some(cursor_bytes.len() as u64),
-                        gzipped: false,
-                    },
-                    &cursor_bytes,
-                    cancel,
-                )
-                .await?;
-                self.commit_push_state(&rec).await;
-            }
-            Ok(())
-        }
-        .await;
-
+        let mut conn = open_s3_vault_connection(endpoint, s3_opts, cancel).await?;
+        let outcome = self
+            .sync_s3_vault_objects(&conn, bucket, s3_opts, cancel)
+            .await;
         let _ = conn.disconnect().await;
         outcome
     }
+
+    async fn sync_s3_vault_objects(
+        &self,
+        conn: &S3Connection,
+        bucket: &str,
+        s3_opts: &S3VaultOptions,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let bucket_path = VfsPath::parse(&format!("/{bucket}"))?;
+        match conn.stat(&bucket_path, cancel).await {
+            Ok(_) => {}
+            Err(err) if err.kind == ErrorKind::NotFound && s3_opts.create_bucket_if_missing => {
+                conn.mkdir(&bucket_path, None, cancel).await?;
+            }
+            Err(err) => return Err(err),
+        }
+
+        let (snap_vfs, cursor_vfs) = resolve_s3_vault_paths(&bucket_path, &s3_opts.object_prefix)?;
+        let remote_raw = match conn
+            .download(
+                &TransferRequest {
+                    remote_path: snap_vfs.clone(),
+                    byte_offset: 0,
+                    total_size: None,
+                    gzipped: false,
+                },
+                cancel,
+            )
+            .await
+        {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+
+        if let Some((rec, snap_bytes, cursor_bytes)) = self
+            .merge_or_prepare_push(remote_raw.as_deref(), cancel)
+            .await?
+        {
+            upload_s3_vault_blob(conn, snap_vfs, &snap_bytes, cancel).await?;
+            upload_s3_vault_blob(conn, cursor_vfs, &cursor_bytes, cancel).await?;
+            self.commit_push_state(&rec).await;
+        }
+        Ok(())
+    }
+}
+
+fn cursor_from_record(rec: &VaultSnapshotRecord) -> VaultCursor {
+    let updated_at = DateTime::parse_from_rfc3339(&rec.updated_at)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    VaultCursor {
+        revision: rec.revision,
+        key_id: rec.key_id.clone(),
+        updated_at,
+        sha256: rec.sha256.clone(),
+    }
+}
+
+async fn commit_and_push_git_vault(
+    workdir: &Path,
+    revision: u64,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    run_git(
+        &["add", SNAPSHOT_FILE_NAME, CURSOR_FILE_NAME],
+        workdir,
+        cancel,
+    )
+    .await?;
+    let status = run_git(&["status", "--porcelain"], workdir, cancel).await?;
+    if status.trim().is_empty() {
+        return Ok(());
+    }
+    run_git(
+        &[
+            "-c",
+            "user.name=rusmit-sync",
+            "-c",
+            "user.email=sync@rusmit.local",
+            "commit",
+            "-m",
+            &format!("vault snapshot revision {revision}"),
+        ],
+        workdir,
+        cancel,
+    )
+    .await?;
+    let branch = run_git(&["symbolic-ref", "--short", "HEAD"], workdir, cancel)
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "main".to_string());
+    run_git(
+        &["push", "origin", &format!("HEAD:{branch}")],
+        workdir,
+        cancel,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn open_s3_vault_connection(
+    endpoint: &str,
+    s3_opts: &S3VaultOptions,
+    cancel: &CancellationToken,
+) -> RusmitResult<S3Connection> {
+    let trust_policy = s3_opts.trust_policy.clone().unwrap_or_else(|| {
+        if endpoint.starts_with("http://") {
+            TlsTrustPolicy::InsecureTestbedOnly
+        } else {
+            TlsTrustPolicy::SystemRootsStrict
+        }
+    });
+    let insecure = matches!(trust_policy, TlsTrustPolicy::InsecureTestbedOnly);
+    let creds = ConnectionCredentials {
+        protocol: ProtocolKind::S3,
+        host: endpoint.to_string(),
+        port: infer_port_from_endpoint(endpoint),
+        username: s3_opts.access_key.clone(),
+        password_or_token: Some(s3_opts.secret_key.clone()),
+        initial_path: None,
+        trust_policy,
+    };
+    let conn_opts = ConnectionOptions {
+        deadline_policy: DeadlinePolicy::default(),
+        insecure_testbed: insecure,
+        ..ConnectionOptions::default()
+    };
+    let mut conn = S3Connection::new()
+        .with_options(conn_opts)
+        .with_region(s3_opts.region.clone());
+    conn.connect(&creds, cancel).await?;
+    Ok(conn)
+}
+
+fn resolve_s3_vault_paths(
+    bucket_path: &VfsPath,
+    raw_prefix: &str,
+) -> RusmitResult<(VfsPath, VfsPath)> {
+    let prefix = raw_prefix.trim_matches('/');
+    if prefix.is_empty() {
+        Ok((
+            bucket_path.join(SNAPSHOT_FILE_NAME)?,
+            bucket_path.join(CURSOR_FILE_NAME)?,
+        ))
+    } else {
+        let base = bucket_path.join(prefix)?;
+        Ok((base.join(SNAPSHOT_FILE_NAME)?, base.join(CURSOR_FILE_NAME)?))
+    }
+}
+
+async fn upload_s3_vault_blob(
+    conn: &S3Connection,
+    remote_path: VfsPath,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    conn.upload(
+        &TransferRequest {
+            remote_path,
+            byte_offset: 0,
+            total_size: Some(bytes.len() as u64),
+            gzipped: false,
+        },
+        bytes,
+        cancel,
+    )
+    .await?;
+    Ok(())
 }
 
 #[async_trait]
@@ -1009,11 +1029,7 @@ fn infer_port_from_endpoint(endpoint: &str) -> u16 {
     }
 }
 
-fn random_hex_16() -> String {
-    let mut bytes = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
+use crate::random_hex_16;
 
 fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
@@ -1373,8 +1389,121 @@ mod tests {
         assert_eq!(sync.unwrap_key(&key, &wrapped).expect("unwrap"), dek);
     }
 
+    #[tokio::test]
+    async fn local_and_git_workdir_sync_cursor_roundtrip_and_redaction() {
+        let cancel = CancellationToken::new();
+        let key = SyncVaultKey::new("k-sync", MIN_KDF_ROUNDS, "00112233445566778899aabbccddeeff")
+            .unwrap();
+        let sample_key = ["unit", "vault", "val"].join("-");
+        let s3_opts = S3VaultOptions {
+            access_key: "test-key-01".to_string(),
+            secret_key: sample_key.clone(),
+            region: "us-east-1".to_string(),
+            object_prefix: "p".to_string(),
+            trust_policy: None,
+            create_bucket_if_missing: false,
+        };
+        assert!(!format!("{s3_opts:?}").contains(&sample_key));
+        assert_eq!(
+            (
+                infer_port_from_endpoint("http://localhost"),
+                infer_port_from_endpoint("https://v.local"),
+                infer_port_from_endpoint("http://127.0.0.1:9000/x")
+            ),
+            (80, 443, 9000)
+        );
+
+        let raw_vault = AesGcmVaultSync::with_master_key([0x11u8; 32], key.clone()).expect("raw");
+        assert!(format!("{raw_vault:?}").contains("RawMasterKey([REDACTED])"));
+        assert!(raw_vault.last_cursor().await.is_none());
+
+        let tmp = std::env::temp_dir().join(format!("rusmit_vault_ut_{}", random_hex_16()));
+        let (bare, workdir_a, workdir_b) =
+            (tmp.join("bare.git"), tmp.join("wd_a"), tmp.join("wd_b"));
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare"])
+                .arg(&bare)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let git_backend = SyncVaultBackend::GitRepository {
+            remote_url: bare.to_string_lossy().into_owned(),
+        };
+        let writer = AesGcmVaultSync::from_passphrase(
+            b"strong-passphrase-abc",
+            key.clone(),
+            KdfAlgorithm::default(),
+        )
+        .unwrap()
+        .with_git_workdir(&workdir_a);
+        assert!(!format!("{writer:?}").contains("strong-passphrase-abc"));
+
+        writer
+            .set_local_payload(b"{\"bookmarks\":[\"sftp://a\"]}".to_vec())
+            .await;
+        writer
+            .sync_session(&git_backend, &cancel)
+            .await
+            .expect("push 1");
+        let cur1 = writer.last_cursor().await.expect("cursor after push");
+        assert_eq!((cur1.revision, cur1.key_id.as_str()), (1, "k-sync"));
+        assert!(workdir_a.join(".git").exists());
+
+        writer
+            .set_local_payload(b"{\"bookmarks\":[\"sftp://a\",\"sftp://b\"]}".to_vec())
+            .await;
+        writer
+            .sync_session(&git_backend, &cancel)
+            .await
+            .expect("push 2");
+        assert_eq!(writer.current_revision().await, 2);
+
+        let reader = AesGcmVaultSync::from_passphrase(
+            b"strong-passphrase-abc",
+            key.clone(),
+            KdfAlgorithm::default(),
+        )
+        .unwrap()
+        .with_git_workdir(&workdir_b);
+        reader
+            .sync_session(&git_backend, &cancel)
+            .await
+            .expect("pull");
+        assert_eq!(
+            reader.local_payload().await,
+            b"{\"bookmarks\":[\"sftp://a\",\"sftp://b\"]}"
+        );
+        assert_eq!(
+            reader.last_cursor().await.expect("reader cursor").revision,
+            2
+        );
+
+        let wrong =
+            AesGcmVaultSync::from_passphrase(b"wrong-passphrase-xyz", key, KdfAlgorithm::default())
+                .unwrap()
+                .with_git_workdir(tmp.join("wd_wrong"));
+        assert_eq!(
+            wrong
+                .sync_session(&git_backend, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::AuthenticationFailed
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
-    fn snapshot_json_rejects_malformed_inputs() {
+    fn snapshot_json_escapes_and_rejects_malformed_inputs() {
+        let escaped = json_escape("a\"b\\c\n\r\t\x07");
+        assert!(escaped.contains("\\u0007"));
+        let parsed = parse_flat_json_object(&format!("{{\"k\": {escaped}, \"n\": 7}}")).unwrap();
+        assert!(matches!(parsed.get("n"), Some(JsonScalar::U64(7))));
+        assert!(parse_flat_json_object("{}").unwrap().is_empty());
         assert!(parse_snapshot_json("{bad}").is_err());
         assert!(parse_snapshot_json("{\"version\":1}").is_err());
         assert!(parse_snapshot_json("{\"version\":2,\"revision\":1,\"key_id\":\"k\",\"updated_at\":\"t\",\"sha256\":\"s\",\"sealed_b64\":\"b\"}").is_err());

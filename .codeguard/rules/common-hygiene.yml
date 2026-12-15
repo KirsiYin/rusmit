@@ -1,0 +1,9 @@
+rules:
+  - id: common.todo-fixme-hack
+    severity: info
+    category: convention
+    languages: ["*"]
+    exclude_paths: ["**/*.spec.*", "**/*.test.*", "**/tests/**"]
+    pattern: '\b(HACK|XXX)\b'
+    message: "Temporary HACK/XXX marker left in code."
+    reuse_hint: "Resolve or link to tracked issue before merging."

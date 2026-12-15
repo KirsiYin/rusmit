@@ -40,7 +40,15 @@ rusmit-vfs = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[[test]]
+name = "gpui_window_flows"
+path = "tests/gpui_window_flows.rs"
+harness = false
+required-features = ["gpui-native"]
+
 [dev-dependencies]
 async-trait = { workspace = true }
+rusmit-testkit = { workspace = true }
 russh = { workspace = true }
 russh-sftp = { workspace = true }
+rustls-pemfile = { workspace = true }

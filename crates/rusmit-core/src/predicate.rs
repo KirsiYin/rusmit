@@ -125,57 +125,99 @@ mod tests {
     use crate::error::ErrorKind;
 
     #[test]
-    fn evaluates_glob_and_regex_skip_rules() {
+    fn skip_predicate_all_rule_kinds_disabled_and_error_matrix() {
+        assert_eq!(
+            SkipPredicate::default().matches(".hidden", ".hidden", 0),
+            SkipDecision::Transfer
+        );
+
         let rules = vec![
             SkipRule {
-                name: "skip dotfiles".to_string(),
+                name: "dotfiles".to_string(),
                 enabled: true,
                 rule: SkipRuleKind::Dotfiles,
             },
             SkipRule {
-                name: "skip tmp".to_string(),
+                name: "disabled html".to_string(),
+                enabled: false,
+                rule: SkipRuleKind::Extension {
+                    ext: ".html".to_string(),
+                },
+            },
+            SkipRule {
+                name: "tmp ext".to_string(),
                 enabled: true,
                 rule: SkipRuleKind::Extension {
-                    ext: "tmp".to_string(),
+                    ext: ".TMP".to_string(),
                 },
             },
             SkipRule {
-                name: "skip glob".to_string(),
+                name: "glob special".to_string(),
                 enabled: true,
                 rule: SkipRuleKind::Glob {
-                    pattern: "*.bak".to_string(),
+                    pattern: "snap-[1]+(a)?.bak".to_string(),
                 },
             },
             SkipRule {
-                name: "skip regex".to_string(),
+                name: "regex path".to_string(),
                 enabled: true,
                 rule: SkipRuleKind::Regex {
-                    pattern: r"^build-\d+/$".to_string(),
+                    pattern: r"^target/build-\d+/".to_string(),
                 },
+            },
+            SkipRule {
+                name: "min size 10".to_string(),
+                enabled: true,
+                rule: SkipRuleKind::MinSizeBytes { bytes: 10 },
+            },
+            SkipRule {
+                name: "max size 1000".to_string(),
+                enabled: true,
+                rule: SkipRuleKind::MaxSizeBytes { bytes: 1000 },
             },
         ];
 
         let pred = SkipPredicate::compile(&rules).expect("valid rules compile");
-        assert_eq!(
-            pred.matches(".DS_Store", ".DS_Store", 128),
-            SkipDecision::Skip
-        );
-        assert_eq!(
-            pred.matches("cache.tmp", "cache.tmp", 64),
-            SkipDecision::Skip
-        );
-        assert_eq!(
-            pred.matches("notes.bak", "docs/notes.bak", 64),
-            SkipDecision::Skip
-        );
-        assert_eq!(
-            pred.matches("build-42/", "build-42/", 0),
-            SkipDecision::Skip
-        );
-        assert_eq!(
-            pred.matches("index.html", "public/index.html", 2048),
-            SkipDecision::Transfer
-        );
+        let cases = [
+            (".DS_Store", ".DS_Store", 128u64, SkipDecision::Skip),
+            (
+                "index.html",
+                "public/index.html",
+                512,
+                SkipDecision::Transfer,
+            ),
+            ("cache.tmp", "var/cache.tmp", 64, SkipDecision::Skip),
+            ("README", "docs/README", 64, SkipDecision::Transfer),
+            (
+                "snap-[1]+(a)X.bak",
+                "backups/snap-[1]+(a)X.bak",
+                64,
+                SkipDecision::Skip,
+            ),
+            (
+                "artifact.bin",
+                "target/build-42/artifact.bin",
+                64,
+                SkipDecision::Skip,
+            ),
+            ("tiny.txt", "tiny.txt", 9, SkipDecision::Skip),
+            ("exact_min.txt", "exact_min.txt", 10, SkipDecision::Transfer),
+            (
+                "exact_max.txt",
+                "exact_max.txt",
+                1000,
+                SkipDecision::Transfer,
+            ),
+            ("huge.iso", "huge.iso", 1001, SkipDecision::Skip),
+        ];
+
+        let mut checked = 0usize;
+        for (name, rel, size, expected) in &cases {
+            assert_eq!(pred.matches(name, rel, *size), *expected);
+            checked += 1;
+        }
+        assert_eq!(checked, cases.len());
+        assert_eq!(glob_to_regex("a?*.(c|d)"), r"^a..*\.\(c\|d\)$");
 
         let bad_rules = vec![SkipRule {
             name: "bad regex".to_string(),

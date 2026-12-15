@@ -106,14 +106,14 @@ impl WebDavSession {
             return;
         };
         for val in resp.headers().get_all(header::SET_COOKIE) {
-            if let Ok(raw) = val.to_str() {
-                if let Some((kv, _)) = raw.split_once(';').or(Some((raw, ""))) {
-                    if let Some((k, v)) = kv.split_once('=') {
-                        let key = k.trim();
-                        if !key.is_empty() {
-                            guard.insert(key.to_string(), v.trim().to_string());
-                        }
-                    }
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            let kv = raw.split(';').next().unwrap_or(raw);
+            if let Some((k, v)) = kv.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() {
+                    guard.insert(key.to_string(), v.trim().to_string());
                 }
             }
         }
@@ -356,125 +356,144 @@ struct ParsedResponse {
     propstats: Vec<ParsedPropstat>,
 }
 
-pub fn parse_propfind_multistatus(
-    xml_body: &str,
-    queried_path: &VfsPath,
-    depth: WebDavDepth,
-) -> RusmitResult<Vec<VfsNode>> {
+fn apply_propfind_tag_value(
+    tag: &str,
+    val: String,
+    current_resp: &mut Option<ParsedResponse>,
+    current_propstat: &mut Option<ParsedPropstat>,
+) {
+    match tag {
+        "href" => {
+            if let Some(resp) = current_resp {
+                resp.href = Some(val);
+            }
+        }
+        "status" => {
+            if let Some(ps) = current_propstat {
+                ps.status_ok = val.contains(" 200 ");
+            }
+        }
+        "getcontentlength" => {
+            if let Some(ps) = current_propstat {
+                ps.content_length = val.parse::<u64>().ok();
+            }
+        }
+        "getlastmodified" => {
+            if let Some(ps) = current_propstat {
+                ps.last_modified = parse_dav_datetime(&val);
+            }
+        }
+        "getetag" => {
+            if let Some(ps) = current_propstat
+                && !val.is_empty()
+            {
+                ps.etag = Some(val);
+            }
+        }
+        "executable" => {
+            if let Some(ps) = current_propstat {
+                ps.executable =
+                    Some(val.eq_ignore_ascii_case("T") || val.eq_ignore_ascii_case("true"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct PropfindXmlState {
+    saw_multistatus: bool,
+    current_resp: Option<ParsedResponse>,
+    current_propstat: Option<ParsedPropstat>,
+    in_resourcetype: bool,
+    active_tag: Option<String>,
+    text_buf: String,
+    responses: Vec<ParsedResponse>,
+}
+
+impl PropfindXmlState {
+    fn on_start(&mut self, local: String) {
+        match local.as_str() {
+            "multistatus" => self.saw_multistatus = true,
+            "response" => self.current_resp = Some(ParsedResponse::default()),
+            "propstat" => self.current_propstat = Some(ParsedPropstat::default()),
+            "resourcetype" => self.in_resourcetype = true,
+            "collection" if self.in_resourcetype => {
+                if let Some(ps) = &mut self.current_propstat {
+                    ps.is_collection = true;
+                }
+            }
+            "href" | "status" | "getcontentlength" | "getlastmodified" | "getetag"
+            | "executable" => {
+                self.active_tag = Some(local);
+                self.text_buf.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_end(&mut self, local: &str) {
+        match local {
+            "resourcetype" => self.in_resourcetype = false,
+            "propstat" => {
+                if let (Some(resp), Some(ps)) =
+                    (&mut self.current_resp, self.current_propstat.take())
+                {
+                    resp.propstats.push(ps);
+                }
+            }
+            "response" => {
+                if let Some(resp) = self.current_resp.take() {
+                    self.responses.push(resp);
+                }
+            }
+            tag if self.active_tag.as_deref() == Some(tag) => {
+                let val = self.text_buf.trim().to_string();
+                apply_propfind_tag_value(
+                    tag,
+                    val,
+                    &mut self.current_resp,
+                    &mut self.current_propstat,
+                );
+                self.active_tag = None;
+                self.text_buf.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn read_propfind_responses(xml_body: &str) -> RusmitResult<Vec<ParsedResponse>> {
     let mut reader = XmlReader::from_str(xml_body);
     reader.config_mut().trim_text(true);
-
-    let mut saw_multistatus = false;
-    let mut current_resp: Option<ParsedResponse> = None;
-    let mut current_propstat: Option<ParsedPropstat> = None;
-    let mut in_resourcetype = false;
-    let mut active_tag: Option<String> = None;
-    let mut text_buf = String::new();
-    let mut responses: Vec<ParsedResponse> = Vec::new();
+    let mut st = PropfindXmlState::default();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                match local.as_str() {
-                    "multistatus" => saw_multistatus = true,
-                    "response" => current_resp = Some(ParsedResponse::default()),
-                    "propstat" => current_propstat = Some(ParsedPropstat::default()),
-                    "resourcetype" => in_resourcetype = true,
-                    "collection" if in_resourcetype => {
-                        if let Some(ps) = &mut current_propstat {
-                            ps.is_collection = true;
-                        }
-                    }
-                    "href" | "status" | "getcontentlength" | "getlastmodified" | "getetag"
-                    | "executable" => {
-                        active_tag = Some(local);
-                        text_buf.clear();
-                    }
-                    _ => {}
-                }
+                st.on_start(String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase());
             }
             Ok(Event::Empty(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                if local == "collection" && in_resourcetype {
-                    if let Some(ps) = &mut current_propstat {
-                        ps.is_collection = true;
-                    }
+                if local == "collection"
+                    && st.in_resourcetype
+                    && let Some(ps) = &mut st.current_propstat
+                {
+                    ps.is_collection = true;
                 }
             }
-            Ok(Event::Text(e)) => {
-                if active_tag.is_some() {
-                    let txt = e.unescape().map_err(|err| {
-                        RusmitError::malformed_response(format!("WebDAV XML text unescape: {err}"))
-                    })?;
-                    text_buf.push_str(&txt);
-                }
+            Ok(Event::Text(e)) if st.active_tag.is_some() => {
+                let txt = e.unescape().map_err(|err| {
+                    RusmitError::malformed_response(format!("WebDAV XML text unescape: {err}"))
+                })?;
+                st.text_buf.push_str(&txt);
             }
-            Ok(Event::CData(e)) => {
-                if active_tag.is_some() {
-                    text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
-                }
+            Ok(Event::CData(e)) if st.active_tag.is_some() => {
+                st.text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
-                match local.as_str() {
-                    "resourcetype" => in_resourcetype = false,
-                    "propstat" => {
-                        if let (Some(resp), Some(ps)) = (&mut current_resp, current_propstat.take())
-                        {
-                            resp.propstats.push(ps);
-                        }
-                    }
-                    "response" => {
-                        if let Some(resp) = current_resp.take() {
-                            responses.push(resp);
-                        }
-                    }
-                    tag if active_tag.as_deref() == Some(tag) => {
-                        let val = text_buf.trim().to_string();
-                        match tag {
-                            "href" => {
-                                if let Some(resp) = &mut current_resp {
-                                    resp.href = Some(val);
-                                }
-                            }
-                            "status" => {
-                                if let Some(ps) = &mut current_propstat {
-                                    ps.status_ok = val.contains(" 200 ");
-                                }
-                            }
-                            "getcontentlength" => {
-                                if let Some(ps) = &mut current_propstat {
-                                    ps.content_length = val.parse::<u64>().ok();
-                                }
-                            }
-                            "getlastmodified" => {
-                                if let Some(ps) = &mut current_propstat {
-                                    ps.last_modified = parse_dav_datetime(&val);
-                                }
-                            }
-                            "getetag" => {
-                                if let Some(ps) = &mut current_propstat {
-                                    if !val.is_empty() {
-                                        ps.etag = Some(val);
-                                    }
-                                }
-                            }
-                            "executable" => {
-                                if let Some(ps) = &mut current_propstat {
-                                    ps.executable = Some(
-                                        val.eq_ignore_ascii_case("T")
-                                            || val.eq_ignore_ascii_case("true"),
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        active_tag = None;
-                        text_buf.clear();
-                    }
-                    _ => {}
-                }
+                st.on_end(&local);
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -486,80 +505,79 @@ pub fn parse_propfind_multistatus(
         }
     }
 
-    if !saw_multistatus {
+    if !st.saw_multistatus {
         return Err(RusmitError::malformed_response(
             "WebDAV PROPFIND response missing <multistatus> root element",
         ));
     }
+    Ok(st.responses)
+}
 
-    let queried_norm = queried_path.as_str().trim_end_matches('/');
-    let mut nodes = Vec::new();
-
-    for resp in responses {
-        let Some(raw_href) = resp.href else {
-            continue;
-        };
-        let decoded_href = decode_href_to_path(&raw_href)?;
-        let decoded_norm = decoded_href.trim_end_matches('/');
-
-        if depth == WebDavDepth::One && decoded_norm == queried_norm {
-            continue;
-        }
-        if depth == WebDavDepth::One && queried_norm.is_empty() && decoded_norm.is_empty() {
-            continue;
-        }
-
-        let vfs_path = VfsPath::parse(&decoded_href)?;
-        let name = vfs_path
-            .file_name()
-            .map(str::to_string)
-            .unwrap_or_else(|| "/".to_string());
-
-        let mut is_collection = false;
-        let mut size_bytes = 0u64;
-        let mut modified_at = None;
-        let mut etag = None;
-        let mut executable = None;
-
-        for ps in resp.propstats {
-            if !ps.status_ok {
-                continue;
-            }
-            if ps.is_collection {
-                is_collection = true;
-            }
-            if let Some(sz) = ps.content_length {
-                size_bytes = sz;
-            }
-            if let Some(dt) = ps.last_modified {
-                modified_at = Some(dt);
-            }
-            if let Some(tag) = ps.etag {
-                etag = Some(tag);
-            }
-            if let Some(exec) = ps.executable {
-                executable = Some(exec);
-            }
-        }
-
-        let kind = if is_collection {
-            NodeKind::Folder
-        } else {
-            NodeKind::File
-        };
-        let mut node = VfsNode::new(name, vfs_path, kind, size_bytes);
-        node.modified_at = modified_at;
-        node.permissions.mode = Some(if is_collection || executable == Some(true) {
-            0o755
-        } else {
-            0o644
-        });
-        if let Some(tag) = etag {
-            node.extended_attributes.insert("etag".to_string(), tag);
-        }
-        nodes.push(node);
+fn parsed_response_to_node(
+    resp: ParsedResponse,
+    queried_norm: &str,
+    depth: WebDavDepth,
+) -> RusmitResult<Option<VfsNode>> {
+    let Some(raw_href) = resp.href else {
+        return Ok(None);
+    };
+    let decoded_href = decode_href_to_path(&raw_href)?;
+    let decoded_norm = decoded_href.trim_end_matches('/');
+    if depth == WebDavDepth::One && decoded_norm == queried_norm {
+        return Ok(None);
     }
 
+    let vfs_path = VfsPath::parse(&decoded_href)?;
+    let name = vfs_path
+        .file_name()
+        .map(str::to_string)
+        .unwrap_or_else(|| "/".to_string());
+
+    let mut is_collection = false;
+    let mut size_bytes = 0u64;
+    let mut modified_at = None;
+    let mut etag = None;
+    let mut executable = None;
+
+    for ps in resp.propstats.into_iter().filter(|ps| ps.status_ok) {
+        is_collection |= ps.is_collection;
+        size_bytes = ps.content_length.unwrap_or(size_bytes);
+        modified_at = ps.last_modified.or(modified_at);
+        etag = ps.etag.or(etag);
+        executable = ps.executable.or(executable);
+    }
+
+    let kind = if is_collection {
+        NodeKind::Folder
+    } else {
+        NodeKind::File
+    };
+    let mut node = VfsNode::new(name, vfs_path, kind, size_bytes);
+    node.modified_at = modified_at;
+    node.permissions.mode = Some(if is_collection || executable == Some(true) {
+        0o755
+    } else {
+        0o644
+    });
+    if let Some(tag) = etag {
+        node.extended_attributes.insert("etag".to_string(), tag);
+    }
+    Ok(Some(node))
+}
+
+pub fn parse_propfind_multistatus(
+    xml_body: &str,
+    queried_path: &VfsPath,
+    depth: WebDavDepth,
+) -> RusmitResult<Vec<VfsNode>> {
+    let responses = read_propfind_responses(xml_body)?;
+    let queried_norm = queried_path.as_str().trim_end_matches('/');
+    let mut nodes = Vec::new();
+    for resp in responses {
+        if let Some(node) = parsed_response_to_node(resp, queried_norm, depth)? {
+            nodes.push(node);
+        }
+    }
     nodes.sort_by(VfsNode::compare_folders_first);
     Ok(nodes)
 }
@@ -630,6 +648,37 @@ impl WebDavConnection {
     }
 }
 
+fn parse_options_capabilities(opt_resp: &Response) -> DavCapabilities {
+    let split_csv = |raw: &str| -> Vec<String> {
+        raw.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let dav_levels = opt_resp
+        .headers()
+        .get("DAV")
+        .and_then(|v| v.to_str().ok())
+        .map(split_csv)
+        .unwrap_or_default();
+    let allowed_methods = opt_resp
+        .headers()
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .map(split_csv)
+        .unwrap_or_default();
+    let supports_mod_exec = opt_resp
+        .headers()
+        .get(header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("mod_exec"));
+    DavCapabilities {
+        dav_levels,
+        allowed_methods,
+        supports_mod_exec,
+    }
+}
+
 #[async_trait]
 impl RemoteConnection for WebDavConnection {
     fn protocol(&self) -> ProtocolKind {
@@ -679,8 +728,7 @@ impl RemoteConnection for WebDavConnection {
 
         if creds.protocol == ProtocolKind::WebDavHttps {
             let policy = resolve_effective_trust_policy(creds, &self.options);
-            let rustls_cfg = build_rustls_client_config(&policy)?;
-            builder = builder.use_preconfigured_tls(rustls_cfg);
+            builder = builder.use_preconfigured_tls(build_rustls_client_config(&policy)?);
         }
 
         let client = builder.build().map_err(|e| {
@@ -689,8 +737,10 @@ impl RemoteConnection for WebDavConnection {
 
         let auth_header = if !creds.username.is_empty() || creds.password_or_token.is_some() {
             let pass = creds.password_or_token.as_deref().unwrap_or("");
-            let encoded = BASE64.encode(format!("{}:{pass}", creds.username));
-            Some(format!("Basic {encoded}"))
+            Some(format!(
+                "Basic {}",
+                BASE64.encode(format!("{}:{pass}", creds.username))
+            ))
         } else {
             None
         };
@@ -711,7 +761,6 @@ impl RemoteConnection for WebDavConnection {
         let opt_resp = sess
             .send_request(Method::OPTIONS, &probe_url, &[], None, cancel)
             .await?;
-
         if !opt_resp.status().is_success() {
             return Err(map_http_status(
                 opt_resp.status(),
@@ -720,38 +769,10 @@ impl RemoteConnection for WebDavConnection {
             ));
         }
 
-        if let Some(dav_hdr) = opt_resp.headers().get("DAV").and_then(|v| v.to_str().ok()) {
-            sess.capabilities.dav_levels = dav_hdr
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(allow_hdr) = opt_resp
-            .headers()
-            .get(header::ALLOW)
-            .and_then(|v| v.to_str().ok())
-        {
-            sess.capabilities.allowed_methods = allow_hdr
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-        if let Some(server_hdr) = opt_resp
-            .headers()
-            .get(header::SERVER)
-            .and_then(|v| v.to_str().ok())
-        {
-            sess.capabilities.supports_mod_exec =
-                server_hdr.to_ascii_lowercase().contains("mod_exec");
-        }
-
-        // Verify auth and directory existence via PROPFIND Depth: 0
+        sess.capabilities = parse_options_capabilities(&opt_resp);
         let _ = sess
             .propfind_raw(&initial_dir, WebDavDepth::Zero, cancel)
             .await?;
-
         *self.session.lock().await = Some(sess);
         Ok(())
     }
@@ -1284,53 +1305,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webdav_depth_headers_format() {
+    fn webdav_depth_builders_href_decoding_and_edge_cases() {
+        assert_eq!(WebDavDepth::Zero.as_header_value(), "0");
+        assert_eq!(WebDavDepth::One.as_header_value(), "1");
+        assert_eq!(WebDavDepth::Infinity.as_header_value(), "infinity");
         assert_eq!(
             WebDavConnection::depth_header(WebDavDepth::Zero),
             ("Depth", "0")
         );
+
+        let mut conn = WebDavConnection::default().with_transcript(TranscriptSink::new("dav", 8));
+        assert_eq!(conn.protocol(), ProtocolKind::WebDav);
+        assert!(conn.transcript().is_some());
+        conn.set_transcript(None);
+        assert!(conn.transcript().is_none());
+        assert!(format!("{conn:?}").contains("WebDavConnection"));
+
         assert_eq!(
-            WebDavConnection::depth_header(WebDavDepth::One),
-            ("Depth", "1")
+            decode_href_to_path("https://dav.example.test:8443/dir/a%20b.txt?x=1").unwrap(),
+            "/dir/a b.txt"
         );
         assert_eq!(
-            WebDavConnection::depth_header(WebDavDepth::Infinity),
-            ("Depth", "infinity")
+            decode_href_to_path("/rel/path.txt?ver=2#frag").unwrap(),
+            "/rel/path.txt"
+        );
+        assert_eq!(
+            decode_href_to_path("/bad/%00null").unwrap_err().kind,
+            ErrorKind::InvalidPath
+        );
+        assert_eq!(
+            decode_href_to_path("/bad/\0raw").unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+        assert_eq!(
+            decode_href_to_path("/bad/%FF").unwrap_err().kind,
+            ErrorKind::MalformedResponse
+        );
+        assert_eq!(
+            decode_href_to_path("http://[::1").unwrap_err().kind,
+            ErrorKind::MalformedResponse
         );
     }
 
     #[test]
-    fn parses_multistatus_propfind_namespaces_and_percent_decoding() {
+    fn parses_multistatus_propfind_cdata_rfc3339_and_rejections() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
-<D:multistatus xmlns:D="DAV:" xmlns:lp1="DAV:" xmlns:lp2="http://apache.org/dav/props/">
+<D:multistatus xmlns:D="DAV:" xmlns:lp2="http://apache.org/dav/props/">
   <D:response>
-    <D:href>/dav/testdir/</D:href>
+    <D:href>/</D:href>
     <D:propstat>
-      <D:prop>
-        <lp1:resourcetype><D:collection/></lp1:resourcetype>
-        <lp1:getlastmodified>Mon, 01 Jan 2025 00:00:00 GMT</lp1:getlastmodified>
-      </D:prop>
+      <D:prop><D:resourcetype><D:collection></D:collection></D:resourcetype></D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>
   <D:response>
-    <D:href>/dav/testdir/sub%20folder/</D:href>
+    <D:href><![CDATA[/script%20run.sh]]></D:href>
     <D:propstat>
       <D:prop>
-        <lp1:resourcetype><D:collection/></lp1:resourcetype>
-      </D:prop>
-      <D:status>HTTP/1.1 200 OK</D:status>
-    </D:propstat>
-  </D:response>
-  <D:response>
-    <D:href>/dav/testdir/hello%20world.txt</D:href>
-    <D:propstat>
-      <D:prop>
-        <lp1:resourcetype/>
-        <lp1:getcontentlength>42</lp1:getcontentlength>
-        <lp1:getlastmodified>Tue, 02 Jan 2025 12:30:00 GMT</lp1:getlastmodified>
-        <lp1:getetag>"abc-123"</lp1:getetag>
-        <lp2:executable>T</lp2:executable>
+        <D:getcontentlength>42</D:getcontentlength>
+        <D:getlastmodified>2026-01-02T12:30:00Z</D:getlastmodified>
+        <D:getetag>"abc-123"</D:getetag>
+        <lp2:executable>true</lp2:executable>
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
@@ -1339,34 +1374,136 @@ mod tests {
       <D:status>HTTP/1.1 404 Not Found</D:status>
     </D:propstat>
   </D:response>
+  <D:response>
+    <D:href>/plain.txt</D:href>
+    <D:propstat>
+      <D:prop><lp2:executable>F</lp2:executable></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
 </D:multistatus>"#;
 
-        let base = VfsPath::parse("/dav/testdir").expect("base");
         let nodes =
-            parse_propfind_multistatus(xml, &base, WebDavDepth::One).expect("parses 207 xml");
+            parse_propfind_multistatus(xml, &VfsPath::root(), WebDavDepth::One).expect("207 xml");
         assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].name, "sub folder");
-        assert_eq!(nodes[0].kind, NodeKind::Folder);
-        assert_eq!(nodes[1].name, "hello world.txt");
-        assert_eq!(nodes[1].kind, NodeKind::File);
+        assert_eq!(nodes[0].name, "plain.txt");
+        assert_eq!(nodes[0].permissions.mode, Some(0o644));
+        assert_eq!(nodes[1].name, "script run.sh");
         assert_eq!(nodes[1].size_bytes, 42);
         assert_eq!(nodes[1].permissions.mode, Some(0o755));
+        assert!(nodes[1].modified_at.is_some());
         assert_eq!(
             nodes[1].extended_attributes.get("etag").map(String::as_str),
             Some("\"abc-123\"")
         );
+
+        let base = VfsPath::parse("/dav").expect("base");
+        for bad_xml in ["<unclosed", "<root><item/></root>"] {
+            assert_eq!(
+                parse_propfind_multistatus(bad_xml, &base, WebDavDepth::One)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::MalformedResponse
+            );
+        }
+        let trav = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/../etc/passwd</D:href></D:response></D:multistatus>"#;
+        assert_eq!(
+            parse_propfind_multistatus(trav, &base, WebDavDepth::One)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
+        );
     }
 
-    #[test]
-    fn rejects_malformed_xml_and_traversal_href() {
-        let base = VfsPath::parse("/dav").expect("base");
-        let err = parse_propfind_multistatus("<unclosed", &base, WebDavDepth::One)
-            .expect_err("malformed XML rejected");
-        assert_eq!(err.kind, ErrorKind::MalformedResponse);
+    #[tokio::test]
+    async fn webdav_mock_capabilities_cookies_and_unsupported_ops() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("OPTIONS ") {
+                    "HTTP/1.1 200 OK\r\nDAV: 1, 2\r\nAllow: OPTIONS, PROPFIND\r\nServer: Apache mod_exec\r\nSet-Cookie: sid=xyz; Path=/\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if req.starts_with("MKCOL ") {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else if req.starts_with("PROPPATCH ") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    let xml = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                    format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
 
-        let trav_xml = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/../etc/passwd</D:href></D:response></D:multistatus>"#;
-        let trav_err = parse_propfind_multistatus(trav_xml, &base, WebDavDepth::One)
-            .expect_err("traversal href rejected");
-        assert_eq!(trav_err.kind, ErrorKind::InvalidPath);
+        let mut conn =
+            WebDavConnection::with_options(ProtocolKind::WebDav, ConnectionOptions::default());
+        assert!(conn.dav_capabilities().await.is_none());
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::WebDav,
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "u".to_string(),
+            password_or_token: Some("p".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        conn.connect(&creds, &cancel).await.unwrap();
+        let (levels, methods, mod_exec) = conn.dav_capabilities().await.unwrap();
+        assert_eq!(levels, vec!["1", "2"]);
+        assert_eq!(methods.len(), 2);
+        assert!(mod_exec);
+
+        conn.keep_alive(&cancel).await.unwrap();
+        assert_eq!(
+            conn.mkdir(&VfsPath::parse("/a/b").unwrap(), None, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            conn.change_attributes(
+                &VfsPath::parse("/f").unwrap(),
+                &FilePermissions {
+                    mode: Some(0o755),
+                    ..Default::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap_err()
+            .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.resolve_symlink(&VfsPath::root(), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.create_symlink(&VfsPath::root(), &VfsPath::root(), &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::UnsupportedOperation
+        );
+        assert_eq!(
+            conn.raw_command("NOOP", &cancel).await.unwrap_err().kind,
+            ErrorKind::UnsupportedOperation
+        );
+        conn.disconnect().await.unwrap();
+        mock.abort();
     }
 }

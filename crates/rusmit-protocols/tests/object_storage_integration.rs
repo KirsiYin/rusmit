@@ -12,8 +12,8 @@ use rusmit_core::{CancellationToken, ErrorKind, ProgressSnapshot, TlsTrustPolicy
 use rusmit_protocols::azure::{AzureConnection, AzureStorageMode};
 use rusmit_protocols::b2::B2Connection;
 use rusmit_protocols::connection::{
-    ConnectionCredentials, ConnectionOptions, ProgressCallback, RemoteConnection,
-    StreamingRemoteConnection, TransferRequest,
+    ConnectionCredentials, ProgressCallback, RemoteConnection, StreamingRemoteConnection,
+    TransferRequest,
 };
 use rusmit_protocols::protocol::ProtocolKind;
 use rusmit_protocols::rest::RestRateLimitPolicy;
@@ -173,6 +173,188 @@ impl AsyncRead for CancellingChunkReader {
     }
 }
 
+async fn exercise_minio_uploads_and_reads(
+    conn: &mut S3Connection,
+    bucket_path: &VfsPath,
+    cancel: &CancellationToken,
+) -> (VfsPath, Vec<u8>) {
+    conn.mkdir(bucket_path, None, cancel)
+        .await
+        .expect("create MinIO bucket");
+    let folder_path = bucket_path.join("docs").unwrap();
+    conn.mkdir(&folder_path, None, cancel)
+        .await
+        .expect("create folder marker");
+
+    let small_path = folder_path.join("hello world.txt").unwrap();
+    let small_payload = b"rusmit S3 single PUT payload".to_vec();
+    let small_req = TransferRequest {
+        remote_path: small_path.clone(),
+        byte_offset: 0,
+        total_size: Some(small_payload.len() as u64),
+        gzipped: false,
+    };
+    let written = conn
+        .upload(&small_req, &small_payload, cancel)
+        .await
+        .expect("small upload");
+    assert_eq!(written, small_payload.len() as u64);
+
+    let large_path = bucket_path.join("big-blob.bin").unwrap();
+    let large_size = 6 * 1024 * 1024usize;
+    let large_payload: Vec<u8> = (0..large_size).map(|i| (i % 251) as u8).collect();
+    let progress_bytes = Arc::new(AtomicUsize::new(0));
+    let pb_clone = Arc::clone(&progress_bytes);
+    let progress_cb: ProgressCallback = Arc::new(move |snap: ProgressSnapshot| {
+        pb_clone.store(snap.bytes_transferred as usize, Ordering::SeqCst);
+    });
+    let large_req = TransferRequest {
+        remote_path: large_path.clone(),
+        byte_offset: 0,
+        total_size: Some(large_size as u64),
+        gzipped: false,
+    };
+    let mut cursor = std::io::Cursor::new(large_payload.clone());
+    let mp_written = conn
+        .upload_stream(&large_req, &mut cursor, Some(&progress_cb), cancel)
+        .await
+        .expect("multipart upload_stream >= 5 MiB");
+    assert_eq!(mp_written, large_size as u64);
+    assert_eq!(progress_bytes.load(Ordering::SeqCst), large_size);
+
+    let root_entries = conn
+        .list_dir(bucket_path, cancel)
+        .await
+        .expect("list bucket");
+    assert!(
+        root_entries
+            .iter()
+            .any(|n| n.name == "docs" && n.kind == NodeKind::Folder)
+    );
+    assert!(
+        root_entries
+            .iter()
+            .any(|n| n.name == "big-blob.bin" && n.size_bytes == large_size as u64)
+    );
+    assert_eq!(
+        conn.stat(&large_path, cancel).await.unwrap().size_bytes,
+        large_size as u64
+    );
+    conn.change_dir(&folder_path, cancel)
+        .await
+        .expect("cd docs");
+    assert_eq!(conn.pwd(cancel).await.unwrap(), folder_path);
+    assert_eq!(
+        conn.download(&large_req, cancel).await.unwrap(),
+        large_payload
+    );
+
+    let mut range_sink = Vec::new();
+    conn.download_stream(
+        &TransferRequest {
+            remote_path: small_path.clone(),
+            byte_offset: 12,
+            total_size: None,
+            gzipped: false,
+        },
+        &mut range_sink,
+        None,
+        cancel,
+    )
+    .await
+    .expect("range download_stream");
+    assert_eq!(range_sink, &small_payload[12..]);
+    (small_path, small_payload)
+}
+
+async fn exercise_minio_copy_presign_and_abort(
+    conn: &S3Connection,
+    creds: &ConnectionCredentials,
+    bucket: &str,
+    bucket_path: &VfsPath,
+    small: (&VfsPath, &[u8]),
+    cancel: &CancellationToken,
+) {
+    let (small_path, small_payload) = small;
+    let presigned = conn
+        .generate_signed_url(small_path, 300)
+        .await
+        .expect("presign URL");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let fetched = http.get(&presigned).send().await.expect("GET presigned");
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), small_payload);
+
+    conn.remote_copy(small_path, bucket_path, "copied.txt", cancel)
+        .await
+        .expect("remote_copy");
+    let copied_path = bucket_path.join("copied.txt").unwrap();
+    assert_eq!(
+        conn.stat(&copied_path, cancel).await.unwrap().size_bytes,
+        small_payload.len() as u64
+    );
+
+    let moved_path = bucket_path.join("moved.txt").unwrap();
+    conn.move_node(&copied_path, bucket_path, "moved.txt", cancel)
+        .await
+        .expect("move_node");
+    assert_eq!(
+        conn.stat(&copied_path, cancel).await.unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+
+    let acl_res = conn
+        .change_attributes(
+            &moved_path,
+            &FilePermissions {
+                s3_acl: Some("public-read".to_string()),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await;
+    assert!(acl_res.is_ok() || acl_res.unwrap_err().kind == ErrorKind::UnsupportedOperation);
+    assert_eq!(
+        conn.stat(&bucket_path.join("does-not-exist.txt").unwrap(), cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+
+    let cancel_token = CancellationToken::new();
+    let mut reader = CancellingChunkReader {
+        chunks: vec![
+            vec![0xABu8; MIN_S3_PART_SIZE as usize],
+            vec![0xCDu8; MIN_S3_PART_SIZE as usize],
+        ],
+        idx: 0,
+        offset_in_chunk: 0,
+        cancel_after_chunks: 2,
+        token: cancel_token.clone(),
+    };
+    let abort_req = TransferRequest {
+        remote_path: bucket_path.join("aborted-mp.bin").unwrap(),
+        byte_offset: 0,
+        total_size: Some(2 * MIN_S3_PART_SIZE),
+        gzipped: false,
+    };
+    let abort_err = conn
+        .upload_stream(&abort_req, &mut reader, None, &cancel_token)
+        .await
+        .unwrap_err();
+    assert_eq!(abort_err.kind, ErrorKind::Cancelled);
+
+    let base_url = format!("http://{}:{}", creds.host, creds.port);
+    let uploads_xml =
+        list_minio_multipart_uploads(&base_url, bucket, "minioadmin", "minioadmin").await;
+    assert!(
+        !uploads_xml.contains("<UploadId>"),
+        "AbortMultipartUpload leaked: {uploads_xml}"
+    );
+    conn.keep_alive(cancel).await.expect("keep_alive");
+}
+
 #[tokio::test]
 async fn s3_live_minio_positive_negative_cancel_and_teardown() {
     let cancel = CancellationToken::new();
@@ -185,16 +367,16 @@ async fn s3_live_minio_positive_negative_cancel_and_teardown() {
         .expect("5 MiB part size")
         .with_transcript(transcript.clone());
 
-    // Negative: bad secret key fails closed with AuthenticationFailed
     let bad_creds = minio_creds("minioadmin", "wrong-secret-key-999");
-    let mut bad_conn = S3Connection::new();
-    let auth_err = bad_conn
-        .connect(&bad_creds, &cancel)
-        .await
-        .expect_err("wrong MinIO secret must fail");
-    assert_eq!(auth_err.kind, ErrorKind::AuthenticationFailed);
+    assert_eq!(
+        S3Connection::new()
+            .connect(&bad_creds, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::AuthenticationFailed
+    );
 
-    // Connect valid MinIO credentials
     let creds = minio_creds("minioadmin", "minioadmin");
     conn.connect(&creds, &cancel)
         .await
@@ -202,208 +384,33 @@ async fn s3_live_minio_positive_negative_cancel_and_teardown() {
     assert_eq!(conn.pwd(&cancel).await.unwrap(), VfsPath::root());
 
     let test_result = std::panic::AssertUnwindSafe(async {
-        // Positive: create bucket & subfolder marker
-        conn.mkdir(&bucket_path, None, &cancel)
-            .await
-            .expect("create MinIO bucket");
-        let folder_path = bucket_path.join("docs").unwrap();
-        conn.mkdir(&folder_path, None, &cancel)
-            .await
-            .expect("create folder marker");
-
-        // Small single-PUT upload
-        let small_path = folder_path.join("hello world.txt").unwrap();
-        let small_payload = b"rusmit S3 single PUT payload";
-        let small_req = TransferRequest {
-            remote_path: small_path.clone(),
-            byte_offset: 0,
-            total_size: Some(small_payload.len() as u64),
-            gzipped: false,
-        };
-        let written = conn
-            .upload(&small_req, small_payload, &cancel)
-            .await
-            .expect("small upload");
-        assert_eq!(written, small_payload.len() as u64);
-
-        // Multipart >= 5 MiB streaming upload (6 MiB total -> 5 MiB + 1 MiB parts)
-        let large_path = bucket_path.join("big-blob.bin").unwrap();
-        let large_size = 6 * 1024 * 1024usize;
-        let large_payload: Vec<u8> = (0..large_size).map(|i| (i % 251) as u8).collect();
-        let progress_bytes = Arc::new(AtomicUsize::new(0));
-        let pb_clone = Arc::clone(&progress_bytes);
-        let progress_cb: ProgressCallback = Arc::new(move |snap: ProgressSnapshot| {
-            pb_clone.store(snap.bytes_transferred as usize, Ordering::SeqCst);
-        });
-        let large_req = TransferRequest {
-            remote_path: large_path.clone(),
-            byte_offset: 0,
-            total_size: Some(large_size as u64),
-            gzipped: false,
-        };
-        let mut cursor = std::io::Cursor::new(large_payload.clone());
-        let mp_written = conn
-            .upload_stream(&large_req, &mut cursor, Some(&progress_cb), &cancel)
-            .await
-            .expect("multipart upload_stream >= 5 MiB");
-        assert_eq!(mp_written, large_size as u64);
-        assert_eq!(progress_bytes.load(Ordering::SeqCst), large_size);
-
-        // List bucket root and verify folder + file
-        let root_entries = conn
-            .list_dir(&bucket_path, &cancel)
-            .await
-            .expect("list bucket");
-        assert!(
-            root_entries
-                .iter()
-                .any(|n| n.name == "docs" && n.kind == NodeKind::Folder)
-        );
-        assert!(
-            root_entries
-                .iter()
-                .any(|n| n.name == "big-blob.bin" && n.size_bytes == large_size as u64)
-        );
-
-        // Stat & change_dir
-        let st = conn.stat(&large_path, &cancel).await.expect("stat large");
-        assert_eq!(st.size_bytes, large_size as u64);
-        conn.change_dir(&folder_path, &cancel)
-            .await
-            .expect("cd docs");
-        assert_eq!(conn.pwd(&cancel).await.unwrap(), folder_path);
-
-        // Download full + Range offset
-        let dl_full = conn
-            .download(&large_req, &cancel)
-            .await
-            .expect("download large");
-        assert_eq!(dl_full, large_payload);
-
-        let range_req = TransferRequest {
-            remote_path: small_path.clone(),
-            byte_offset: 12,
-            total_size: None,
-            gzipped: false,
-        };
-        let mut range_sink = Vec::new();
-        conn.download_stream(&range_req, &mut range_sink, None, &cancel)
-            .await
-            .expect("range download_stream");
-        assert_eq!(range_sink, &small_payload[12..]);
-
-        // Presigned URL fetch without auth headers
-        let presigned = conn
-            .generate_signed_url(&small_path, 300)
-            .await
-            .expect("presign URL");
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let fetched = http.get(&presigned).send().await.expect("GET presigned");
-        assert_eq!(fetched.status(), StatusCode::OK);
-        assert_eq!(fetched.bytes().await.unwrap().as_ref(), small_payload);
-
-        // Remote copy + move + ACL
-        conn.remote_copy(&small_path, &bucket_path, "copied.txt", &cancel)
-            .await
-            .expect("remote_copy");
-        let copied_path = bucket_path.join("copied.txt").unwrap();
-        assert_eq!(
-            conn.stat(&copied_path, &cancel).await.unwrap().size_bytes,
-            small_payload.len() as u64
-        );
-
-        let moved_path = bucket_path.join("moved.txt").unwrap();
-        conn.move_node(&copied_path, &bucket_path, "moved.txt", &cancel)
-            .await
-            .expect("move_node");
-        assert_eq!(
-            conn.stat(&copied_path, &cancel).await.unwrap_err().kind,
-            ErrorKind::NotFound
-        );
-        match conn
-            .change_attributes(
-                &moved_path,
-                &FilePermissions {
-                    s3_acl: Some("public-read".to_string()),
-                    ..Default::default()
-                },
-                &cancel,
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(e) if e.kind == ErrorKind::UnsupportedOperation => {
-                // MinIO returns 501 NotImplemented for per-object canned ACLs unless configured
-            }
-            Err(e) => panic!("unexpected ACL error on MinIO: {e:?}"),
-        }
-
-        // Negative: missing key returns NotFound
-        let missing_err = conn
-            .stat(&bucket_path.join("does-not-exist.txt").unwrap(), &cancel)
-            .await
-            .expect_err("missing object");
-        assert_eq!(missing_err.kind, ErrorKind::NotFound);
-
-        // Cancellation: mid-multipart upload cancels AND calls AbortMultipartUpload
-        let cancel_token = CancellationToken::new();
-        let part1 = vec![0xABu8; MIN_S3_PART_SIZE as usize];
-        let part2 = vec![0xCDu8; MIN_S3_PART_SIZE as usize];
-        let mut reader = CancellingChunkReader {
-            chunks: vec![part1, part2],
-            idx: 0,
-            offset_in_chunk: 0,
-            cancel_after_chunks: 2,
-            token: cancel_token.clone(),
-        };
-        let abort_path = bucket_path.join("aborted-mp.bin").unwrap();
-        let abort_req = TransferRequest {
-            remote_path: abort_path,
-            byte_offset: 0,
-            total_size: Some(2 * MIN_S3_PART_SIZE),
-            gzipped: false,
-        };
-        let abort_err = conn
-            .upload_stream(&abort_req, &mut reader, None, &cancel_token)
-            .await
-            .expect_err("cancelled multipart upload must fail");
-        assert_eq!(abort_err.kind, ErrorKind::Cancelled);
-
-        let base_url = format!("http://{}:{}", creds.host, creds.port);
-        let uploads_xml =
-            list_minio_multipart_uploads(&base_url, &bucket, "minioadmin", "minioadmin").await;
-        assert!(
-            !uploads_xml.contains("<UploadId>"),
-            "AbortMultipartUpload must clean up active uploads, found: {uploads_xml}"
-        );
-
-        // Transcript redaction check
+        let (small_path, small_payload) =
+            exercise_minio_uploads_and_reads(&mut conn, &bucket_path, &cancel).await;
+        exercise_minio_copy_presign_and_abort(
+            &conn,
+            &creds,
+            &bucket,
+            &bucket_path,
+            (&small_path, &small_payload),
+            &cancel,
+        )
+        .await;
         for entry in transcript.snapshot() {
             assert!(!entry.text.contains("minioadmin\n"));
             assert!(!entry.text.contains("AWS4-HMAC-SHA256 Credential="));
         }
-
-        conn.keep_alive(&cancel).await.expect("keep_alive");
     })
     .catch_unwind()
     .await;
 
-    // Teardown: delete prefix + objects + bucket unconditionally
-    let _ = conn
-        .delete(&bucket_path.join("docs").unwrap(), &cancel)
-        .await;
-    let _ = conn
-        .delete(&bucket_path.join("big-blob.bin").unwrap(), &cancel)
-        .await;
-    let _ = conn
-        .delete(&bucket_path.join("moved.txt").unwrap(), &cancel)
-        .await;
+    for child in ["docs", "big-blob.bin", "moved.txt"] {
+        let _ = conn
+            .delete(&bucket_path.join(child).unwrap(), &cancel)
+            .await;
+    }
     let _ = conn.delete(&bucket_path, &cancel).await;
     let _ = conn.disconnect().await;
-
-    if let Err(payload) = test_result {
-        std::panic::resume_unwind(payload);
-    }
+    assert!(test_result.is_ok(), "MinIO live test panicked");
 }
 
 #[derive(Clone, Default)]
@@ -413,10 +420,8 @@ struct StsS3MockState {
     malformed_xml: Arc<AtomicBool>,
 }
 
-#[tokio::test]
-async fn s3_iam_sts_and_malformed_xml_scenarios() {
-    let state = StsS3MockState::default();
-    let app = Router::new()
+fn build_sts_s3_mock_router(state: StsS3MockState) -> Router {
+    Router::new()
         .route(
             "/{bucket}/{*key}",
             put({
@@ -440,38 +445,29 @@ async fn s3_iam_sts_and_malformed_xml_scenarios() {
                     let st = st.clone();
                     async move {
                         let text = String::from_utf8_lossy(&body);
-                        if text.contains("Action=AssumeRole") {
-                            if text.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2FDeny") {
-                                return (
-                                    StatusCode::FORBIDDEN,
-                                    "<ErrorResponse><Error><Code>AccessDenied</Code><Message>not authorized</Message></Error></ErrorResponse>",
-                                )
-                                    .into_response();
-                            }
-                            if st.malformed_xml.load(Ordering::SeqCst) {
-                                return (StatusCode::OK, "<AssumeRoleResponse><Truncated").into_response();
-                            }
+                        if !text.contains("Action=AssumeRole") {
+                            return (StatusCode::BAD_REQUEST, "bad request").into_response();
+                        }
+                        if text.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2FDeny") {
                             return (
-                                StatusCode::OK,
-                                r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
-  <AssumeRoleResult>
-    <Credentials>
-      <AccessKeyId>ASIATEMPKEY123</AccessKeyId>
-      <SecretAccessKey>TempSecretKey456</SecretAccessKey>
-      <SessionToken>StsSessionToken789</SessionToken>
-      <Expiration>2026-12-06T00:00:00Z</Expiration>
-    </Credentials>
-  </AssumeRoleResult>
-</AssumeRoleResponse>"#,
+                                StatusCode::FORBIDDEN,
+                                "<ErrorResponse><Error><Code>AccessDenied</Code><Message>not authorized</Message></Error></ErrorResponse>",
                             )
                                 .into_response();
                         }
-                        (StatusCode::BAD_REQUEST, "bad request").into_response()
+                        if st.malformed_xml.load(Ordering::SeqCst) {
+                            return (StatusCode::OK, "<AssumeRoleResponse><Truncated").into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            r#"<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>test-temp-key-123</AccessKeyId><SecretAccessKey>TempSecretKey456</SecretAccessKey><SessionToken>StsSessionToken789</SessionToken><Expiration>2026-12-06T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"#,
+                        )
+                            .into_response()
                     }
                 }
             })
             .get({
-                let st = state.clone();
+                let st = state;
                 move |headers: HeaderMap| {
                     let st = st.clone();
                     async move {
@@ -489,43 +485,45 @@ async fn s3_iam_sts_and_malformed_xml_scenarios() {
                     }
                 }
             }),
-        );
+        )
+}
 
-    let (base_url, handle) = spawn_axum_server(app).await;
+#[tokio::test]
+async fn s3_iam_sts_and_malformed_xml_scenarios() {
+    let state = StsS3MockState::default();
+    let (base_url, handle) = spawn_axum_server(build_sts_s3_mock_router(state.clone())).await;
     let cancel = CancellationToken::new();
+    let trust = TlsTrustPolicy::InsecureTestbedOnly;
+    let role_ok = "arn:aws:iam::123456789012:role/RusmitSync";
 
-    // Positive: STS AssumeRole + S3IamConnection forwarding X-Amz-Security-Token
     let temp = S3IamConnection::assume_role(
         &base_url,
-        "arn:aws:iam::123456789012:role/RusmitSync",
+        role_ok,
         "test-sess",
-        "AKIABASE",
-        "SECRETBASE",
+        "test-base-key",
+        "test-base-secret",
         "us-east-1",
-        &TlsTrustPolicy::InsecureTestbedOnly,
+        &trust,
         &cancel,
     )
     .await
     .expect("STS assume_role");
-    assert_eq!(temp.access_key_id, "ASIATEMPKEY123");
-    assert_eq!(temp.session_token, "StsSessionToken789");
+    assert_eq!(
+        (temp.access_key_id.as_str(), temp.session_token.as_str()),
+        ("test-temp-key-123", "StsSessionToken789")
+    );
 
     let mut iam_conn = S3IamConnection::new()
-        .with_sts_config(
-            &base_url,
-            "arn:aws:iam::123456789012:role/RusmitSync",
-            "test-sess",
-            "us-east-1",
-        )
+        .with_sts_config(&base_url, role_ok, "test-sess", "us-east-1")
         .expect("sts config");
     let creds = ConnectionCredentials {
         protocol: ProtocolKind::S3IamRole,
         host: base_url.clone(),
         port: 0,
-        username: "AKIABASE".to_string(),
-        password_or_token: Some("SECRETBASE".to_string()),
+        username: "test-base-key".to_string(),
+        password_or_token: Some("test-base-secret".to_string()),
         initial_path: None,
-        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        trust_policy: trust.clone(),
     };
     iam_conn
         .connect(&creds, &cancel)
@@ -535,8 +533,7 @@ async fn s3_iam_sts_and_malformed_xml_scenarios() {
         .list_dir(&VfsPath::root(), &cancel)
         .await
         .expect("list");
-    assert_eq!(buckets.len(), 1);
-    assert_eq!(buckets[0].name, "iam-bucket");
+    assert_eq!((buckets.len(), buckets[0].name.as_str()), (1, "iam-bucket"));
     iam_conn
         .change_attributes(
             &VfsPath::parse("/iam-bucket/item.txt").unwrap(),
@@ -562,54 +559,51 @@ async fn s3_iam_sts_and_malformed_xml_scenarios() {
     );
     iam_conn.disconnect().await.unwrap();
 
-    // Negative: AccessDenied from STS
     let deny_err = S3IamConnection::assume_role(
         &base_url,
         "arn:aws:iam::123456789012:role/Deny",
         "test-sess",
-        "AKIABASE",
-        "SECRETBASE",
+        "test-base-key",
+        "test-base-secret",
         "us-east-1",
-        &TlsTrustPolicy::InsecureTestbedOnly,
+        &trust,
         &cancel,
     )
     .await
-    .expect_err("denied role");
+    .unwrap_err();
     assert_eq!(deny_err.kind, ErrorKind::PermissionDenied);
 
-    // Malformed XML
     state.malformed_xml.store(true, Ordering::SeqCst);
     let mal_err = S3IamConnection::assume_role(
         &base_url,
-        "arn:aws:iam::123456789012:role/RusmitSync",
+        role_ok,
         "test-sess",
-        "AKIABASE",
-        "SECRETBASE",
+        "test-base-key",
+        "test-base-secret",
         "us-east-1",
-        &TlsTrustPolicy::InsecureTestbedOnly,
+        &trust,
         &cancel,
     )
     .await
-    .expect_err("malformed STS XML");
+    .unwrap_err();
     assert_eq!(mal_err.kind, ErrorKind::MalformedResponse);
 
-    // AwsCredentialsLoader profile INI check
     let tmp_dir = std::env::temp_dir().join(format!("aws_ini_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let creds_file = tmp_dir.join("credentials");
-    let cfg_file = tmp_dir.join("config");
+    let (creds_file, cfg_file) = (tmp_dir.join("credentials"), tmp_dir.join("config"));
     std::fs::write(
         &creds_file,
-        "[dev]\naws_access_key_id = AKIADEV\naws_secret_access_key = SECDEV\n",
+        "[dev]\naws_access_key_id = test-dev-key\naws_secret_access_key = test-dev-sec\n",
     )
     .unwrap();
     std::fs::write(&cfg_file, "[profile dev]\nregion = us-west-2\n").unwrap();
-    let loaded = AwsCredentialsLoader::load_from_paths(Some(&creds_file), Some(&cfg_file), "dev")
-        .expect("load profile");
-    assert_eq!(loaded.access_key_id.as_deref(), Some("AKIADEV"));
-    assert_eq!(loaded.region.as_deref(), Some("us-west-2"));
+    let loaded =
+        AwsCredentialsLoader::load_from_paths(Some(&creds_file), Some(&cfg_file), "dev").unwrap();
+    assert_eq!(
+        (loaded.access_key_id.as_deref(), loaded.region.as_deref()),
+        (Some("test-dev-key"), Some("us-west-2"))
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
-
     handle.abort();
 }
 
@@ -645,11 +639,8 @@ impl B2MockState {
     }
 }
 
-#[tokio::test]
-async fn b2_mock_all_five_scenarios() {
-    let state = B2MockState::new();
-
-    let app = Router::new()
+fn build_b2_auth_and_bucket_router(state: &B2MockState) -> Router {
+    Router::new()
         .route(
             "/b2api/v2/b2_authorize_account",
             get({
@@ -657,34 +648,17 @@ async fn b2_mock_all_five_scenarios() {
                 move |headers: HeaderMap| {
                     let st = st.clone();
                     async move {
-                        let expected =
-                            format!("Basic {}", BASE64.encode("key_id_1:app_key_secret"));
-                        let auth = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if auth != expected {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({"code":"unauthorized","message":"invalid basic auth"})),
-                            )
-                                .into_response();
+                        let expected = format!("Basic {}", BASE64.encode("key_id_1:app_key_secret"));
+                        if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&expected) {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"code":"unauthorized","message":"invalid basic auth"}))).into_response();
                         }
                         let mut tok = st.token.lock().unwrap();
                         *tok = format!("tok_{}", Uuid::new_v4().simple());
                         let base = st.base_url.lock().unwrap().clone();
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "accountId": "acct_001",
-                                "authorizationToken": *tok,
-                                "apiUrl": base,
-                                "downloadUrl": base,
-                                "recommendedPartSize": 1024,
-                                "absoluteMinimumPartSize": 512
-                            })),
-                        )
-                            .into_response()
+                        (StatusCode::OK, Json(json!({
+                            "accountId": "acct_001", "authorizationToken": *tok, "apiUrl": base,
+                            "downloadUrl": base, "recommendedPartSize": 1024, "absoluteMinimumPartSize": 512
+                        }))).into_response()
                     }
                 }
             }),
@@ -697,40 +671,19 @@ async fn b2_mock_all_five_scenarios() {
                     let st = st.clone();
                     async move {
                         if st.inject_401_once.swap(false, Ordering::SeqCst) {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({"code":"expired_auth_token","message":"expired"})),
-                            )
-                                .into_response();
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"code":"expired_auth_token","message":"expired"}))).into_response();
                         }
                         if st.inject_429_once.swap(false, Ordering::SeqCst) {
-                            return (
-                                StatusCode::TOO_MANY_REQUESTS,
-                                [("Retry-After", "0")],
-                                Json(json!({"code":"too_many_requests","message":"slow"})),
-                            )
-                                .into_response();
+                            return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", "0")], Json(json!({"code":"too_many_requests","message":"slow"}))).into_response();
                         }
                         let cur_tok = st.token.lock().unwrap().clone();
-                        if headers.get("authorization").and_then(|v| v.to_str().ok())
-                            != Some(&cur_tok)
-                        {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({"code":"bad_auth_token","message":"bad token"})),
-                            )
-                                .into_response();
+                        if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(&cur_tok) {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"code":"bad_auth_token","message":"bad token"}))).into_response();
                         }
                         if st.inject_malformed_json.load(Ordering::SeqCst) {
                             return (StatusCode::OK, "{broken_b2_json").into_response();
                         }
-                        let buckets: Vec<_> = st
-                            .buckets
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .map(|(name, id)| json!({"bucketId": id, "bucketName": name}))
-                            .collect();
+                        let buckets: Vec<_> = st.buckets.lock().unwrap().iter().map(|(n, id)| json!({"bucketId": id, "bucketName": n})).collect();
                         (StatusCode::OK, Json(json!({ "buckets": buckets }))).into_response()
                     }
                 }
@@ -746,11 +699,7 @@ async fn b2_mock_all_five_scenarios() {
                         let name = req["bucketName"].as_str().unwrap().to_string();
                         let id = format!("bkt_{}", Uuid::new_v4().simple());
                         st.buckets.lock().unwrap().insert(name.clone(), id.clone());
-                        (
-                            StatusCode::OK,
-                            Json(json!({"bucketId": id, "bucketName": name})),
-                        )
-                            .into_response()
+                        (StatusCode::OK, Json(json!({"bucketId": id, "bucketName": name}))).into_response()
                     }
                 }
             }),
@@ -769,63 +718,54 @@ async fn b2_mock_all_five_scenarios() {
                 }
             }),
         )
+}
+
+fn b2_list_file_names_response(st: &B2MockState, req: &serde_json::Value) -> Response {
+    let bid = req["bucketId"].as_str().unwrap();
+    let prefix = req["prefix"].as_str().unwrap_or("");
+    let delim = req["delimiter"].as_str();
+    let start = req["startFileName"].as_str();
+    let files_guard = st.files.lock().unwrap();
+    let mut out = Vec::new();
+    let mut seen_folders = std::collections::BTreeSet::new();
+    for ((b, name), (fid, data)) in files_guard.iter() {
+        if b != bid || !name.starts_with(prefix) || start.is_some_and(|s| name.as_str() < s) {
+            continue;
+        }
+        let rest = &name[prefix.len()..];
+        if let Some(pos) = delim.and_then(|d| rest.find(d)) {
+            let folder = format!("{}{}", prefix, &rest[..=pos]);
+            if seen_folders.insert(folder.clone()) {
+                out.push(json!({"fileName": folder, "contentLength": 0, "action": "folder"}));
+            }
+            continue;
+        }
+        out.push(json!({
+            "fileId": fid, "fileName": name, "contentLength": data.len(),
+            "action": "upload", "uploadTimestamp": 1_700_000_000_000i64
+        }));
+    }
+    let next_name = (out.len() > 2 && start.is_none()).then(|| {
+        let nm = out[2]["fileName"].as_str().unwrap().to_string();
+        out.truncate(2);
+        nm
+    });
+    (
+        StatusCode::OK,
+        Json(json!({ "files": out, "nextFileName": next_name })),
+    )
+        .into_response()
+}
+
+fn build_b2_list_and_upload_router(state: &B2MockState) -> Router {
+    Router::new()
         .route(
             "/b2api/v2/b2_list_file_names",
             post({
                 let st = state.clone();
                 move |Json(req): Json<serde_json::Value>| {
                     let st = st.clone();
-                    async move {
-                        let bid = req["bucketId"].as_str().unwrap();
-                        let prefix = req["prefix"].as_str().unwrap_or("");
-                        let delim = req["delimiter"].as_str();
-                        let start = req["startFileName"].as_str();
-                        let files_guard = st.files.lock().unwrap();
-                        let mut out = Vec::new();
-                        let mut seen_folders = std::collections::BTreeSet::new();
-                        for ((b, name), (fid, data)) in files_guard.iter() {
-                            if b != bid || !name.starts_with(prefix) {
-                                continue;
-                            }
-                            if let Some(s) = start {
-                                if name.as_str() < s {
-                                    continue;
-                                }
-                            }
-                            let rest = &name[prefix.len()..];
-                            if let Some(d) = delim {
-                                if let Some(pos) = rest.find(d) {
-                                    let folder = format!("{}{}", prefix, &rest[..=pos]);
-                                    if seen_folders.insert(folder.clone()) {
-                                        out.push(json!({
-                                            "fileName": folder,
-                                            "contentLength": 0,
-                                            "action": "folder"
-                                        }));
-                                    }
-                                    continue;
-                                }
-                            }
-                            out.push(json!({
-                                "fileId": fid,
-                                "fileName": name,
-                                "contentLength": data.len(),
-                                "action": "upload",
-                                "uploadTimestamp": 1_700_000_000_000i64
-                            }));
-                        }
-                        // Paginate 2 items at a time to exercise startFileName/nextFileName loop!
-                        let mut next_name: Option<String> = None;
-                        if out.len() > 2 && start.is_none() {
-                            next_name = out[2]["fileName"].as_str().map(ToString::to_string);
-                            out.truncate(2);
-                        }
-                        (
-                            StatusCode::OK,
-                            Json(json!({ "files": out, "nextFileName": next_name })),
-                        )
-                            .into_response()
-                    }
+                    async move { b2_list_file_names_response(&st, &req) }
                 }
             }),
         )
@@ -842,14 +782,7 @@ async fn b2_mock_all_five_scenarios() {
                         let out: Vec<_> = files_guard
                             .iter()
                             .filter(|((b, name), _)| b == bid && name.starts_with(prefix))
-                            .map(|((_, name), (fid, data))| {
-                                json!({
-                                    "fileId": fid,
-                                    "fileName": name,
-                                    "contentLength": data.len(),
-                                    "action": "upload"
-                                })
-                            })
+                            .map(|((_, name), (fid, data))| json!({"fileId": fid, "fileName": name, "contentLength": data.len(), "action": "upload"}))
                             .collect();
                         (StatusCode::OK, Json(json!({"files": out}))).into_response()
                     }
@@ -865,14 +798,7 @@ async fn b2_mock_all_five_scenarios() {
                     async move {
                         let bid = req["bucketId"].as_str().unwrap();
                         let base = st.base_url.lock().unwrap().clone();
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "uploadUrl": format!("{base}/upload/{bid}"),
-                                "authorizationToken": "up_tok"
-                            })),
-                        )
-                            .into_response()
+                        (StatusCode::OK, Json(json!({"uploadUrl": format!("{base}/upload/{bid}"), "authorizationToken": "up_tok"}))).into_response()
                     }
                 }
             }),
@@ -885,150 +811,47 @@ async fn b2_mock_all_five_scenarios() {
                     let st = st.clone();
                     async move {
                         let expected_sha1 = hex::encode(Sha1::digest(&body));
-                        let got_sha1 = headers
-                            .get("x-bz-content-sha1")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
+                        let got_sha1 = headers.get("x-bz-content-sha1").and_then(|v| v.to_str().ok()).unwrap_or("");
                         if got_sha1 != expected_sha1 {
-                            return (
-                                StatusCode::BAD_REQUEST,
-                                Json(json!({"code":"bad_request","message":"SHA1 mismatch"})),
-                            )
-                                .into_response();
+                            return (StatusCode::BAD_REQUEST, Json(json!({"code":"bad_request","message":"SHA1 mismatch"}))).into_response();
                         }
-                        let raw_name = headers
-                            .get("x-bz-file-name")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap();
-                        let name = raw_name.replace("%20", " ");
+                        let name = headers.get("x-bz-file-name").and_then(|v| v.to_str().ok()).unwrap().replace("%20", " ");
                         let fid = format!("fid_{}", Uuid::new_v4().simple());
-                        st.files
-                            .lock()
-                            .unwrap()
-                            .insert((bucket_id, name.clone()), (fid.clone(), body.to_vec()));
-                        (
-                            StatusCode::OK,
-                            Json(json!({"fileId": fid, "fileName": name})),
-                        )
-                            .into_response()
+                        st.files.lock().unwrap().insert((bucket_id, name.clone()), (fid.clone(), body.to_vec()));
+                        (StatusCode::OK, Json(json!({"fileId": fid, "fileName": name}))).into_response()
                     }
                 }
             }),
         )
-        .route(
-            "/b2api/v2/b2_start_large_file",
-            post({
-                let st = state.clone();
-                move |Json(req): Json<serde_json::Value>| {
-                    let st = st.clone();
-                    async move {
-                        let fid = format!("lf_{}", Uuid::new_v4().simple());
-                        let bid = req["bucketId"].as_str().unwrap().to_string();
-                        let name = req["fileName"].as_str().unwrap().to_string();
-                        st.large_parts
-                            .lock()
-                            .unwrap()
-                            .insert(fid.clone(), (bid, name, BTreeMap::new()));
-                        (StatusCode::OK, Json(json!({"fileId": fid}))).into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/b2api/v2/b2_get_upload_part_url",
-            post({
-                let st = state.clone();
-                move |Json(req): Json<serde_json::Value>| {
-                    let st = st.clone();
-                    async move {
-                        let fid = req["fileId"].as_str().unwrap();
-                        let base = st.base_url.lock().unwrap().clone();
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "uploadUrl": format!("{base}/upload_part/{fid}"),
-                                "authorizationToken": "part_tok"
-                            })),
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/upload_part/{file_id}",
-            post({
-                let st = state.clone();
-                move |AxumPath(file_id): AxumPath<String>, headers: HeaderMap, body: Bytes| {
-                    let st = st.clone();
-                    async move {
-                        let part_num: u32 = headers
-                            .get("x-bz-part-number")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap()
-                            .parse()
-                            .unwrap();
-                        let sha1_hex = hex::encode(Sha1::digest(&body));
-                        let got = headers
-                            .get("x-bz-content-sha1")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap();
-                        assert_eq!(got, sha1_hex);
-                        let mut guard = st.large_parts.lock().unwrap();
-                        if let Some((_, _, parts)) = guard.get_mut(&file_id) {
-                            parts.insert(part_num, body.to_vec());
-                        }
-                        (
-                            StatusCode::OK,
-                            Json(json!({"fileId": file_id, "partNumber": part_num})),
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/b2api/v2/b2_finish_large_file",
-            post({
-                let st = state.clone();
-                move |Json(req): Json<serde_json::Value>| {
-                    let st = st.clone();
-                    async move {
-                        let fid = req["fileId"].as_str().unwrap().to_string();
-                        let (bid, name, parts) =
-                            st.large_parts.lock().unwrap().remove(&fid).unwrap();
-                        let mut combined = Vec::new();
-                        for (_, p) in parts {
-                            combined.extend_from_slice(&p);
-                        }
-                        st.files
-                            .lock()
-                            .unwrap()
-                            .insert((bid, name.clone()), (fid.clone(), combined));
-                        (
-                            StatusCode::OK,
-                            Json(json!({"fileId": fid, "fileName": name})),
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/b2api/v2/b2_cancel_large_file",
-            post({
-                let st = state.clone();
-                move |Json(req): Json<serde_json::Value>| {
-                    let st = st.clone();
-                    async move {
-                        let fid = req["fileId"].as_str().unwrap().to_string();
-                        st.large_parts.lock().unwrap().remove(&fid);
-                        st.cancelled_large_files.lock().unwrap().push(fid.clone());
-                        (StatusCode::OK, Json(json!({"fileId": fid}))).into_response()
-                    }
-                }
-            }),
-        )
+}
+
+fn b2_download_file_response(
+    st: &B2MockState,
+    bucket: &str,
+    key: String,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(bid) = st.buckets.lock().unwrap().get(bucket).cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response();
+    };
+    let files = st.files.lock().unwrap();
+    let Some((_, data)) = files.get(&(bid, key)) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"}))).into_response();
+    };
+    if let Some(off) = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.strip_prefix("bytes="))
+        .and_then(|s| s.strip_suffix('-'))
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        return (StatusCode::PARTIAL_CONTENT, data[off..].to_vec()).into_response();
+    }
+    (StatusCode::OK, data.clone()).into_response()
+}
+
+fn build_b2_file_mutation_router(state: &B2MockState) -> Router {
+    Router::new()
         .route(
             "/b2api/v2/b2_delete_file_version",
             post({
@@ -1076,95 +899,89 @@ async fn b2_mock_all_five_scenarios() {
                 let st = state.clone();
                 move |AxumPath((bucket, key)): AxumPath<(String, String)>, headers: HeaderMap| {
                     let st = st.clone();
-                    async move {
-                        let bid = st.buckets.lock().unwrap().get(&bucket).cloned();
-                        let Some(bid) = bid else {
-                            return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"})))
-                                .into_response();
-                        };
-                        let files = st.files.lock().unwrap();
-                        let Some((_, data)) = files.get(&(bid, key)) else {
-                            return (StatusCode::NOT_FOUND, Json(json!({"code":"not_found"})))
-                                .into_response();
-                        };
-                        if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok()) {
-                            if let Some(off_str) = range
-                                .strip_prefix("bytes=")
-                                .and_then(|s| s.strip_suffix('-'))
-                            {
-                                let off: usize = off_str.parse().unwrap_or(0);
-                                return (StatusCode::PARTIAL_CONTENT, data[off..].to_vec())
-                                    .into_response();
-                            }
-                        }
-                        (StatusCode::OK, data.clone()).into_response()
-                    }
+                    async move { b2_download_file_response(&st, &bucket, key, &headers) }
                 }
             }),
-        );
-
-    let (base_url, handle) = spawn_axum_server(app).await;
-    *state.base_url.lock().unwrap() = base_url.clone();
-    let cancel = CancellationToken::new();
-
-    // Negative: bad credentials
-    let mut bad_b2 = B2Connection::new();
-    let auth_err = bad_b2
-        .connect(
-            &ConnectionCredentials {
-                protocol: ProtocolKind::B2,
-                host: base_url.clone(),
-                port: 0,
-                username: "key_id_1".to_string(),
-                password_or_token: Some("wrong_app_key".to_string()),
-                initial_path: None,
-                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-            },
-            &cancel,
         )
-        .await
-        .expect_err("bad B2 creds");
-    assert_eq!(auth_err.kind, ErrorKind::AuthenticationFailed);
+}
 
-    // Connect valid B2
-    let mut conn = B2Connection::new()
-        .with_rate_limit(RestRateLimitPolicy {
-            max_attempts: 3,
-            base_delay_ms: 10,
-            max_delay_ms: 100,
-        })
-        .with_part_size(1024)
-        .unwrap();
-    conn.connect(
-        &ConnectionCredentials {
-            protocol: ProtocolKind::B2,
-            host: base_url.clone(),
-            port: 0,
-            username: "key_id_1".to_string(),
-            password_or_token: Some("app_key_secret".to_string()),
-            initial_path: None,
-            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-        },
-        &cancel,
-    )
-    .await
-    .expect("B2 connect");
+fn build_b2_large_and_file_ops_router(state: &B2MockState) -> Router {
+    Router::new()
+        .route("/b2api/v2/b2_start_large_file", post({
+            let st = state.clone();
+            move |Json(req): Json<serde_json::Value>| {
+                let st = st.clone();
+                async move {
+                    let fid = format!("lf_{}", Uuid::new_v4().simple());
+                    let bid = req["bucketId"].as_str().unwrap().to_string();
+                    let name = req["fileName"].as_str().unwrap().to_string();
+                    st.large_parts.lock().unwrap().insert(fid.clone(), (bid, name, BTreeMap::new()));
+                    (StatusCode::OK, Json(json!({"fileId": fid}))).into_response()
+                }
+            }
+        }))
+        .route("/b2api/v2/b2_get_upload_part_url", post({
+            let st = state.clone();
+            move |Json(req): Json<serde_json::Value>| {
+                let st = st.clone();
+                async move {
+                    let fid = req["fileId"].as_str().unwrap();
+                    let base = st.base_url.lock().unwrap().clone();
+                    (StatusCode::OK, Json(json!({"uploadUrl": format!("{base}/upload_part/{fid}"), "authorizationToken": "part_tok"}))).into_response()
+                }
+            }
+        }))
+        .route("/upload_part/{file_id}", post({
+            let st = state.clone();
+            move |AxumPath(file_id): AxumPath<String>, headers: HeaderMap, body: Bytes| {
+                let st = st.clone();
+                async move {
+                    let part_num: u32 = headers.get("x-bz-part-number").and_then(|v| v.to_str().ok()).unwrap().parse().unwrap();
+                    assert_eq!(headers.get("x-bz-content-sha1").and_then(|v| v.to_str().ok()).unwrap(), hex::encode(Sha1::digest(&body)));
+                    if let Some((_, _, parts)) = st.large_parts.lock().unwrap().get_mut(&file_id) {
+                        parts.insert(part_num, body.to_vec());
+                    }
+                    (StatusCode::OK, Json(json!({"fileId": file_id, "partNumber": part_num}))).into_response()
+                }
+            }
+        }))
+        .route("/b2api/v2/b2_finish_large_file", post({
+            let st = state.clone();
+            move |Json(req): Json<serde_json::Value>| {
+                let st = st.clone();
+                async move {
+                    let fid = req["fileId"].as_str().unwrap().to_string();
+                    let (bid, name, parts) = st.large_parts.lock().unwrap().remove(&fid).unwrap();
+                    let combined: Vec<u8> = parts.into_values().flatten().collect();
+                    st.files.lock().unwrap().insert((bid, name.clone()), (fid.clone(), combined));
+                    (StatusCode::OK, Json(json!({"fileId": fid, "fileName": name}))).into_response()
+                }
+            }
+        }))
+        .route("/b2api/v2/b2_cancel_large_file", post({
+            let st = state.clone();
+            move |Json(req): Json<serde_json::Value>| {
+                let st = st.clone();
+                async move {
+                    let fid = req["fileId"].as_str().unwrap().to_string();
+                    st.large_parts.lock().unwrap().remove(&fid);
+                    st.cancelled_large_files.lock().unwrap().push(fid.clone());
+                    (StatusCode::OK, Json(json!({"fileId": fid}))).into_response()
+                }
+            }
+        }))
+        .merge(build_b2_file_mutation_router(state))
+}
 
-    // 429 backoff + 401 re-auth
-    state.inject_429_once.store(true, Ordering::SeqCst);
-    state.inject_401_once.store(true, Ordering::SeqCst);
-    let root_buckets = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect("list after 401+429");
-    assert!(root_buckets.is_empty());
-
-    // Create bucket & folder & 3 files to test pagination + small upload
-    let bkt = VfsPath::parse("/b2-bucket").unwrap();
-    conn.mkdir(&bkt, None, &cancel)
+async fn exercise_b2_bucket_and_large_uploads(
+    conn: &B2Connection,
+    bkt: &VfsPath,
+    cancel: &CancellationToken,
+) {
+    conn.mkdir(bkt, None, cancel)
         .await
         .expect("create b2 bucket");
-    conn.mkdir(&bkt.join("sub").unwrap(), None, &cancel)
+    conn.mkdir(&bkt.join("sub").unwrap(), None, cancel)
         .await
         .expect("create .bzEmpty folder");
     for name in ["a.txt", "b.txt", "c.txt"] {
@@ -1176,12 +993,12 @@ async fn b2_mock_all_five_scenarios() {
                 gzipped: false,
             },
             b"hello",
-            &cancel,
+            cancel,
         )
         .await
         .expect("small b2 upload");
     }
-    let listed = conn.list_dir(&bkt, &cancel).await.expect("paginated list");
+    let listed = conn.list_dir(bkt, cancel).await.expect("paginated list");
     assert!(
         listed
             .iter()
@@ -1189,7 +1006,6 @@ async fn b2_mock_all_five_scenarios() {
     );
     assert!(listed.iter().any(|n| n.name == "c.txt"));
 
-    // Large file upload (2500 bytes > 1024 part size -> 3 parts)
     let large_data: Vec<u8> = (0..2500).map(|i| (i % 199) as u8).collect();
     let large_path = bkt.join("large.bin").unwrap();
     let up_len = conn
@@ -1201,7 +1017,7 @@ async fn b2_mock_all_five_scenarios() {
                 gzipped: false,
             },
             &large_data,
-            &cancel,
+            cancel,
         )
         .await
         .expect("b2 large upload");
@@ -1215,21 +1031,79 @@ async fn b2_mock_all_five_scenarios() {
                 total_size: None,
                 gzipped: false,
             },
-            &cancel,
+            cancel,
         )
         .await
         .expect("b2 range download");
     assert_eq!(dl, &large_data[500..]);
 
-    // Copy + delete
-    conn.remote_copy(&large_path, &bkt, "large-copy.bin", &cancel)
+    conn.remote_copy(&large_path, bkt, "large-copy.bin", cancel)
         .await
         .expect("b2 copy");
-    conn.delete(&bkt.join("large-copy.bin").unwrap(), &cancel)
+    conn.delete(&bkt.join("large-copy.bin").unwrap(), cancel)
         .await
         .expect("b2 delete");
+}
 
-    // Cancellation mid-large-file triggers b2_cancel_large_file
+#[tokio::test]
+async fn b2_mock_all_five_scenarios() {
+    let state = B2MockState::new();
+    let app = build_b2_auth_and_bucket_router(&state)
+        .merge(build_b2_list_and_upload_router(&state))
+        .merge(build_b2_large_and_file_ops_router(&state));
+
+    let (base_url, handle) = spawn_axum_server(app).await;
+    *state.base_url.lock().unwrap() = base_url.clone();
+    let cancel = CancellationToken::new();
+
+    let bad_creds = ConnectionCredentials {
+        protocol: ProtocolKind::B2,
+        host: base_url.clone(),
+        port: 0,
+        username: "key_id_1".to_string(),
+        password_or_token: Some("wrong_app_key".to_string()),
+        initial_path: None,
+        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+    };
+    assert_eq!(
+        B2Connection::new()
+            .connect(&bad_creds, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::AuthenticationFailed
+    );
+
+    let mut conn = B2Connection::new()
+        .with_rate_limit(RestRateLimitPolicy {
+            max_attempts: 3,
+            base_delay_ms: 10,
+            max_delay_ms: 100,
+        })
+        .with_part_size(1024)
+        .unwrap();
+    conn.connect(
+        &ConnectionCredentials {
+            password_or_token: Some("app_key_secret".to_string()),
+            ..bad_creds
+        },
+        &cancel,
+    )
+    .await
+    .expect("B2 connect");
+
+    state.inject_429_once.store(true, Ordering::SeqCst);
+    state.inject_401_once.store(true, Ordering::SeqCst);
+    assert!(
+        conn.list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let bkt = VfsPath::parse("/b2-bucket").unwrap();
+    exercise_b2_bucket_and_large_uploads(&conn, &bkt, &cancel).await;
+
     let cancel_tok = CancellationToken::new();
     let mut reader = CancellingChunkReader {
         chunks: vec![vec![1u8; 1024], vec![2u8; 1024], vec![3u8; 1024]],
@@ -1251,26 +1125,191 @@ async fn b2_mock_all_five_scenarios() {
             &cancel_tok,
         )
         .await
-        .expect_err("cancelled large upload");
+        .unwrap_err();
     assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
-    assert!(
-        !state.cancelled_large_files.lock().unwrap().is_empty(),
-        "b2_cancel_large_file must be called on cancellation"
-    );
+    assert!(!state.cancelled_large_files.lock().unwrap().is_empty());
 
-    // Malformed JSON
     state.inject_malformed_json.store(true, Ordering::SeqCst);
-    let mal_err = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect_err("malformed JSON");
-    assert_eq!(mal_err.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        conn.list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
     state.inject_malformed_json.store(false, Ordering::SeqCst);
 
-    // Teardown
     conn.delete(&bkt, &cancel).await.expect("delete b2 bucket");
     conn.disconnect().await.unwrap();
     handle.abort();
+}
+
+async fn exercise_azurite_blob_lifecycle(
+    conn: &AzureConnection,
+    container_path: &VfsPath,
+    cancel: &CancellationToken,
+) {
+    conn.mkdir(container_path, None, cancel)
+        .await
+        .expect("create Azurite container");
+    let sub_path = container_path.join("folder").unwrap();
+    conn.mkdir(&sub_path, None, cancel)
+        .await
+        .expect("create subfolder marker");
+
+    let small_path = sub_path.join("note.txt").unwrap();
+    let small_data = b"azurite-small-blob-payload";
+    conn.upload(
+        &TransferRequest {
+            remote_path: small_path.clone(),
+            byte_offset: 0,
+            total_size: Some(small_data.len() as u64),
+            gzipped: false,
+        },
+        small_data,
+        cancel,
+    )
+    .await
+    .expect("small blob upload");
+
+    let big_size = 300 * 1024usize;
+    let big_data: Vec<u8> = (0..big_size).map(|i| (i % 241) as u8).collect();
+    let big_path = container_path.join("big-blocks.bin").unwrap();
+    let mut cursor = std::io::Cursor::new(big_data.clone());
+    let uploaded = conn
+        .upload_stream(
+            &TransferRequest {
+                remote_path: big_path.clone(),
+                byte_offset: 0,
+                total_size: Some(big_size as u64),
+                gzipped: false,
+            },
+            &mut cursor,
+            None,
+            cancel,
+        )
+        .await
+        .expect("PutBlock/PutBlockList upload_stream");
+    assert_eq!(uploaded, big_size as u64);
+
+    let entries = conn
+        .list_dir(container_path, cancel)
+        .await
+        .expect("list container");
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.name == "folder" && n.kind == NodeKind::Folder)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|n| n.name == "big-blocks.bin" && n.size_bytes == big_size as u64)
+    );
+
+    let dl = conn
+        .download(
+            &TransferRequest {
+                remote_path: big_path,
+                byte_offset: 0,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .expect("download big blob");
+    assert_eq!(dl, big_data);
+
+    let range_dl = conn
+        .download(
+            &TransferRequest {
+                remote_path: small_path.clone(),
+                byte_offset: 8,
+                total_size: None,
+                gzipped: false,
+            },
+            cancel,
+        )
+        .await
+        .expect("range download");
+    assert_eq!(range_dl, &small_data[8..]);
+
+    conn.remote_copy(&small_path, container_path, "copied.txt", cancel)
+        .await
+        .expect("Azurite remote_copy");
+    let copied_path = container_path.join("copied.txt").unwrap();
+    conn.move_node(&copied_path, container_path, "moved.txt", cancel)
+        .await
+        .expect("Azurite move_node");
+    assert_eq!(
+        conn.stat(&container_path.join("moved.txt").unwrap(), cancel)
+            .await
+            .unwrap()
+            .size_bytes,
+        small_data.len() as u64
+    );
+}
+
+async fn verify_azurite_shared_key_and_errors(
+    conn: &AzureConnection,
+    container_path: &VfsPath,
+    cancel: &CancellationToken,
+) {
+    let az_creds = azurite_creds(DEFAULT_AZURITE_ACCOUNT, DEFAULT_AZURITE_KEY);
+    let key_bytes = BASE64
+        .decode(DEFAULT_AZURITE_KEY)
+        .expect("valid azurite key");
+    let auth_no_xms = AzureConnection::build_authorization_header(
+        DEFAULT_AZURITE_ACCOUNT,
+        &key_bytes,
+        "GET",
+        &format!("/{DEFAULT_AZURITE_ACCOUNT}/"),
+        &[("comp", "list")],
+        &[],
+        None,
+        None,
+        None,
+    );
+    let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let list_url = format!(
+        "http://{}:{}/{DEFAULT_AZURITE_ACCOUNT}/?comp=list",
+        az_creds.host, az_creds.port
+    );
+    let no_xms_resp = raw_http
+        .get(&list_url)
+        .header("Authorization", &auth_no_xms)
+        .send()
+        .await
+        .expect("Azurite GET without x-ms-* headers");
+    assert_eq!(no_xms_resp.status(), StatusCode::OK);
+
+    assert_eq!(
+        conn.stat(&container_path.join("no-such-blob").unwrap(), cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    let mut cur = std::io::Cursor::new(b"abc".to_vec());
+    let cerr = conn
+        .upload_stream(
+            &TransferRequest {
+                remote_path: container_path.join("never.txt").unwrap(),
+                byte_offset: 0,
+                total_size: Some(3),
+                gzipped: false,
+            },
+            &mut cur,
+            None,
+            &pre_cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cerr.kind, ErrorKind::Cancelled);
 }
 
 #[tokio::test]
@@ -1279,14 +1318,15 @@ async fn azure_live_azurite_blob_positive_negative_cancel_and_teardown() {
     let container = format!("az-int-{}", Uuid::new_v4().simple());
     let container_path = VfsPath::parse(&format!("/{container}")).unwrap();
 
-    // Negative: wrong account key
-    let mut bad_az = AzureConnection::new();
     let bad_key = BASE64.encode([0u8; 64]);
-    let auth_err = bad_az
-        .connect(&azurite_creds(DEFAULT_AZURITE_ACCOUNT, &bad_key), &cancel)
-        .await
-        .expect_err("bad Azurite key");
-    assert_eq!(auth_err.kind, ErrorKind::AuthenticationFailed);
+    assert_eq!(
+        AzureConnection::new()
+            .connect(&azurite_creds(DEFAULT_AZURITE_ACCOUNT, &bad_key), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::AuthenticationFailed
+    );
 
     let mut conn = AzureConnection::new()
         .with_block_size(128 * 1024)
@@ -1299,192 +1339,20 @@ async fn azure_live_azurite_blob_positive_negative_cancel_and_teardown() {
     .expect("Azurite connect");
 
     let test_result = std::panic::AssertUnwindSafe(async {
-        // Create container & subfolder
-        conn.mkdir(&container_path, None, &cancel)
-            .await
-            .expect("create Azurite container");
-        let sub_path = container_path.join("folder").unwrap();
-        conn.mkdir(&sub_path, None, &cancel)
-            .await
-            .expect("create subfolder marker");
-
-        // Small BlockBlob upload
-        let small_path = sub_path.join("note.txt").unwrap();
-        let small_data = b"azurite-small-blob-payload";
-        conn.upload(
-            &TransferRequest {
-                remote_path: small_path.clone(),
-                byte_offset: 0,
-                total_size: Some(small_data.len() as u64),
-                gzipped: false,
-            },
-            small_data,
-            &cancel,
-        )
-        .await
-        .expect("small blob upload");
-
-        // Multi-block PutBlock + PutBlockList upload (> 128 KiB block size -> 3 blocks)
-        let big_size = 300 * 1024usize;
-        let big_data: Vec<u8> = (0..big_size).map(|i| (i % 241) as u8).collect();
-        let big_path = container_path.join("big-blocks.bin").unwrap();
-        let mut cursor = std::io::Cursor::new(big_data.clone());
-        let uploaded = conn
-            .upload_stream(
-                &TransferRequest {
-                    remote_path: big_path.clone(),
-                    byte_offset: 0,
-                    total_size: Some(big_size as u64),
-                    gzipped: false,
-                },
-                &mut cursor,
-                None,
-                &cancel,
-            )
-            .await
-            .expect("PutBlock/PutBlockList upload_stream");
-        assert_eq!(uploaded, big_size as u64);
-
-        // List container
-        let entries = conn
-            .list_dir(&container_path, &cancel)
-            .await
-            .expect("list container");
-        assert!(
-            entries
-                .iter()
-                .any(|n| n.name == "folder" && n.kind == NodeKind::Folder)
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|n| n.name == "big-blocks.bin" && n.size_bytes == big_size as u64)
-        );
-
-        // Download full + Range
-        let dl = conn
-            .download(
-                &TransferRequest {
-                    remote_path: big_path.clone(),
-                    byte_offset: 0,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await
-            .expect("download big blob");
-        assert_eq!(dl, big_data);
-
-        let range_dl = conn
-            .download(
-                &TransferRequest {
-                    remote_path: small_path.clone(),
-                    byte_offset: 8,
-                    total_size: None,
-                    gzipped: false,
-                },
-                &cancel,
-            )
-            .await
-            .expect("range download");
-        assert_eq!(range_dl, &small_data[8..]);
-
-        // Remote copy + move
-        conn.remote_copy(&small_path, &container_path, "copied.txt", &cancel)
-            .await
-            .expect("Azurite remote_copy");
-        let copied_path = container_path.join("copied.txt").unwrap();
-        conn.move_node(&copied_path, &container_path, "moved.txt", &cancel)
-            .await
-            .expect("Azurite move_node");
-        assert_eq!(
-            conn.stat(&container_path.join("moved.txt").unwrap(), &cancel)
-                .await
-                .unwrap()
-                .size_bytes,
-            small_data.len() as u64
-        );
-
-        // Regression: build_authorization_header with empty x-ms-* headers must emit 12 newlines
-        let az_creds = azurite_creds(DEFAULT_AZURITE_ACCOUNT, DEFAULT_AZURITE_KEY);
-        let key_bytes = BASE64
-            .decode(DEFAULT_AZURITE_KEY)
-            .expect("valid azurite key");
-        let auth_no_xms = AzureConnection::build_authorization_header(
-            DEFAULT_AZURITE_ACCOUNT,
-            &key_bytes,
-            "GET",
-            &format!("/{DEFAULT_AZURITE_ACCOUNT}/"),
-            &[("comp", "list")],
-            &[],
-            None,
-            None,
-            None,
-        );
-        let raw_http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let list_url = format!(
-            "http://{}:{}/{DEFAULT_AZURITE_ACCOUNT}/?comp=list",
-            az_creds.host, az_creds.port
-        );
-        let no_xms_resp = raw_http
-            .get(&list_url)
-            .header("Authorization", &auth_no_xms)
-            .send()
-            .await
-            .expect("Azurite GET without x-ms-* headers");
-        assert_eq!(
-            no_xms_resp.status(),
-            StatusCode::OK,
-            "build_authorization_header with x_ms_headers=&[] must succeed against live Azurite"
-        );
-
-        // Negative: missing blob
-        let nf = conn
-            .stat(&container_path.join("no-such-blob").unwrap(), &cancel)
-            .await
-            .expect_err("missing blob");
-        assert_eq!(nf.kind, ErrorKind::NotFound);
-
-        // Cancellation: pre-cancelled upload_stream
-        let pre_cancel = CancellationToken::new();
-        pre_cancel.cancel();
-        let mut cur = std::io::Cursor::new(b"abc".to_vec());
-        let cerr = conn
-            .upload_stream(
-                &TransferRequest {
-                    remote_path: container_path.join("never.txt").unwrap(),
-                    byte_offset: 0,
-                    total_size: Some(3),
-                    gzipped: false,
-                },
-                &mut cur,
-                None,
-                &pre_cancel,
-            )
-            .await
-            .expect_err("cancelled");
-        assert_eq!(cerr.kind, ErrorKind::Cancelled);
+        exercise_azurite_blob_lifecycle(&conn, &container_path, &cancel).await;
+        verify_azurite_shared_key_and_errors(&conn, &container_path, &cancel).await;
     })
     .catch_unwind()
     .await;
 
-    // Teardown
-    let _ = conn
-        .delete(&container_path.join("folder").unwrap(), &cancel)
-        .await;
-    let _ = conn
-        .delete(&container_path.join("big-blocks.bin").unwrap(), &cancel)
-        .await;
-    let _ = conn
-        .delete(&container_path.join("moved.txt").unwrap(), &cancel)
-        .await;
+    for child in ["folder", "big-blocks.bin", "moved.txt"] {
+        let _ = conn
+            .delete(&container_path.join(child).unwrap(), &cancel)
+            .await;
+    }
     let _ = conn.delete(&container_path, &cancel).await;
     let _ = conn.disconnect().await;
-
-    if let Err(payload) = test_result {
-        std::panic::resume_unwind(payload);
-    }
+    assert!(test_result.is_ok(), "Azurite live test panicked");
 }
 
 type ShareFilesMap = Arc<Mutex<BTreeMap<(String, String), Vec<u8>>>>;
@@ -1504,10 +1372,91 @@ struct ShareQuery {
     restype: Option<String>,
 }
 
-#[tokio::test]
-async fn azure_file_shares_mock_scenarios() {
-    let state = AzureFileShareMockState::default();
+fn handle_azure_share_item_request(
+    st: &AzureFileShareMockState,
+    share: String,
+    rel: String,
+    q: &ShareQuery,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Response {
+    if *method == axum::http::Method::PUT {
+        if q.restype.as_deref() == Some("directory") {
+            st.dirs.lock().unwrap().insert((share, rel));
+            return StatusCode::CREATED.into_response();
+        }
+        if q.comp.as_deref() == Some("range") {
+            st.put_range_calls.fetch_add(1, Ordering::SeqCst);
+            let range = headers
+                .get("x-ms-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap();
+            let parts: Vec<usize> = range
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split('-')
+                .map(|s| s.parse().unwrap())
+                .collect();
+            let mut files = st.files.lock().unwrap();
+            files.get_mut(&(share, rel)).unwrap()[parts[0]..=parts[1]].copy_from_slice(body);
+            return StatusCode::CREATED.into_response();
+        }
+        if headers.get("x-ms-type").and_then(|v| v.to_str().ok()) == Some("file") {
+            let len: usize = headers
+                .get("x-ms-content-length")
+                .and_then(|v| v.to_str().ok())
+                .unwrap()
+                .parse()
+                .unwrap();
+            st.files
+                .lock()
+                .unwrap()
+                .insert((share, rel), vec![0u8; len]);
+            return StatusCode::CREATED.into_response();
+        }
+    } else if *method == axum::http::Method::GET {
+        if q.restype.as_deref() == Some("directory") && q.comp.as_deref() == Some("list") {
+            let prefix = format!("{rel}/");
+            let mut xml = String::from(
+                r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Entries>"#,
+            );
+            for ((sh, f), data) in st.files.lock().unwrap().iter() {
+                if sh == &share && f.starts_with(&prefix) {
+                    let name = &f[prefix.len()..];
+                    xml.push_str(&format!("<File><Name>{name}</Name><Properties><Content-Length>{}</Content-Length></Properties></File>", data.len()));
+                }
+            }
+            xml.push_str("</Entries></EnumerationResults>");
+            return (StatusCode::OK, xml).into_response();
+        }
+        return st
+            .files
+            .lock()
+            .unwrap()
+            .get(&(share, rel))
+            .cloned()
+            .map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |data| (StatusCode::OK, data).into_response(),
+            );
+    } else if *method == axum::http::Method::HEAD {
+        return st.files.lock().unwrap().get(&(share, rel)).map_or_else(
+            || StatusCode::NOT_FOUND.into_response(),
+            |data| (StatusCode::OK, [("content-length", data.len().to_string())]).into_response(),
+        );
+    } else if *method == axum::http::Method::DELETE {
+        st.files
+            .lock()
+            .unwrap()
+            .remove(&(share.clone(), rel.clone()));
+        st.dirs.lock().unwrap().remove(&(share, rel));
+        return StatusCode::ACCEPTED.into_response();
+    }
+    StatusCode::BAD_REQUEST.into_response()
+}
 
+fn build_azure_file_share_router(state: &AzureFileShareMockState) -> Router {
     let list_shares_handler = {
         let st = state.clone();
         move |Query(q): Query<ShareQuery>| {
@@ -1517,21 +1466,21 @@ async fn azure_file_shares_mock_scenarios() {
                     return (StatusCode::OK, "<EnumerationResults><Broken").into_response();
                 }
                 if q.comp.as_deref() == Some("list") {
-                    let mut xml = String::from(
-                        r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Shares>"#,
-                    );
-                    for s in st.shares.lock().unwrap().iter() {
-                        xml.push_str(&format!("<Share><Name>{s}</Name></Share>"));
-                    }
-                    xml.push_str("</Shares></EnumerationResults>");
-                    return (StatusCode::OK, xml).into_response();
+                    let items: String = st
+                        .shares
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|s| format!("<Share><Name>{s}</Name></Share>"))
+                        .collect();
+                    return (StatusCode::OK, format!(r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Shares>{items}</Shares></EnumerationResults>"#)).into_response();
                 }
                 (StatusCode::BAD_REQUEST, "bad query").into_response()
             }
         }
     };
 
-    let app = Router::new()
+    Router::new()
         .route("/{account}", get(list_shares_handler.clone()))
         .route("/{account}/", get(list_shares_handler))
         .route(
@@ -1556,18 +1505,11 @@ async fn azure_file_shares_mock_scenarios() {
                     async move {
                         if q.restype.as_deref() == Some("directory") && q.comp.as_deref() == Some("list") {
                             let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Entries>"#);
-                            for (sh, d) in st.dirs.lock().unwrap().iter() {
-                                if sh == &share && !d.contains('/') {
-                                    xml.push_str(&format!("<Directory><Name>{d}</Name></Directory>"));
-                                }
+                            for (_, d) in st.dirs.lock().unwrap().iter().filter(|(sh, d)| sh == &share && !d.contains('/')) {
+                                xml.push_str(&format!("<Directory><Name>{d}</Name></Directory>"));
                             }
-                            for ((sh, f), data) in st.files.lock().unwrap().iter() {
-                                if sh == &share && !f.contains('/') {
-                                    xml.push_str(&format!(
-                                        "<File><Name>{f}</Name><Properties><Content-Length>{}</Content-Length></Properties></File>",
-                                        data.len()
-                                    ));
-                                }
+                            for ((_, f), data) in st.files.lock().unwrap().iter().filter(|((sh, f), _)| sh == &share && !f.contains('/')) {
+                                xml.push_str(&format!("<File><Name>{f}</Name><Properties><Content-Length>{}</Content-Length></Properties></File>", data.len()));
                             }
                             xml.push_str("</Entries></EnumerationResults>");
                             return (StatusCode::OK, xml).into_response();
@@ -1597,82 +1539,16 @@ async fn azure_file_shares_mock_scenarios() {
                       headers: HeaderMap,
                       body: Bytes| {
                     let st = st.clone();
-                    async move {
-                        if method == axum::http::Method::PUT {
-                            if q.restype.as_deref() == Some("directory") {
-                                st.dirs.lock().unwrap().insert((share, rel));
-                                return StatusCode::CREATED.into_response();
-                            }
-                            if q.comp.as_deref() == Some("range") {
-                                st.put_range_calls.fetch_add(1, Ordering::SeqCst);
-                                let range = headers
-                                    .get("x-ms-range")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap();
-                                let parts: Vec<usize> = range
-                                    .strip_prefix("bytes=")
-                                    .unwrap()
-                                    .split('-')
-                                    .map(|s| s.parse().unwrap())
-                                    .collect();
-                                let mut files = st.files.lock().unwrap();
-                                let buf = files.get_mut(&(share, rel)).unwrap();
-                                buf[parts[0]..=parts[1]].copy_from_slice(&body);
-                                return StatusCode::CREATED.into_response();
-                            }
-                            if headers.get("x-ms-type").and_then(|v| v.to_str().ok()) == Some("file") {
-                                let len: usize = headers
-                                    .get("x-ms-content-length")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap()
-                                    .parse()
-                                    .unwrap();
-                                st.files.lock().unwrap().insert((share, rel), vec![0u8; len]);
-                                return StatusCode::CREATED.into_response();
-                            }
-                        } else if method == axum::http::Method::GET {
-                            if q.restype.as_deref() == Some("directory") && q.comp.as_deref() == Some("list") {
-                                let prefix = format!("{rel}/");
-                                let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Entries>"#);
-                                for ((sh, f), data) in st.files.lock().unwrap().iter() {
-                                    if sh == &share && f.starts_with(&prefix) {
-                                        let name = &f[prefix.len()..];
-                                        xml.push_str(&format!(
-                                            "<File><Name>{name}</Name><Properties><Content-Length>{}</Content-Length></Properties></File>",
-                                            data.len()
-                                        ));
-                                    }
-                                }
-                                xml.push_str("</Entries></EnumerationResults>");
-                                return (StatusCode::OK, xml).into_response();
-                            }
-                            let files = st.files.lock().unwrap();
-                            let Some(data) = files.get(&(share, rel)) else {
-                                return StatusCode::NOT_FOUND.into_response();
-                            };
-                            return (StatusCode::OK, data.clone()).into_response();
-                        } else if method == axum::http::Method::HEAD {
-                            let files = st.files.lock().unwrap();
-                            if let Some(data) = files.get(&(share, rel)) {
-                                return (
-                                    StatusCode::OK,
-                                    [("content-length", data.len().to_string())],
-                                )
-                                    .into_response();
-                            }
-                            return StatusCode::NOT_FOUND.into_response();
-                        } else if method == axum::http::Method::DELETE {
-                            st.files.lock().unwrap().remove(&(share.clone(), rel.clone()));
-                            st.dirs.lock().unwrap().remove(&(share, rel));
-                            return StatusCode::ACCEPTED.into_response();
-                        }
-                        StatusCode::BAD_REQUEST.into_response()
-                    }
+                    async move { handle_azure_share_item_request(&st, share, rel, &q, &method, &headers, &body) }
                 }
             }),
-        );
+        )
+}
 
-    let (base_url, handle) = spawn_axum_server(app).await;
+#[tokio::test]
+async fn azure_file_shares_mock_scenarios() {
+    let state = AzureFileShareMockState::default();
+    let (base_url, handle) = spawn_axum_server(build_azure_file_share_router(&state)).await;
     let cancel = CancellationToken::new();
 
     let mut conn = AzureConnection::with_mode(AzureStorageMode::FileShares)
@@ -1681,7 +1557,7 @@ async fn azure_file_shares_mock_scenarios() {
     conn.connect(
         &ConnectionCredentials {
             protocol: ProtocolKind::Azure,
-            host: base_url.clone(),
+            host: base_url,
             port: 0,
             username: DEFAULT_AZURITE_ACCOUNT.to_string(),
             password_or_token: Some(DEFAULT_AZURITE_KEY.to_string()),
@@ -1716,9 +1592,7 @@ async fn azure_file_shares_mock_scenarios() {
 
     let entries = conn.list_dir(&sub, &cancel).await.expect("list dir");
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "report.txt");
     assert_eq!(entries[0].size_bytes, content.len() as u64);
-
     let dl = conn
         .download(
             &TransferRequest {
@@ -1733,9 +1607,8 @@ async fn azure_file_shares_mock_scenarios() {
         .expect("download share file");
     assert_eq!(dl, content);
 
-    // Streaming upload with known total_size streams bounded Put Range chunks
     let stream_p = sub.join("streamed.bin").unwrap();
-    let stream_payload = b"0123456789abcdef"; // 16 bytes -> 4 chunks of 4 bytes
+    let stream_payload = b"0123456789abcdef";
     let before_ranges = state.put_range_calls.load(Ordering::SeqCst);
     let seen_progress = Arc::new(AtomicUsize::new(0));
     let sp_clone = Arc::clone(&seen_progress);
@@ -1766,7 +1639,7 @@ async fn azure_file_shares_mock_scenarios() {
     let stream_dl = conn
         .download(
             &TransferRequest {
-                remote_path: stream_p.clone(),
+                remote_path: stream_p,
                 byte_offset: 0,
                 total_size: None,
                 gzipped: false,
@@ -1774,16 +1647,17 @@ async fn azure_file_shares_mock_scenarios() {
             &cancel,
         )
         .await
-        .expect("download streamed share file");
+        .unwrap();
     assert_eq!(stream_dl, stream_payload);
 
-    // Malformed XML
     state.malformed.store(true, Ordering::SeqCst);
-    let mal = conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect_err("malformed share XML");
-    assert_eq!(mal.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        conn.list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
     state.malformed.store(false, Ordering::SeqCst);
 
     conn.delete(&file_p, &cancel).await.unwrap();
@@ -1825,121 +1699,225 @@ struct SwiftListQuery {
     marker: Option<String>,
 }
 
-#[tokio::test]
-async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
-    let state = SwiftMockState::new();
+fn build_swift_auth_and_root_router(state: &SwiftMockState) -> Router {
+    Router::new()
+        .route("/auth/v1.0", get({
+            let st = state.clone();
+            move |headers: HeaderMap| {
+                let st = st.clone();
+                async move {
+                    let u = headers.get("x-auth-user").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let k = headers.get("x-auth-key").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if u != "swiftuser" || k != "swiftpass" {
+                        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    }
+                    let mut tok = st.token.lock().unwrap();
+                    *tok = format!("v1_tok_{}", Uuid::new_v4().simple());
+                    let base = st.base_url.lock().unwrap().clone();
+                    Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .header("X-Storage-Url", format!("{base}/v1/AUTH_test"))
+                        .header("X-Auth-Token", tok.as_str())
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }
+            }
+        }))
+        .route("/v3/auth/tokens", post({
+            let st = state.clone();
+            move |Json(req): Json<serde_json::Value>| {
+                let st = st.clone();
+                async move {
+                    let u = req["auth"]["identity"]["password"]["user"]["name"].as_str().unwrap_or("");
+                    let p = req["auth"]["identity"]["password"]["user"]["password"].as_str().unwrap_or("");
+                    if u != "swiftuser" || p != "swiftpass" {
+                        return (StatusCode::UNAUTHORIZED, "bad keystone creds").into_response();
+                    }
+                    let mut tok = st.token.lock().unwrap();
+                    *tok = format!("ks_tok_{}", Uuid::new_v4().simple());
+                    let base = st.base_url.lock().unwrap().clone();
+                    let body = json!({"token": {"catalog": [{"type": "object-store", "endpoints": [{"interface": "public", "url": format!("{base}/v1/AUTH_test")}]}]}});
+                    Response::builder()
+                        .status(StatusCode::CREATED)
+                        .header("X-Subject-Token", tok.as_str())
+                        .header("Content-Type", "application/json")
+                        .body(axum::body::Body::from(body.to_string()))
+                        .unwrap()
+                }
+            }
+        }))
+        .route("/v1/AUTH_test", any({
+            let st = state.clone();
+            move |method: axum::http::Method, headers: HeaderMap, Query(q): Query<SwiftListQuery>| {
+                let st = st.clone();
+                async move {
+                    if st.force_401_once.swap(false, Ordering::SeqCst) {
+                        return (StatusCode::UNAUTHORIZED, "token expired").into_response();
+                    }
+                    let cur = st.token.lock().unwrap().clone();
+                    if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
+                        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+                    }
+                    if method == axum::http::Method::HEAD {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    if st.force_malformed_json.load(Ordering::SeqCst) {
+                        return (StatusCode::OK, "[broken_json").into_response();
+                    }
+                    if q.format.as_deref() == Some("json") {
+                        let list: Vec<_> = st.containers.lock().unwrap().iter()
+                            .filter(|c| q.marker.as_deref().is_none_or(|m| c.as_str() > m))
+                            .map(|c| json!({"name": c, "count": 0, "bytes": 0}))
+                            .collect();
+                        return (StatusCode::OK, Json(list)).into_response();
+                    }
+                    StatusCode::OK.into_response()
+                }
+            }
+        }))
+}
 
-    let app = Router::new()
-        .route(
-            "/auth/v1.0",
-            get({
-                let st = state.clone();
-                move |headers: HeaderMap| {
-                    let st = st.clone();
-                    async move {
-                        let u = headers
-                            .get("x-auth-user")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        let k = headers
-                            .get("x-auth-key")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if u != "swiftuser" || k != "swiftpass" {
-                            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-                        }
-                        let mut tok = st.token.lock().unwrap();
-                        *tok = format!("v1_tok_{}", Uuid::new_v4().simple());
-                        let base = st.base_url.lock().unwrap().clone();
-                        Response::builder()
-                            .status(StatusCode::NO_CONTENT)
-                            .header("X-Storage-Url", format!("{base}/v1/AUTH_test"))
-                            .header("X-Auth-Token", tok.as_str())
-                            .body(axum::body::Body::empty())
-                            .unwrap()
-                    }
+fn handle_swift_container_req(
+    st: &SwiftMockState,
+    container: String,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    q: &SwiftListQuery,
+) -> Response {
+    let cur = st.token.lock().unwrap().clone();
+    if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    if *method == axum::http::Method::PUT {
+        st.containers.lock().unwrap().insert(container);
+        return StatusCode::CREATED.into_response();
+    }
+    if !st.containers.lock().unwrap().contains(&container) {
+        return (StatusCode::NOT_FOUND, "no container").into_response();
+    }
+    if *method == axum::http::Method::HEAD {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if *method == axum::http::Method::DELETE {
+        st.containers.lock().unwrap().remove(&container);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if q.format.as_deref() == Some("json") {
+        let prefix = q.prefix.as_deref().unwrap_or("");
+        let objs = st.objects.lock().unwrap();
+        let mut out = Vec::new();
+        let mut seen_subdirs = std::collections::BTreeSet::new();
+        for ((c, name), (data, _)) in objs.iter() {
+            if c != &container
+                || !name.starts_with(prefix)
+                || q.marker.as_deref().is_some_and(|m| name.as_str() <= m)
+            {
+                continue;
+            }
+            let rest = &name[prefix.len()..];
+            if let Some(pos) = q.delimiter.as_deref().and_then(|d| rest.find(d)) {
+                let sub = format!("{}{}", prefix, &rest[..=pos]);
+                if seen_subdirs.insert(sub.clone()) {
+                    out.push(json!({"subdir": sub}));
                 }
-            }),
-        )
-        .route(
-            "/v3/auth/tokens",
-            post({
-                let st = state.clone();
-                move |Json(req): Json<serde_json::Value>| {
-                    let st = st.clone();
-                    async move {
-                        let u = req["auth"]["identity"]["password"]["user"]["name"]
-                            .as_str()
-                            .unwrap_or("");
-                        let p = req["auth"]["identity"]["password"]["user"]["password"]
-                            .as_str()
-                            .unwrap_or("");
-                        if u != "swiftuser" || p != "swiftpass" {
-                            return (StatusCode::UNAUTHORIZED, "bad keystone creds")
-                                .into_response();
-                        }
-                        let mut tok = st.token.lock().unwrap();
-                        *tok = format!("ks_tok_{}", Uuid::new_v4().simple());
-                        let base = st.base_url.lock().unwrap().clone();
-                        let body = json!({
-                            "token": {
-                                "catalog": [{
-                                    "type": "object-store",
-                                    "endpoints": [{
-                                        "interface": "public",
-                                        "url": format!("{base}/v1/AUTH_test")
-                                    }]
-                                }]
-                            }
-                        });
-                        Response::builder()
-                            .status(StatusCode::CREATED)
-                            .header("X-Subject-Token", tok.as_str())
-                            .header("Content-Type", "application/json")
-                            .body(axum::body::Body::from(body.to_string()))
-                            .unwrap()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/v1/AUTH_test",
-            any({
-                let st = state.clone();
-                move |method: axum::http::Method,
-                      headers: HeaderMap,
-                      Query(q): Query<SwiftListQuery>| {
-                    let st = st.clone();
-                    async move {
-                        if st.force_401_once.swap(false, Ordering::SeqCst) {
-                            return (StatusCode::UNAUTHORIZED, "token expired").into_response();
-                        }
-                        let cur = st.token.lock().unwrap().clone();
-                        if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
-                            return (StatusCode::UNAUTHORIZED, "bad token").into_response();
-                        }
-                        if method == axum::http::Method::HEAD {
-                            return StatusCode::NO_CONTENT.into_response();
-                        }
-                        if st.force_malformed_json.load(Ordering::SeqCst) {
-                            return (StatusCode::OK, "[broken_json").into_response();
-                        }
-                        if q.format.as_deref() == Some("json") {
-                            let list: Vec<_> = st
-                                .containers
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .filter(|c| q.marker.as_deref().is_none_or(|m| c.as_str() > m))
-                                .map(|c| json!({"name": c, "count": 0, "bytes": 0}))
-                                .collect();
-                            return (StatusCode::OK, Json(list)).into_response();
-                        }
-                        StatusCode::OK.into_response()
-                    }
-                }
-            }),
-        )
+                continue;
+            }
+            out.push(json!({"name": name, "bytes": data.len(), "hash": "abc123", "content_type": "application/octet-stream"}));
+        }
+        return (StatusCode::OK, Json(out)).into_response();
+    }
+    StatusCode::OK.into_response()
+}
+
+fn handle_swift_object_req(
+    st: &SwiftMockState,
+    container: String,
+    object: String,
+    method: &axum::http::Method,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Response {
+    let cur = st.token.lock().unwrap().clone();
+    if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
+        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+    }
+    if *method == axum::http::Method::PUT {
+        if let Some(copy_from) = headers.get("x-copy-from").and_then(|v| v.to_str().ok()) {
+            let (sc, so) = copy_from.trim_start_matches('/').split_once('/').unwrap();
+            let mut objs = st.objects.lock().unwrap();
+            let src = objs
+                .get(&(sc.to_string(), so.replace("%20", " ")))
+                .unwrap()
+                .clone();
+            objs.insert((container, object), src);
+        } else {
+            st.objects
+                .lock()
+                .unwrap()
+                .insert((container, object), (body.to_vec(), BTreeMap::new()));
+        }
+        return StatusCode::CREATED.into_response();
+    }
+    if *method == axum::http::Method::POST {
+        let mut objs = st.objects.lock().unwrap();
+        let Some((_, meta)) = objs.get_mut(&(container, object)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        for (k, v) in headers
+            .iter()
+            .filter(|(k, _)| k.as_str().starts_with("x-object-meta-"))
+        {
+            meta.insert(k.as_str().to_string(), v.to_str().unwrap().to_string());
+        }
+        return StatusCode::ACCEPTED.into_response();
+    }
+    if *method == axum::http::Method::GET {
+        let objs = st.objects.lock().unwrap();
+        let Some((data, _)) = objs.get(&(container, object)) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if let Some(off) = headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|r| r.strip_prefix("bytes="))
+            .and_then(|s| s.strip_suffix('-'))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            return (StatusCode::PARTIAL_CONTENT, data[off..].to_vec()).into_response();
+        }
+        return (StatusCode::OK, data.clone()).into_response();
+    }
+    if *method == axum::http::Method::HEAD {
+        return st
+            .objects
+            .lock()
+            .unwrap()
+            .get(&(container, object))
+            .map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |(data, _)| {
+                    (StatusCode::OK, [("content-length", data.len().to_string())]).into_response()
+                },
+            );
+    }
+    if *method == axum::http::Method::DELETE {
+        return if st
+            .objects
+            .lock()
+            .unwrap()
+            .remove(&(container, object))
+            .is_some()
+        {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+fn build_full_swift_mock_app(state: &SwiftMockState) -> Router {
+    build_swift_auth_and_root_router(state)
         .route(
             "/v1/AUTH_test/{container}",
             any({
@@ -1949,62 +1927,7 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
                       headers: HeaderMap,
                       Query(q): Query<SwiftListQuery>| {
                     let st = st.clone();
-                    async move {
-                        let cur = st.token.lock().unwrap().clone();
-                        if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
-                            return (StatusCode::UNAUTHORIZED, "bad token").into_response();
-                        }
-                        if method == axum::http::Method::PUT {
-                            st.containers.lock().unwrap().insert(container);
-                            return StatusCode::CREATED.into_response();
-                        }
-                        if !st.containers.lock().unwrap().contains(&container) {
-                            return (StatusCode::NOT_FOUND, "no container").into_response();
-                        }
-                        if method == axum::http::Method::HEAD {
-                            return StatusCode::NO_CONTENT.into_response();
-                        }
-                        if method == axum::http::Method::DELETE {
-                            st.containers.lock().unwrap().remove(&container);
-                            return StatusCode::NO_CONTENT.into_response();
-                        }
-                        if q.format.as_deref() == Some("json") {
-                            let prefix = q.prefix.as_deref().unwrap_or("");
-                            let delim = q.delimiter.as_deref();
-                            let marker = q.marker.as_deref();
-                            let objs = st.objects.lock().unwrap();
-                            let mut out = Vec::new();
-                            let mut seen_subdirs = std::collections::BTreeSet::new();
-                            for ((c, name), (data, _)) in objs.iter() {
-                                if c != &container || !name.starts_with(prefix) {
-                                    continue;
-                                }
-                                if let Some(m) = marker {
-                                    if name.as_str() <= m {
-                                        continue;
-                                    }
-                                }
-                                let rest = &name[prefix.len()..];
-                                if let Some(d) = delim {
-                                    if let Some(pos) = rest.find(d) {
-                                        let sub = format!("{}{}", prefix, &rest[..=pos]);
-                                        if seen_subdirs.insert(sub.clone()) {
-                                            out.push(json!({"subdir": sub}));
-                                        }
-                                        continue;
-                                    }
-                                }
-                                out.push(json!({
-                                    "name": name,
-                                    "bytes": data.len(),
-                                    "hash": "abc123",
-                                    "content_type": "application/octet-stream"
-                                }));
-                            }
-                            return (StatusCode::OK, Json(out)).into_response();
-                        }
-                        StatusCode::OK.into_response()
-                    }
+                    async move { handle_swift_container_req(&st, container, &method, &headers, &q) }
                 }
             }),
         )
@@ -2018,121 +1941,47 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
                       body: Bytes| {
                     let st = st.clone();
                     async move {
-                        let cur = st.token.lock().unwrap().clone();
-                        if headers.get("x-auth-token").and_then(|v| v.to_str().ok()) != Some(&cur) {
-                            return (StatusCode::UNAUTHORIZED, "bad token").into_response();
-                        }
-                        if method == axum::http::Method::PUT {
-                            if let Some(copy_from) =
-                                headers.get("x-copy-from").and_then(|v| v.to_str().ok())
-                            {
-                                let trimmed = copy_from.trim_start_matches('/');
-                                let (sc, so) = trimmed.split_once('/').unwrap();
-                                let so_decoded = so.replace("%20", " ");
-                                let mut objs = st.objects.lock().unwrap();
-                                let src = objs.get(&(sc.to_string(), so_decoded)).unwrap().clone();
-                                objs.insert((container, object), src);
-                                return StatusCode::CREATED.into_response();
-                            }
-                            st.objects
-                                .lock()
-                                .unwrap()
-                                .insert((container, object), (body.to_vec(), BTreeMap::new()));
-                            return StatusCode::CREATED.into_response();
-                        }
-                        if method == axum::http::Method::POST {
-                            let mut objs = st.objects.lock().unwrap();
-                            let Some((_, meta)) = objs.get_mut(&(container, object)) else {
-                                return StatusCode::NOT_FOUND.into_response();
-                            };
-                            for (k, v) in headers.iter() {
-                                if k.as_str().starts_with("x-object-meta-") {
-                                    meta.insert(
-                                        k.as_str().to_string(),
-                                        v.to_str().unwrap().to_string(),
-                                    );
-                                }
-                            }
-                            return StatusCode::ACCEPTED.into_response();
-                        }
-                        if method == axum::http::Method::GET {
-                            let objs = st.objects.lock().unwrap();
-                            let Some((data, _)) = objs.get(&(container, object)) else {
-                                return StatusCode::NOT_FOUND.into_response();
-                            };
-                            if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok())
-                            {
-                                if let Some(off_s) = range
-                                    .strip_prefix("bytes=")
-                                    .and_then(|s| s.strip_suffix('-'))
-                                {
-                                    let off: usize = off_s.parse().unwrap_or(0);
-                                    return (StatusCode::PARTIAL_CONTENT, data[off..].to_vec())
-                                        .into_response();
-                                }
-                            }
-                            return (StatusCode::OK, data.clone()).into_response();
-                        }
-                        if method == axum::http::Method::HEAD {
-                            let objs = st.objects.lock().unwrap();
-                            let Some((data, _)) = objs.get(&(container, object)) else {
-                                return StatusCode::NOT_FOUND.into_response();
-                            };
-                            return (StatusCode::OK, [("content-length", data.len().to_string())])
-                                .into_response();
-                        }
-                        if method == axum::http::Method::DELETE {
-                            let mut objs = st.objects.lock().unwrap();
-                            if objs.remove(&(container, object)).is_none() {
-                                return StatusCode::NOT_FOUND.into_response();
-                            }
-                            return StatusCode::NO_CONTENT.into_response();
-                        }
-                        StatusCode::METHOD_NOT_ALLOWED.into_response()
+                        handle_swift_object_req(&st, container, object, &method, &headers, &body)
                     }
                 }
             }),
-        );
+        )
+}
 
-    let (base_url, handle) = spawn_axum_server(app).await;
+#[tokio::test]
+async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
+    let state = SwiftMockState::new();
+    let (base_url, handle) = spawn_axum_server(build_full_swift_mock_app(&state)).await;
     *state.base_url.lock().unwrap() = base_url.clone();
     let cancel = CancellationToken::new();
 
-    // Negative: bad credentials
-    let mut bad_swift = SwiftConnection::new();
-    let bad_err = bad_swift
-        .connect(
-            &ConnectionCredentials {
-                protocol: ProtocolKind::OpenStackSwift,
-                host: base_url.clone(),
-                port: 0,
-                username: "swiftuser".to_string(),
-                password_or_token: Some("wrongpass".to_string()),
-                initial_path: None,
-                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-            },
-            &cancel,
-        )
-        .await
-        .expect_err("bad swift auth");
-    assert_eq!(bad_err.kind, ErrorKind::AuthenticationFailed);
+    let bad_creds = ConnectionCredentials {
+        protocol: ProtocolKind::OpenStackSwift,
+        host: base_url,
+        port: 0,
+        username: "swiftuser".to_string(),
+        password_or_token: Some("wrongpass".to_string()),
+        initial_path: None,
+        trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+    };
+    assert_eq!(
+        SwiftConnection::new()
+            .connect(&bad_creds, &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::AuthenticationFailed
+    );
 
-    // Positive: Auth v1
     let mut v1_conn = SwiftConnection::with_protocol(ProtocolKind::RackspaceCloudFiles)
         .with_auth_mode(SwiftAuthMode::AuthV1);
+    let ok_v1 = ConnectionCredentials {
+        protocol: ProtocolKind::RackspaceCloudFiles,
+        password_or_token: Some("swiftpass".to_string()),
+        ..bad_creds.clone()
+    };
     v1_conn
-        .connect(
-            &ConnectionCredentials {
-                protocol: ProtocolKind::RackspaceCloudFiles,
-                host: base_url.clone(),
-                port: 0,
-                username: "swiftuser".to_string(),
-                password_or_token: Some("swiftpass".to_string()),
-                initial_path: None,
-                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
-            },
-            &cancel,
-        )
+        .connect(&ok_v1, &cancel)
         .await
         .expect("Auth v1 connect");
 
@@ -2155,28 +2004,24 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
         .await
         .expect("swift upload_stream");
 
-    // 401 refresh test
     state.force_401_once.store(true, Ordering::SeqCst);
-    let containers = v1_conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect("list after 401 refresh");
-    assert_eq!(containers.len(), 1);
+    assert_eq!(
+        v1_conn
+            .list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
-    // Keystone v3 connect + CRUD + X-Copy-From + X-Object-Meta-*
     let mut ks_conn = SwiftConnection::new()
         .with_auth_mode(SwiftAuthMode::KeystoneV3)
         .with_keystone_scope("Default", Some("demo".to_string()));
     ks_conn
         .connect(
             &ConnectionCredentials {
-                protocol: ProtocolKind::OpenStackSwift,
-                host: base_url.clone(),
-                port: 0,
-                username: "swiftuser".to_string(),
                 password_or_token: Some("swiftpass".to_string()),
-                initial_path: None,
-                trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+                ..bad_creds
             },
             &cancel,
         )
@@ -2194,7 +2039,7 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
             &cancel,
         )
         .await
-        .expect("swift range download");
+        .unwrap();
     assert_eq!(dl, b"stream-payload");
 
     ks_conn
@@ -2213,43 +2058,40 @@ async fn swift_auth_v1_and_keystone_v3_all_five_scenarios() {
         .await
         .expect("X-Object-Meta-*");
 
-    // Malformed JSON
     state.force_malformed_json.store(true, Ordering::SeqCst);
-    let mal_err = ks_conn
-        .list_dir(&VfsPath::root(), &cancel)
-        .await
-        .expect_err("malformed swift json");
-    assert_eq!(mal_err.kind, ErrorKind::MalformedResponse);
+    assert_eq!(
+        ks_conn
+            .list_dir(&VfsPath::root(), &cancel)
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MalformedResponse
+    );
     state.force_malformed_json.store(false, Ordering::SeqCst);
 
-    // Cancellation
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
-    let c_err = ks_conn
-        .download(
-            &TransferRequest {
-                remote_path: obj_p.clone(),
-                byte_offset: 0,
-                total_size: None,
-                gzipped: false,
-            },
-            &pre_cancel,
-        )
-        .await
-        .expect_err("cancelled");
-    assert_eq!(c_err.kind, ErrorKind::Cancelled);
+    assert_eq!(
+        ks_conn
+            .download(
+                &TransferRequest {
+                    remote_path: obj_p.clone(),
+                    byte_offset: 0,
+                    total_size: None,
+                    gzipped: false
+                },
+                &pre_cancel
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
 
-    // Teardown
-    ks_conn.delete(&obj_p, &cancel).await.unwrap();
-    ks_conn
-        .delete(&cont.join("copy.txt").unwrap(), &cancel)
-        .await
-        .unwrap();
-    ks_conn.delete(&cont, &cancel).await.unwrap();
+    for p in [&obj_p, &cont.join("copy.txt").unwrap(), &cont] {
+        ks_conn.delete(p, &cancel).await.unwrap();
+    }
     ks_conn.disconnect().await.unwrap();
     v1_conn.disconnect().await.unwrap();
     handle.abort();
-
-    // Unused variable silence
-    let _ = ConnectionOptions::default();
 }

@@ -606,7 +606,7 @@ pub fn render_view_options_popover(
                                             .active_tab_mut()
                                             .pane_mut(which);
                                         p.view_options.icon_size =
-                                            p.view_options.icon_size.saturating_sub(8).max(28);
+                                            step_icon_size(p.view_options.icon_size, -8);
                                         cx.notify();
                                     });
                                 }
@@ -629,7 +629,7 @@ pub fn render_view_options_popover(
                                             .active_tab_mut()
                                             .pane_mut(which);
                                         p.view_options.icon_size =
-                                            (p.view_options.icon_size + 8).min(96);
+                                            step_icon_size(p.view_options.icon_size, 8);
                                         cx.notify();
                                     });
                                 }
@@ -670,7 +670,7 @@ pub fn render_view_options_popover(
                                             .active_tab_mut()
                                             .pane_mut(which);
                                         p.view_options.text_size =
-                                            p.view_options.text_size.saturating_sub(1).max(10);
+                                            step_text_size(p.view_options.text_size, -1);
                                         cx.notify();
                                     });
                                 }
@@ -693,7 +693,7 @@ pub fn render_view_options_popover(
                                             .active_tab_mut()
                                             .pane_mut(which);
                                         p.view_options.text_size =
-                                            (p.view_options.text_size + 1).min(18);
+                                            step_text_size(p.view_options.text_size, 1);
                                         cx.notify();
                                     });
                                 }
@@ -838,10 +838,7 @@ pub fn render_view_options_popover(
             .into_any_element(),
         SelectedPane::Left => {
             let vp_w = f32::from(window.viewport_size().width);
-            let places_w = if places_collapsed { 0.0 } else { 215.0 };
-            let insp_w = if inspector_open { 300.0 } else { 0.0 };
-            let panes_w = (vp_w - places_w - insp_w).max(400.0);
-            let left_x = (places_w + panes_w * 0.5 - 306.0).max(places_w + 12.0);
+            let left_x = compute_left_view_options_x(vp_w, places_collapsed, inspector_open);
             div()
                 .absolute()
                 .top(px(110.))
@@ -850,6 +847,36 @@ pub fn render_view_options_popover(
                 .into_any_element()
         }
     }
+}
+
+pub(crate) fn step_icon_size(current: u16, delta: i16) -> u16 {
+    (current as i32 + delta as i32).clamp(28, 96) as u16
+}
+
+pub(crate) fn step_text_size(current: u16, delta: i16) -> u16 {
+    (current as i32 + delta as i32).clamp(10, 18) as u16
+}
+
+pub(crate) fn compute_left_view_options_x(
+    viewport_width: f32,
+    places_collapsed: bool,
+    inspector_open: bool,
+) -> f32 {
+    let places_w = if places_collapsed { 0.0 } else { 215.0 };
+    let insp_w = if inspector_open { 300.0 } else { 0.0 };
+    let panes_w = (viewport_width - places_w - insp_w).max(400.0);
+    (places_w + panes_w * 0.5 - 306.0).max(places_w + 12.0)
+}
+
+pub(crate) fn parse_new_item_permissions(octal_raw: &str) -> Option<FilePermissions> {
+    let parsed = u32::from_str_radix(octal_raw.trim(), 8).ok()?;
+    if parsed > 0o7777 {
+        return None;
+    }
+    Some(FilePermissions {
+        mode: Some(parsed),
+        ..FilePermissions::default()
+    })
 }
 
 impl RootWindowView {
@@ -966,12 +993,7 @@ impl RootWindowView {
         let kind = self.state.new_item.kind;
         let name = self.state.new_item.name.trim().to_string();
         let sym_target = self.state.new_item.symlink_target.trim().to_string();
-        let perms = u32::from_str_radix(self.state.new_item.permissions_octal.trim(), 8)
-            .ok()
-            .map(|m| FilePermissions {
-                mode: Some(m),
-                ..FilePermissions::default()
-            });
+        let perms = parse_new_item_permissions(&self.state.new_item.permissions_octal);
 
         let tab = self.state.active_window().dual_pane.active_tab();
         let tab_id = tab.id;
@@ -1040,5 +1062,33 @@ impl RootWindowView {
                 }
             },
         );
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_options_steppers_popover_offset_and_new_item_permissions() {
+        assert_eq!(step_icon_size(28, -8), 28);
+        assert_eq!(step_icon_size(48, 8), 56);
+        assert_eq!(step_icon_size(92, 8), 96);
+
+        assert_eq!(step_text_size(10, -1), 10);
+        assert_eq!(step_text_size(13, 1), 14);
+        assert_eq!(step_text_size(18, 5), 18);
+
+        assert_eq!(compute_left_view_options_x(600.0, false, false), 227.0);
+        assert_eq!(compute_left_view_options_x(1400.0, true, false), 394.0);
+        assert_eq!(compute_left_view_options_x(1400.0, false, true), 351.5);
+
+        assert_eq!(
+            parse_new_item_permissions(" 0755 ").and_then(|p| p.mode),
+            Some(0o755)
+        );
+        assert_eq!(parse_new_item_permissions("999"), None);
+        assert_eq!(parse_new_item_permissions("10000"), None);
+        assert_eq!(parse_new_item_permissions(""), None);
     }
 }

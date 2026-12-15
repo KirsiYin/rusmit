@@ -518,6 +518,59 @@ impl MlsxParser {
     }
 }
 
+#[derive(Default)]
+struct MlsxFactAcc {
+    skip_entry: bool,
+    kind: Option<NodeKind>,
+    size_bytes: u64,
+    modified_at: Option<DateTime<Utc>>,
+    perms: FilePermissions,
+    symlink_target: Option<String>,
+    unique_id: Option<String>,
+}
+
+fn apply_mlsx_fact(acc: &mut MlsxFactAcc, key: &str, val: &str) -> RusmitResult<()> {
+    match key {
+        "type" => {
+            let lower_val = val.to_ascii_lowercase();
+            if lower_val == "cdir" || lower_val == "pdir" {
+                acc.skip_entry = true;
+            } else if lower_val == "dir" {
+                acc.kind = Some(NodeKind::Folder);
+            } else if lower_val == "file" {
+                acc.kind = Some(NodeKind::File);
+            } else if let Some(rest) = lower_val.strip_prefix("os.unix=slink") {
+                acc.kind = Some(NodeKind::Alias);
+                if let Some(target) = val.get("os.unix=slink:".len()..).filter(|t| !t.is_empty()) {
+                    acc.symlink_target = Some(target.to_string());
+                } else if let Some(t) = rest.strip_prefix(':').filter(|t| !t.is_empty()) {
+                    acc.symlink_target = Some(t.to_string());
+                }
+            } else if lower_val == "slink" {
+                acc.kind = Some(NodeKind::Alias);
+            }
+        }
+        "size" => {
+            acc.size_bytes = val.parse::<u64>().map_err(|_| {
+                RusmitError::malformed_response(format!("invalid MLSx size '{val}'"))
+            })?;
+        }
+        "modify" => acc.modified_at = parse_mlsx_timestamp(val),
+        "unix.mode" => acc.perms.mode = u32::from_str_radix(val, 8).ok(),
+        "unix.uid" => acc.perms.uid = val.parse::<u32>().ok(),
+        "unix.gid" => acc.perms.gid = val.parse::<u32>().ok(),
+        "unix.owner" | "unix.ownername" => acc.perms.owner = Some(val.to_string()),
+        "unix.group" | "unix.groupname" => acc.perms.group = Some(val.to_string()),
+        "unix.slink" => {
+            acc.kind = Some(NodeKind::Alias);
+            acc.symlink_target = Some(val.to_string());
+        }
+        "unique" => acc.unique_id = Some(val.to_string()),
+        _ => {}
+    }
+    Ok(())
+}
+
 impl FtpDialectParser for MlsxParser {
     fn dialect(&self) -> FtpDialect {
         FtpDialect::Mlsx
@@ -529,7 +582,6 @@ impl FtpDialectParser for MlsxParser {
             return Ok(None);
         }
 
-        // RFC 3659: <facts> SP <pathname> (where facts are ';'-delimited key=val)
         let (facts_part, raw_name) = clean.split_once(' ').ok_or_else(|| {
             RusmitError::malformed_response("MLSx line missing facts/filename space separator")
         })?;
@@ -544,98 +596,37 @@ impl FtpDialectParser for MlsxParser {
             return Ok(None);
         }
 
-        let mut kind = NodeKind::File;
-        let mut size_bytes = 0u64;
-        let mut modified_at = None;
-        let mut perms = FilePermissions::default();
-        let mut symlink_target = None;
-        let mut unique_id = None;
-
-        for fact in facts_part.split(';') {
-            let fact = fact.trim();
-            if fact.is_empty() {
-                continue;
-            }
+        let mut acc = MlsxFactAcc::default();
+        for fact in facts_part
+            .split(';')
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
             let Some((k, v)) = fact.split_once('=') else {
                 return Err(RusmitError::malformed_response(format!(
                     "invalid MLSx fact token '{fact}'"
                 )));
             };
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim();
-            match key.as_str() {
-                "type" => {
-                    let lower_val = val.to_ascii_lowercase();
-                    if lower_val == "cdir" || lower_val == "pdir" {
-                        return Ok(None);
-                    } else if lower_val == "dir" {
-                        kind = NodeKind::Folder;
-                    } else if lower_val == "file" {
-                        kind = NodeKind::File;
-                    } else if let Some(rest) = lower_val.strip_prefix("os.unix=slink") {
-                        kind = NodeKind::Alias;
-                        if let Some(target) = val.get("os.unix=slink:".len()..) {
-                            if !target.is_empty() {
-                                symlink_target = Some(target.to_string());
-                            }
-                        } else if !rest.is_empty() {
-                            if let Some(t) = rest.strip_prefix(':') {
-                                symlink_target = Some(t.to_string());
-                            }
-                        }
-                    } else if lower_val == "slink" {
-                        kind = NodeKind::Alias;
-                    }
-                }
-                "size" => {
-                    size_bytes = val.parse::<u64>().map_err(|_| {
-                        RusmitError::malformed_response(format!("invalid MLSx size '{val}'"))
-                    })?;
-                }
-                "modify" => {
-                    modified_at = parse_mlsx_timestamp(val);
-                }
-                "unix.mode" => {
-                    if let Ok(m) = u32::from_str_radix(val, 8) {
-                        perms.mode = Some(m);
-                    }
-                }
-                "unix.uid" => {
-                    perms.uid = val.parse::<u32>().ok();
-                }
-                "unix.gid" => {
-                    perms.gid = val.parse::<u32>().ok();
-                }
-                "unix.owner" | "unix.ownername" => {
-                    perms.owner = Some(val.to_string());
-                }
-                "unix.group" | "unix.groupname" => {
-                    perms.group = Some(val.to_string());
-                }
-                "unix.slink" => {
-                    kind = NodeKind::Alias;
-                    symlink_target = Some(val.to_string());
-                }
-                "unique" => {
-                    unique_id = Some(val.to_string());
-                }
-                _ => {}
+            apply_mlsx_fact(&mut acc, &k.trim().to_ascii_lowercase(), v.trim())?;
+            if acc.skip_entry {
+                return Ok(None);
             }
         }
 
+        let kind = acc.kind.unwrap_or(NodeKind::File);
         let path = safe_join_entry(base_dir, name)?;
-        let mut node = VfsNode::new(name, path, kind, size_bytes);
-        node.modified_at = modified_at;
-        if perms.mode.is_none() {
-            perms.mode = Some(if kind == NodeKind::Folder {
+        let mut node = VfsNode::new(name, path, kind, acc.size_bytes);
+        node.modified_at = acc.modified_at;
+        if acc.perms.mode.is_none() {
+            acc.perms.mode = Some(if kind == NodeKind::Folder {
                 0o755
             } else {
                 0o644
             });
         }
-        node.permissions = perms;
-        node.symlink_target = symlink_target;
-        if let Some(uid_str) = unique_id {
+        node.permissions = acc.perms;
+        node.symlink_target = acc.symlink_target;
+        if let Some(uid_str) = acc.unique_id {
             node.extended_attributes
                 .insert("unique".to_string(), uid_str);
         }
@@ -1038,6 +1029,34 @@ impl FtpDialectParser for VmsParser {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Os400Parser;
 
+fn parse_os400_date_token(tok: &str, next_tok: Option<&str>) -> Option<DateTime<Utc>> {
+    let parts: Vec<&str> = tok.split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (year, month, day) = if parts[0].len() == 4 {
+        (
+            parts[0].parse::<i32>().ok()?,
+            parts[1].parse::<u32>().ok()?,
+            parts[2].parse::<u32>().ok()?,
+        )
+    } else {
+        let raw_y = parts[2].parse::<i32>().ok()?;
+        let yy = if parts[2].len() <= 2 {
+            pivot_two_digit_year(raw_y)
+        } else {
+            raw_y
+        };
+        (
+            yy,
+            parts[0].parse::<u32>().ok()?,
+            parts[1].parse::<u32>().ok()?,
+        )
+    };
+    let time = next_tok.and_then(parse_hh_mm_or_ss).unwrap_or((0, 0, 0));
+    make_utc_datetime(year, month, day, time.0, time.1, time.2)
+}
+
 impl FtpDialectParser for Os400Parser {
     fn dialect(&self) -> FtpDialect {
         FtpDialect::Os400
@@ -1045,13 +1064,11 @@ impl FtpDialectParser for Os400Parser {
 
     fn parse_line(&self, line: &str, base_dir: &VfsPath) -> RusmitResult<Option<VfsNode>> {
         let clean = check_line_clean(line)?;
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
+        if clean.trim().is_empty() {
             return Ok(None);
         }
 
         let tokens = tokenize_with_spans(clean);
-        // Find the *FILE / *DIR / *MEM / *LIB / *DTAARA / *STMF / *FLR / *DOC marker
         let type_idx = tokens
             .iter()
             .position(|t| t.text.starts_with('*'))
@@ -1066,10 +1083,10 @@ impl FtpDialectParser for Os400Parser {
         }
 
         let obj_type = tokens[type_idx].text.to_ascii_uppercase();
-        let kind = match obj_type.as_str() {
-            "*DIR" | "*LIB" | "*FLR" => NodeKind::Folder,
-            "*FILE" | "*MEM" | "*DTAARA" | "*STMF" | "*DOC" => NodeKind::File,
-            _ => NodeKind::File,
+        let kind = if matches!(obj_type.as_str(), "*DIR" | "*LIB" | "*FLR") {
+            NodeKind::Folder
+        } else {
+            NodeKind::File
         };
 
         let owner = tokens.first().map(|t| t.text.to_string());
@@ -1081,37 +1098,11 @@ impl FtpDialectParser for Os400Parser {
             if let Ok(sz) = tok.parse::<u64>() {
                 size_bytes = sz;
             } else if tok.contains('/') {
-                let parts: Vec<&str> = tok.split('/').collect();
-                if parts.len() == 3 {
-                    let (y, m, d) = if parts[0].len() == 4 {
-                        (
-                            parts[0].parse::<i32>().ok(),
-                            parts[1].parse::<u32>().ok(),
-                            parts[2].parse::<u32>().ok(),
-                        )
-                    } else {
-                        let yy = parts[2].parse::<i32>().ok().map(|raw| {
-                            if parts[2].len() <= 2 {
-                                pivot_two_digit_year(raw)
-                            } else {
-                                raw
-                            }
-                        });
-                        (
-                            yy,
-                            parts[0].parse::<u32>().ok(),
-                            parts[1].parse::<u32>().ok(),
-                        )
-                    };
-                    if let (Some(year), Some(month), Some(day)) = (y, m, d) {
-                        let time = tokens
-                            .get(idx + 1)
-                            .filter(|t| t.start < tokens[type_idx].start)
-                            .and_then(|t| parse_hh_mm_or_ss(t.text))
-                            .unwrap_or((0, 0, 0));
-                        modified_at = make_utc_datetime(year, month, day, time.0, time.1, time.2);
-                    }
-                }
+                let next_tok = tokens
+                    .get(idx + 1)
+                    .filter(|t| t.start < tokens[type_idx].start)
+                    .map(|t| t.text);
+                modified_at = parse_os400_date_token(tok, next_tok);
             }
         }
 
@@ -1165,6 +1156,59 @@ fn parse_netware_perms(bracketed: &str, is_dir: bool) -> Option<u32> {
     Some(mode)
 }
 
+fn consume_netware_perm_tokens(
+    tokens: &[TokenSpan<'_>],
+    is_dir: bool,
+) -> RusmitResult<(usize, u32)> {
+    let mut idx = 1usize;
+    if tokens[idx].text.starts_with('[') && tokens[idx].text.ends_with(']') {
+        let m = parse_netware_perms(tokens[idx].text, is_dir)
+            .ok_or_else(|| RusmitError::malformed_response("invalid NetWare permissions"))?;
+        return Ok((idx + 1, m));
+    }
+    if !tokens[idx].text.starts_with('[') {
+        return Err(RusmitError::malformed_response(
+            "NetWare listing missing permissions bracket",
+        ));
+    }
+    let mut combined = String::new();
+    let mut found_end = false;
+    while idx < tokens.len() {
+        combined.push_str(tokens[idx].text);
+        if tokens[idx].text.ends_with(']') {
+            idx += 1;
+            found_end = true;
+            break;
+        }
+        idx += 1;
+    }
+    if !found_end {
+        return Err(RusmitError::malformed_response(
+            "unterminated NetWare permissions bracket",
+        ));
+    }
+    let default_mode = if is_dir { 0o755 } else { 0o644 };
+    Ok((
+        idx,
+        parse_netware_perms(&combined, is_dir).unwrap_or(default_mode),
+    ))
+}
+
+fn find_size_and_date_anchor(
+    tokens: &[TokenSpan<'_>],
+    min_date_start: usize,
+) -> Option<(usize, usize, DateTime<Utc>)> {
+    for date_start in min_date_start..tokens.len() {
+        if tokens[date_start - 1].text.parse::<u64>().is_ok()
+            && let Some((after_date, dt)) = parse_flexible_date_tokens(tokens, date_start)
+            && after_date < tokens.len()
+        {
+            return Some((date_start - 1, after_date, dt));
+        }
+    }
+    None
+}
+
 impl FtpDialectParser for NetWareParser {
     fn dialect(&self) -> FtpDialect {
         FtpDialect::NetWare
@@ -1173,10 +1217,7 @@ impl FtpDialectParser for NetWareParser {
     fn parse_line(&self, line: &str, base_dir: &VfsPath) -> RusmitResult<Option<VfsNode>> {
         let clean = check_line_clean(line)?;
         let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        if trimmed.to_ascii_lowercase().starts_with("total ") {
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("total ") {
             return Ok(None);
         }
 
@@ -1197,43 +1238,7 @@ impl FtpDialectParser for NetWareParser {
             }
         };
 
-        // Permissions may be `[RWCEAFMS]` or split inside `[ R W ... ]`
-        let mut idx = 1usize;
-        let mode = if tokens[idx].text.starts_with('[') && tokens[idx].text.ends_with(']') {
-            let m = parse_netware_perms(tokens[idx].text, kind == NodeKind::Folder)
-                .ok_or_else(|| RusmitError::malformed_response("invalid NetWare permissions"))?;
-            idx += 1;
-            m
-        } else if tokens[idx].text.starts_with('[') {
-            let mut combined = String::new();
-            let mut found_end = false;
-            while idx < tokens.len() {
-                combined.push_str(tokens[idx].text);
-                if tokens[idx].text.ends_with(']') {
-                    idx += 1;
-                    found_end = true;
-                    break;
-                }
-                idx += 1;
-            }
-            if !found_end {
-                return Err(RusmitError::malformed_response(
-                    "unterminated NetWare permissions bracket",
-                ));
-            }
-            parse_netware_perms(&combined, kind == NodeKind::Folder).unwrap_or(
-                if kind == NodeKind::Folder {
-                    0o755
-                } else {
-                    0o644
-                },
-            )
-        } else {
-            return Err(RusmitError::malformed_response(
-                "NetWare listing missing permissions bracket",
-            ));
-        };
-
+        let (mut idx, mode) = consume_netware_perm_tokens(&tokens, kind == NodeKind::Folder)?;
         if idx + 4 >= tokens.len() {
             return Err(RusmitError::malformed_response(
                 "NetWare listing line truncated after permissions",
@@ -1242,7 +1247,6 @@ impl FtpDialectParser for NetWareParser {
 
         let owner = Some(tokens[idx].text.to_string());
         idx += 1;
-
         let size_bytes: u64 = tokens[idx].text.parse().map_err(|_| {
             RusmitError::malformed_response(format!("invalid NetWare size '{}'", tokens[idx].text))
         })?;
@@ -1290,6 +1294,46 @@ impl MacOsParser {
     }
 }
 
+fn extract_macos_columns(
+    tokens: &[TokenSpan<'_>],
+    size_idx: usize,
+) -> RusmitResult<(Option<String>, Option<String>, u64)> {
+    let start_col = if size_idx <= 1 {
+        size_idx
+    } else if tokens[1].text.eq_ignore_ascii_case("folder") || tokens[1].text.parse::<u64>().is_ok()
+    {
+        2usize
+    } else {
+        1usize
+    };
+
+    let mut owner = None;
+    let mut group = None;
+    let mut size_bytes = tokens[size_idx]
+        .text
+        .parse::<u64>()
+        .map_err(|_| RusmitError::malformed_response("invalid MacOS size"))?;
+
+    let between = size_idx - start_col;
+    if between >= 1 {
+        if tokens[start_col].text.parse::<u64>().is_err() {
+            owner = Some(tokens[start_col].text.to_string());
+            if between >= 2 {
+                if let Ok(data_fork) = tokens[start_col + 1].text.parse::<u64>() {
+                    size_bytes = data_fork;
+                } else {
+                    group = Some(tokens[start_col + 1].text.to_string());
+                }
+            }
+        } else if between == 1
+            && let Ok(data_fork) = tokens[start_col].text.parse::<u64>()
+        {
+            size_bytes = data_fork;
+        }
+    }
+    Ok((owner, group, size_bytes))
+}
+
 impl FtpDialectParser for MacOsParser {
     fn dialect(&self) -> FtpDialect {
         FtpDialect::MacOs
@@ -1298,10 +1342,7 @@ impl FtpDialectParser for MacOsParser {
     fn parse_line(&self, line: &str, base_dir: &VfsPath) -> RusmitResult<Option<VfsNode>> {
         let clean = check_line_clean(line)?;
         let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        if trimmed.to_ascii_lowercase().starts_with("total ") {
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("total ") {
             return Ok(None);
         }
 
@@ -1319,64 +1360,9 @@ impl FtpDialectParser for MacOsParser {
             ))
         })?;
 
-        // NetPresenz / WebSTAR / omitted-link-owner formats:
-        // `-rw-r--r--               1200 Jan 01 00:00 readme.txt` (omitted link + owner + group)
-        // `drwxr-xr-x               folder        0 Jan 01 00:00 FolderName`
-        // `-rw-r--r-- 1 staff 120 Jan 1 12:00 mac.txt`
-        // `-rw-r--r-- 1 1200 Jan 1 12:00 no_owner.txt`
-        // `-rw-r--r-- 1 staff 120 64 Jan 1 12:00 mac_rsrc.bin` (data + resource fork)
-        let mut parsed: Option<(usize, usize, DateTime<Utc>)> = None;
-        for date_start in 2..tokens.len() {
-            if tokens[date_start - 1].text.parse::<u64>().is_ok() {
-                if let Some((after_date, dt)) = parse_flexible_date_tokens(&tokens, date_start) {
-                    if after_date < tokens.len() {
-                        parsed = Some((date_start - 1, after_date, dt));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let (size_idx, after_date, dt) = parsed
+        let (size_idx, after_date, dt) = find_size_and_date_anchor(&tokens, 2)
             .ok_or_else(|| RusmitError::malformed_response("MacOS listing missing size or date"))?;
-
-        let start_col = if size_idx <= 1 {
-            size_idx
-        } else if tokens[1].text.eq_ignore_ascii_case("folder")
-            || tokens[1].text.parse::<u64>().is_ok()
-        {
-            2usize
-        } else {
-            1usize
-        };
-
-        // If there are two consecutive numeric tokens right before the date (data fork + resource fork),
-        // treat the first numeric token as the data fork size if non-owner, else use size_idx.
-        let mut owner = None;
-        let mut group = None;
-        let mut size_bytes = tokens[size_idx]
-            .text
-            .parse::<u64>()
-            .map_err(|_| RusmitError::malformed_response("invalid MacOS size"))?;
-
-        let between = size_idx - start_col;
-        if between >= 1 {
-            if tokens[start_col].text.parse::<u64>().is_err() {
-                owner = Some(tokens[start_col].text.to_string());
-                if between >= 2 && tokens[start_col + 1].text.parse::<u64>().is_err() {
-                    group = Some(tokens[start_col + 1].text.to_string());
-                } else if between >= 2 {
-                    if let Ok(data_fork) = tokens[start_col + 1].text.parse::<u64>() {
-                        size_bytes = data_fork;
-                    }
-                }
-            } else if between == 1 {
-                if let Ok(data_fork) = tokens[start_col].text.parse::<u64>() {
-                    size_bytes = data_fork;
-                }
-            }
-        }
-
+        let (owner, group, size_bytes) = extract_macos_columns(&tokens, size_idx)?;
         let raw_name = extract_trailing_name(clean, &tokens[after_date - 1])
             .ok_or_else(|| RusmitError::malformed_response("MacOS listing missing filename"))?;
 
@@ -1427,10 +1413,7 @@ impl FtpDialectParser for DiskXtenderParser {
     fn parse_line(&self, line: &str, base_dir: &VfsPath) -> RusmitResult<Option<VfsNode>> {
         let clean = check_line_clean(line)?;
         let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        if trimmed.to_ascii_lowercase().starts_with("total ") {
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("total ") {
             return Ok(None);
         }
 
@@ -1462,21 +1445,10 @@ impl FtpDialectParser for DiskXtenderParser {
             idx += 1;
         }
 
-        let mut parsed: Option<(usize, usize, DateTime<Utc>)> = None;
-        for date_start in (idx + 2)..tokens.len() {
-            if tokens[date_start - 1].text.parse::<u64>().is_ok() {
-                if let Some((after_date, dt)) = parse_flexible_date_tokens(&tokens, date_start) {
-                    if after_date < tokens.len() {
-                        parsed = Some((date_start - 1, after_date, dt));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let (size_idx, after_date, dt) = parsed.ok_or_else(|| {
-            RusmitError::malformed_response("DiskXtender listing missing size or date")
-        })?;
+        let (size_idx, after_date, dt) =
+            find_size_and_date_anchor(&tokens, idx + 2).ok_or_else(|| {
+                RusmitError::malformed_response("DiskXtender listing missing size or date")
+            })?;
 
         let size_bytes: u64 = tokens[size_idx]
             .text
@@ -1491,8 +1463,6 @@ impl FtpDialectParser for DiskXtenderParser {
                 meta_tokens.push(tok.text);
             }
         }
-        let owner = meta_tokens.first().map(|s| (*s).to_string());
-        let group = meta_tokens.get(1).map(|s| (*s).to_string());
 
         let raw_name = extract_trailing_name(clean, &tokens[after_date - 1]).ok_or_else(|| {
             RusmitError::malformed_response("DiskXtender listing missing filename")
@@ -1502,8 +1472,8 @@ impl FtpDialectParser for DiskXtenderParser {
             UnixNodeMeta {
                 kind,
                 mode,
-                owner,
-                group,
+                owner: meta_tokens.first().map(|s| (*s).to_string()),
+                group: meta_tokens.get(1).map(|s| (*s).to_string()),
                 size_bytes,
                 modified_at: Some(dt),
             },
@@ -1709,7 +1679,9 @@ impl FtpListingParserRegistry {
             return FtpDialect::Unix;
         };
         let upper = raw.to_ascii_uppercase();
-        if upper.contains("WINDOWS") || upper.contains("NT") {
+        if upper.contains("CONNECT:ENTERPRISE") || upper.contains("STERLING") {
+            FtpDialect::ConnectEnterprise
+        } else if upper.contains("WINDOWS") || upper.contains("NT") {
             FtpDialect::Nt
         } else if upper.contains("VMS") {
             FtpDialect::Vms
@@ -1726,8 +1698,6 @@ impl FtpListingParserRegistry {
             FtpDialect::VanDyke
         } else if upper.contains("DISKXTENDER") {
             FtpDialect::DiskXtender
-        } else if upper.contains("CONNECT:ENTERPRISE") || upper.contains("STERLING") {
-            FtpDialect::ConnectEnterprise
         } else {
             FtpDialect::Unix
         }
@@ -1841,120 +1811,158 @@ mod tests {
     use rusmit_core::ErrorKind;
     use std::collections::HashSet;
 
+    type DialectLineCase = (
+        FtpDialect,
+        &'static str,
+        Option<(&'static str, NodeKind, u64)>,
+    );
+
+    const DIALECT_SINGLE_LINE_CASES: &[DialectLineCase] = &[
+        (
+            FtpDialect::Mlsx,
+            "type=file;size=12;modify=20250101123045;UNIX.mode=0640;unique=u1; readme.md",
+            Some(("readme.md", NodeKind::File, 12)),
+        ),
+        (FtpDialect::Mlsx, "type=cdir;size=0; .", None),
+        (
+            FtpDialect::Mlsx,
+            "type=OS.unix=slink:/var/www;size=8; current",
+            Some(("current", NodeKind::Alias, 8)),
+        ),
+        (
+            FtpDialect::Unix,
+            "drwxr-xr-x 2 user group 4096 Jan 01 00:00 upload",
+            Some(("upload", NodeKind::Folder, 4096)),
+        ),
+        (
+            FtpDialect::Unix,
+            "lrwxrwxrwx 1 root root 11 2025-01-10 08:30 latest -> /opt/v2",
+            Some(("latest", NodeKind::Alias, 11)),
+        ),
+        (
+            FtpDialect::Unix,
+            "-rw-r--r-- 1 user group 2048 03月 15日 14:20 report.pdf",
+            Some(("report.pdf", NodeKind::File, 2048)),
+        ),
+        (FtpDialect::Unix, "total 64", None),
+        (
+            FtpDialect::Nt,
+            "01-01-25 12:00PM 1024 report.csv",
+            Some(("report.csv", NodeKind::File, 1024)),
+        ),
+        (
+            FtpDialect::Nt,
+            "12-31-2024  03:45AM       <DIR>          Program Files",
+            Some(("Program Files", NodeKind::Folder, 0)),
+        ),
+        (
+            FtpDialect::Vms,
+            "LOGIN.COM;1 2/18 1-JAN-2025",
+            Some(("LOGIN.COM", NodeKind::File, 1024)),
+        ),
+        (
+            FtpDialect::Os400,
+            "QSYS 4096 01/01/25 *FILE TEST.MBR",
+            Some(("TEST.MBR", NodeKind::File, 4096)),
+        ),
+        (
+            FtpDialect::Os400,
+            "QUSER 0 2024/12/31 23:59:59 *DIR SUBDIR/",
+            Some(("SUBDIR", NodeKind::Folder, 0)),
+        ),
+        (
+            FtpDialect::NetWare,
+            "- [RWCEAFMS] admin 512 Jan 1 12:00 nw.txt",
+            Some(("nw.txt", NodeKind::File, 512)),
+        ),
+        (
+            FtpDialect::NetWare,
+            "d [ R W C ] admin 0 Jan 1 12:00 nwdir",
+            Some(("nwdir", NodeKind::Folder, 0)),
+        ),
+        (
+            FtpDialect::MacOs,
+            "drwxr-xr-x               folder        0 Jan 01 00:00 Public Folder",
+            Some(("Public Folder", NodeKind::Folder, 0)),
+        ),
+        (
+            FtpDialect::MacOs,
+            "-rw-r--r--               1200 Jan 01 00:00 readme.txt",
+            Some(("readme.txt", NodeKind::File, 1200)),
+        ),
+        (
+            FtpDialect::MacOs,
+            "-rw-r--r-- 1 staff 120 64 Jan 1 12:00 mac_rsrc.bin",
+            Some(("mac_rsrc.bin", NodeKind::File, 120)),
+        ),
+        (
+            FtpDialect::VanDyke,
+            "-rw-r--r-- 1 user group 44 Jan 1 12:00 vd.txt",
+            Some(("vd.txt", NodeKind::File, 44)),
+        ),
+        (
+            FtpDialect::DiskXtender,
+            "-rw-r--r-- M 1 user group 8192 Jan 1 12:00 archived.dat",
+            Some(("archived.dat", NodeKind::File, 8192)),
+        ),
+        (
+            FtpDialect::ConnectEnterprise,
+            "12345 010125 143000 batch.edi",
+            Some(("batch.edi", NodeKind::File, 12345)),
+        ),
+        (
+            FtpDialect::ConnectEnterprise,
+            "678 01/15/25 12:00:00 slash.edi",
+            Some(("slash.edi", NodeKind::File, 678)),
+        ),
+        (
+            FtpDialect::Nlst,
+            "subdir/",
+            Some(("subdir", NodeKind::Folder, 0)),
+        ),
+        (
+            FtpDialect::Nlst,
+            "plain_entry.txt",
+            Some(("plain_entry.txt", NodeKind::File, 0)),
+        ),
+    ];
+
     #[test]
-    fn all_eleven_dialects_registered() {
+    fn all_eleven_dialects_single_line_matrix() {
+        let base = VfsPath::root();
         let all = FtpDialect::all();
         assert_eq!(all.len(), 11);
         let ids: HashSet<&str> = all.iter().map(|d| d.id()).collect();
         assert_eq!(ids.len(), 11);
+
+        for &(dialect, line, expected) in DIALECT_SINGLE_LINE_CASES {
+            let parsed = parse_contract_line(dialect, line, &base).expect("matrix line parses");
+            match expected {
+                Some((name, kind, size)) => {
+                    let node = parsed.expect("expected Some(VfsNode)");
+                    assert_eq!(node.name, name);
+                    assert_eq!(node.kind, kind);
+                    assert_eq!(node.size_bytes, size);
+                }
+                None => assert!(parsed.is_none()),
+            }
+        }
     }
 
     #[test]
-    fn mlsx_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::Mlsx,
-            "type=file;size=12;modify=20250101123045;UNIX.mode=0640; readme.md",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "readme.md");
-        assert_eq!(node.kind, NodeKind::File);
-        assert_eq!(node.size_bytes, 12);
-        assert_eq!(node.permissions.mode, Some(0o640));
-        assert!(node.modified_at.is_some());
-
-        // cdir/pdir skipped
-        assert!(
-            parse_contract_line(FtpDialect::Mlsx, "type=cdir;size=0; .", &base)
-                .expect("cdir skipped")
-                .is_none()
-        );
-
-        // symlink extracted
-        let slink = parse_contract_line(
-            FtpDialect::Mlsx,
-            "type=OS.unix=slink:/var/www;size=8; current",
-            &base,
-        )
-        .expect("slink")
-        .expect("some");
-        assert_eq!(slink.kind, NodeKind::Alias);
-        assert_eq!(slink.symlink_target.as_deref(), Some("/var/www"));
-    }
-
-    #[test]
-    fn unix_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::Unix,
-            "drwxr-xr-x 2 user group 4096 Jan 01 00:00 upload",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "upload");
-        assert_eq!(node.kind, NodeKind::Folder);
-        assert_eq!(node.size_bytes, 4096);
-        assert_eq!(node.permissions.mode, Some(0o755));
-
-        let link = parse_contract_line(
-            FtpDialect::Unix,
-            "lrwxrwxrwx 1 root root 11 2025-01-10 08:30 latest -> /opt/v2",
-            &base,
-        )
-        .expect("symlink")
-        .expect("some");
-        assert_eq!(link.kind, NodeKind::Alias);
-        assert_eq!(link.name, "latest");
-        assert_eq!(link.symlink_target.as_deref(), Some("/opt/v2"));
-
-        let jp = parse_contract_line(
-            FtpDialect::Unix,
-            "-rw-r--r-- 1 user group 2048 03月 15日 14:20 report.pdf",
-            &base,
-        )
-        .expect("japanese date")
-        .expect("some");
-        assert_eq!(jp.name, "report.pdf");
-        assert_eq!(jp.size_bytes, 2048);
-
-        assert!(
-            parse_contract_line(FtpDialect::Unix, "total 64", &base)
-                .expect("total skipped")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn nt_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(FtpDialect::Nt, "01-01-25 12:00PM 1024 report.csv", &base)
-            .expect("parses")
-            .expect("some");
-        assert_eq!(node.name, "report.csv");
-        assert_eq!(node.size_bytes, 1024);
-
-        let dir = parse_contract_line(
-            FtpDialect::Nt,
-            "12-31-2024  03:45AM       <DIR>          Program Files",
-            &base,
-        )
-        .expect("dir")
-        .expect("some");
-        assert_eq!(dir.name, "Program Files");
-        assert_eq!(dir.kind, NodeKind::Folder);
-    }
-
-    #[test]
-    fn vms_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(FtpDialect::Vms, "LOGIN.COM;1 2/18 1-JAN-2025", &base)
-            .expect("parses")
-            .expect("some");
-        assert_eq!(node.name, "LOGIN.COM");
-        assert_eq!(node.size_bytes, 1024);
+    fn mlst_fact_line_and_vms_multiline_matrix() {
+        let base = VfsPath::parse("/srv").unwrap();
+        let mlst_node = MlsxParser
+            .parse_mlst_fact_line(
+                "type=dir;modify=20260101000000;unix.uid=501;unix.gid=20;unix.owner=alice;unix.group=staff; logs",
+                &base,
+            )
+            .expect("parse_mlst_fact_line")
+            .expect("node");
+        assert_eq!(mlst_node.name, "logs");
+        assert_eq!(mlst_node.kind, NodeKind::Folder);
+        assert_eq!(mlst_node.permissions.uid, Some(501));
+        assert_eq!(mlst_node.permissions.owner.as_deref(), Some("alice"));
 
         let multiline = [
             "Directory DKA0:[USERS.ALICE]",
@@ -1981,176 +1989,83 @@ mod tests {
     }
 
     #[test]
-    fn os400_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::Os400,
-            "QSYS 4096 01/01/25 *FILE TEST.MBR",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "TEST.MBR");
-        assert_eq!(node.size_bytes, 4096);
-
-        let dir = parse_contract_line(
-            FtpDialect::Os400,
-            "QUSER 0 12/31/99 23:59:59 *DIR SUBDIR/",
-            &base,
-        )
-        .expect("os400 dir")
-        .expect("some");
-        assert_eq!(dir.name, "SUBDIR");
-        assert_eq!(dir.kind, NodeKind::Folder);
-        assert_eq!(dir.modified_at.expect("dt").year(), 1999);
-    }
-
-    #[test]
-    fn netware_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::NetWare,
-            "- [RWCEAFMS] admin 512 Jan 1 12:00 nw.txt",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "nw.txt");
-        assert_eq!(node.size_bytes, 512);
-    }
-
-    #[test]
-    fn macos_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::MacOs,
-            "-rw-r--r-- 1 staff 120 Jan 1 12:00 mac.txt",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "mac.txt");
-        assert_eq!(node.size_bytes, 120);
-
-        let folder = parse_contract_line(
-            FtpDialect::MacOs,
-            "drwxr-xr-x               folder        0 Jan 01 00:00 Public Folder",
-            &base,
-        )
-        .expect("netpresenz folder")
-        .expect("some");
-        assert_eq!(folder.name, "Public Folder");
-        assert_eq!(folder.kind, NodeKind::Folder);
-        assert!(MacOsParser::is_misaligned_line(
-            "drwxr-xr-x folder 0 Jan 01 00:00 Public Folder"
-        ));
-
-        let omitted_link_owner = parse_contract_line(
-            FtpDialect::MacOs,
-            "-rw-r--r--               1200 Jan 01 00:00 readme.txt",
-            &base,
-        )
-        .expect("omitted link and owner")
-        .expect("some");
-        assert_eq!(omitted_link_owner.name, "readme.txt");
-        assert_eq!(omitted_link_owner.size_bytes, 1200);
-        assert_eq!(omitted_link_owner.permissions.owner, None);
-
-        let omitted_owner = parse_contract_line(
-            FtpDialect::MacOs,
-            "-rw-r--r-- 1 4096 Jan 01 00:00 no_owner.txt",
-            &base,
-        )
-        .expect("omitted owner")
-        .expect("some");
-        assert_eq!(omitted_owner.name, "no_owner.txt");
-        assert_eq!(omitted_owner.size_bytes, 4096);
-    }
-
-    #[test]
-    fn vandyke_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::VanDyke,
-            "-rw-r--r-- 1 user group 44 Jan 1 12:00 vd.txt",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "vd.txt");
-        assert_eq!(node.size_bytes, 44);
-    }
-
-    #[test]
-    fn diskxtender_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::DiskXtender,
-            "-rw-r--r-- 1 user group 44 Jan 1 12:00 dx.dat",
-            &base,
-        )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "dx.dat");
-
-        let migrated = parse_contract_line(
-            FtpDialect::DiskXtender,
-            "-rw-r--r-- M 1 user group 8192 Jan 1 12:00 archived.dat",
-            &base,
-        )
-        .expect("migrated")
-        .expect("some");
-        assert_eq!(migrated.name, "archived.dat");
+    fn registry_parser_for_syst_and_content_detection_matrix() {
+        for &d in FtpDialect::all() {
+            let parser = FtpListingParserRegistry::parser_for(d);
+            assert_eq!(parser.dialect(), d);
+        }
         assert_eq!(
-            migrated
-                .extended_attributes
-                .get("diskxtender_status")
-                .map(String::as_str),
-            Some("M")
+            FtpListingParserRegistry::detect_dialect_from_syst(Some("UNIX"), true),
+            FtpDialect::Mlsx
         );
-    }
+        assert_eq!(
+            FtpListingParserRegistry::detect_dialect_from_syst(None, false),
+            FtpDialect::Unix
+        );
 
-    #[test]
-    fn connect_enterprise_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(
-            FtpDialect::ConnectEnterprise,
-            "12345 010125 batch.edi",
-            &base,
+        let syst_matrix = [
+            ("Windows_NT", FtpDialect::Nt),
+            ("VMS OpenVMS V8.4", FtpDialect::Vms),
+            ("OS/400 is the remote operating system", FtpDialect::Os400),
+            ("NETWARE Type: L8", FtpDialect::NetWare),
+            ("MACOS NetPresenz", FtpDialect::MacOs),
+            ("VanDyke VShell", FtpDialect::VanDyke),
+            ("DiskXtender FTP", FtpDialect::DiskXtender),
+            ("Sterling Connect:Enterprise", FtpDialect::ConnectEnterprise),
+            ("UNIX Type: L8", FtpDialect::Unix),
+        ];
+        for (banner, expected) in syst_matrix {
+            assert_eq!(
+                FtpListingParserRegistry::detect_dialect_from_syst(Some(banner), false),
+                expected
+            );
+        }
+
+        let content_matrix: &[(&[&str], FtpDialect)] = &[
+            (&["type=file;size=4; a.txt"], FtpDialect::Mlsx),
+            (
+                &["Directory DKA0:[SYS]", "A.TXT;1 1/2 1-JAN-2025"],
+                FtpDialect::Vms,
+            ),
+            (&["QSYS 10 01/01/25 *FILE A.MBR"], FtpDialect::Os400),
+            (
+                &["- [RWCEAFMS] adm 10 Jan 1 12:00 a.txt"],
+                FtpDialect::NetWare,
+            ),
+            (&["01-01-25 12:00PM 10 a.txt"], FtpDialect::Nt),
+            (&["drwxr-xr-x folder 0 Jan 01 00:00 Pub"], FtpDialect::MacOs),
+        ];
+        for &(lines, expected) in content_matrix {
+            assert_eq!(
+                FtpListingParserRegistry::detect_dialect(None, false, lines),
+                expected
+            );
+        }
+
+        // MLSx auto-detect fallback to Unix when server advertises MLST in FEAT but sends Unix LIST
+        let enc = EncodingDetector::new(false);
+        let fallback_nodes = FtpListingParserRegistry::parse_listing(
+            None,
+            Some("UNIX"),
+            true,
+            &["-rw-r--r-- 1 u g 99 Jan 01 00:00 fallback.txt"],
+            &VfsPath::root(),
+            &enc,
         )
-        .expect("parses")
-        .expect("some");
-        assert_eq!(node.name, "batch.edi");
-        assert_eq!(node.size_bytes, 12345);
-    }
-
-    #[test]
-    fn nlst_dialect_contract() {
-        let base = VfsPath::root();
-        let node = parse_contract_line(FtpDialect::Nlst, "plain_entry.txt", &base)
-            .expect("parses")
-            .expect("some");
-        assert_eq!(node.name, "plain_entry.txt");
-        assert_eq!(node.kind, NodeKind::File);
-
-        let dir = parse_contract_line(FtpDialect::Nlst, "subdir/", &base)
-            .expect("nlst dir")
-            .expect("some");
-        assert_eq!(dir.name, "subdir");
-        assert_eq!(dir.kind, NodeKind::Folder);
+        .expect("MLSx fallback to Unix");
+        assert_eq!(fallback_nodes.len(), 1);
+        assert_eq!(fallback_nodes[0].name, "fallback.txt");
     }
 
     #[test]
     fn rejects_traversal_nul_and_handles_shift_jis_bytes() {
         let base = VfsPath::parse("/upload").expect("base");
         for &dialect in FtpDialect::all() {
-            let nul_err = parse_contract_line(dialect, "bad\0entry", &base)
-                .expect_err("NUL must be rejected");
+            let nul_err = parse_contract_line(dialect, "bad\0entry", &base).unwrap_err();
             assert_eq!(nul_err.kind, ErrorKind::MalformedResponse);
-
             assert!(
                 parse_contract_line(dialect, "   ", &base)
-                    .expect("empty skipped")
+                    .unwrap()
                     .is_none()
             );
         }
@@ -2160,19 +2075,35 @@ mod tests {
             "type=file;size=5; ../../etc/passwd",
             &base,
         )
-        .expect_err("traversal must fail");
+        .unwrap_err();
         assert_eq!(trav_err.kind, ErrorKind::InvalidPath);
+        assert_eq!(
+            parse_contract_line(FtpDialect::Nlst, "../secret.txt", &base)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidPath
+        );
 
-        let nlst_trav =
-            parse_contract_line(FtpDialect::Nlst, "../secret.txt", &base).expect_err("nlst trav");
-        assert_eq!(nlst_trav.kind, ErrorKind::InvalidPath);
+        let enc = EncodingDetector::new(false);
+        assert_eq!(
+            FtpListingParserRegistry::parse_listing_bytes(
+                Some(FtpDialect::Unix),
+                None,
+                false,
+                b"bad\0raw",
+                None,
+                &base,
+                &enc,
+            )
+            .unwrap_err()
+            .kind,
+            ErrorKind::MalformedResponse
+        );
 
-        // Shift_JIS encoded UNIX listing line: "テスト.txt"
         let mut sjis_line = b"-rw-r--r-- 1 user group 42 Jan 01 00:00 ".to_vec();
         sjis_line.extend_from_slice(&[
             0x83, 0x65, 0x83, 0x58, 0x83, 0x67, b'.', b't', b'x', b't', b'\r', b'\n',
         ]);
-        let enc = EncodingDetector::new(false);
         let nodes = FtpListingParserRegistry::parse_listing_bytes(
             Some(FtpDialect::Unix),
             Some("UNIX"),

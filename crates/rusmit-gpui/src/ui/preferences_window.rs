@@ -1805,15 +1805,29 @@ pub fn render_acknowledgments_sheet(
     )
 }
 
+pub(crate) fn resolve_safe_ssh_dir(
+    state_isolated: bool,
+    engine_isolated: bool,
+    storage_root: &std::path::Path,
+    custom_ssh_path: Option<&str>,
+) -> PathBuf {
+    if state_isolated || engine_isolated {
+        storage_root.join("ssh")
+    } else if let Some(custom) = custom_ssh_path {
+        PathBuf::from(custom)
+    } else {
+        storage_root.join("ssh")
+    }
+}
+
 impl RootWindowView {
     pub fn safe_ssh_dir(&self) -> PathBuf {
-        if self.state.isolated_mode || self.engine.is_isolated() {
-            self.engine.config().storage_root.join("ssh")
-        } else if let Some(ref custom) = self.state.preferences.ssh_config_path {
-            PathBuf::from(custom)
-        } else {
-            self.engine.config().storage_root.join("ssh")
-        }
+        resolve_safe_ssh_dir(
+            self.state.isolated_mode,
+            self.engine.is_isolated(),
+            &self.engine.config().storage_root,
+            self.state.preferences.ssh_config_path.as_deref(),
+        )
     }
 
     pub fn reload_ssh_keys_from_safe_dir(&mut self) {
@@ -1886,6 +1900,39 @@ impl RootWindowView {
                     this.state.preferences.last_vault_error = Some(e.to_string());
                 }
             },
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gpui-native"))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn safe_ssh_dir_enforces_isolated_sandbox_over_custom_path() {
+        let storage = Path::new("/tmp/rusmit_isolated_storage");
+        let custom = Some("/Users/developer/.ssh");
+
+        assert_eq!(
+            resolve_safe_ssh_dir(true, false, storage, custom),
+            PathBuf::from("/tmp/rusmit_isolated_storage/ssh")
+        );
+        assert_eq!(
+            resolve_safe_ssh_dir(false, true, storage, custom),
+            PathBuf::from("/tmp/rusmit_isolated_storage/ssh")
+        );
+        assert_eq!(
+            resolve_safe_ssh_dir(true, true, storage, custom),
+            PathBuf::from("/tmp/rusmit_isolated_storage/ssh")
+        );
+        assert_eq!(
+            resolve_safe_ssh_dir(false, false, storage, custom),
+            PathBuf::from("/Users/developer/.ssh")
+        );
+        assert_eq!(
+            resolve_safe_ssh_dir(false, false, storage, None),
+            PathBuf::from("/tmp/rusmit_isolated_storage/ssh")
         );
     }
 }
