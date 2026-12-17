@@ -11,13 +11,16 @@ use rusmit_protocols::{
     AzureStorageMode, ConnectionCredentials, ConnectionFactory, ConnectionOptions, FtpConnection,
     ProtocolConnectionFactory, ProtocolFamily, ProtocolKind, RemoteConnection, TransferRequest,
 };
+use rusmit_queue::{
+    ActivityQueue, ConnectionPool, EndpointKey, PoolConfig, TransferEndpoint, TransferJob,
+};
 use rusmit_sync::{
     BidirectionalAction, BidirectionalSyncOptions, ComparisonCriterion,
     DEFAULT_MODTIME_TOLERANCE_SECS, FolderSyncEngine, SyncAction, SyncConflictPolicy,
     SyncDirection, SyncEndpoint, SyncOptions, SyncPlan, SyncReport, collect_endpoint_tree,
 };
 use rusmit_vfs::{
-    ChecksumAlgorithm, ChecksumReader, ChecksumWriter, NodeKind, VfsNode, VfsPath,
+    ChecksumAlgorithm, ChecksumReader, ChecksumWriter, ConflictMode, NodeKind, VfsNode, VfsPath,
     hash_async_reader,
 };
 use serde::Serialize;
@@ -809,6 +812,35 @@ async fn download_get_atomic(
     }
 }
 
+async fn run_queue_folder_transfer(
+    factory: ProtocolConnectionFactory,
+    source: TransferEndpoint,
+    destination: TransferEndpoint,
+    src_vfs: VfsPath,
+    dst_vfs: VfsPath,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> RusmitResult<u64> {
+    let factory: Arc<dyn ConnectionFactory> = Arc::new(factory);
+    let pool = ConnectionPool::new(PoolConfig::new(2, Duration::from_secs(60))?);
+    let mut queue = ActivityQueue::with_config(1, 2, false);
+    let mut job = TransferJob::new(src_vfs, dst_vfs);
+    job.conflict_mode = if resume {
+        ConflictMode::Resume
+    } else {
+        ConflictMode::Overwrite
+    };
+    let job_id = queue.enqueue_with_endpoints(job, source, destination);
+    let report = queue.run_pending(&pool, &factory, cancel).await?;
+    if report.failed > 0 {
+        return Err(queue
+            .job_error(job_id)
+            .cloned()
+            .unwrap_or_else(|| RusmitError::network_io("folder transfer failed")));
+    }
+    Ok(report.bytes_transferred)
+}
+
 async fn cmd_get(
     cli: &Cli,
     remote: &str,
@@ -820,7 +852,7 @@ async fn cmd_get(
     let file_name = parsed
         .path
         .file_name()
-        .ok_or_else(|| RusmitError::invalid_path("remote path must identify a file"))?
+        .ok_or_else(|| RusmitError::invalid_path("remote path must identify a file or folder"))?
         .to_string();
     let local_path = resolve_local_get_destination(local, &file_name).await?;
     let init_path = parsed.path.parent().filter(|p| !p.is_root());
@@ -829,9 +861,36 @@ async fn cmd_get(
     let mut conn = factory
         .open_streaming(&creds, &options, None, cancel)
         .await?;
-    let op_res = download_get_stream(&*conn, &parsed.path, &local_path, resume, cancel).await;
-    let _ = conn.disconnect().await;
-    let (bytes_transferred, resumed_from, sha256) = op_res?;
+    let is_remote_folder = conn
+        .stat(&parsed.path, cancel)
+        .await
+        .map(|n| n.kind.is_folder_like())
+        .unwrap_or(false);
+    let (bytes_transferred, resumed_from, sha256) = if is_remote_folder {
+        let _ = conn.disconnect().await;
+        let dst_vfs = VfsPath::parse(&local_path.to_string_lossy())?;
+        let src_ep = TransferEndpoint::Remote {
+            key: EndpointKey::from_credentials(&creds),
+            creds,
+            path: parsed.path.clone(),
+            options,
+        };
+        let bytes = run_queue_folder_transfer(
+            factory,
+            src_ep,
+            TransferEndpoint::Local(local_path.clone()),
+            parsed.path.clone(),
+            dst_vfs,
+            resume,
+            cancel,
+        )
+        .await?;
+        (bytes, 0, String::new())
+    } else {
+        let op_res = download_get_stream(&*conn, &parsed.path, &local_path, resume, cancel).await;
+        let _ = conn.disconnect().await;
+        op_res?
+    };
 
     if cli.json {
         serialize_json(
@@ -911,9 +970,9 @@ async fn cmd_put(
             RusmitError::from(e)
         }
     })?;
-    if !meta.is_file() {
+    if !meta.is_file() && !meta.is_dir() {
         return Err(RusmitError::invalid_path(format!(
-            "local path is not a regular file: {}",
+            "local path is not a regular file or folder: {}",
             local_path.display()
         )));
     }
@@ -921,19 +980,40 @@ async fn cmd_put(
     let parsed = parse_target_url(remote, cli)?;
     if parsed.path.is_root() {
         return Err(RusmitError::invalid_path(
-            "remote upload path must include a filename",
+            "remote upload path must include a file or folder name",
         ));
     }
     let init_path = parsed.path.parent().filter(|p| !p.is_root());
     let (factory, creds, options) = build_factory_and_creds(&parsed, cli, init_path);
 
-    let mut conn = factory
-        .open_streaming(&creds, &options, None, cancel)
+    let (bytes_transferred, resumed_from, sha256) = if meta.is_dir() {
+        let src_vfs = VfsPath::parse(&local_path.to_string_lossy())?;
+        let dst_ep = TransferEndpoint::Remote {
+            key: EndpointKey::from_credentials(&creds),
+            creds,
+            path: parsed.path.clone(),
+            options,
+        };
+        let bytes = run_queue_folder_transfer(
+            factory,
+            TransferEndpoint::Local(local_path.to_path_buf()),
+            dst_ep,
+            src_vfs,
+            parsed.path.clone(),
+            resume,
+            cancel,
+        )
         .await?;
-    let op_res =
-        upload_put_stream(&*conn, local_path, &parsed.path, meta.len(), resume, cancel).await;
-    let _ = conn.disconnect().await;
-    let (bytes_transferred, resumed_from, sha256) = op_res?;
+        (bytes, 0, String::new())
+    } else {
+        let mut conn = factory
+            .open_streaming(&creds, &options, None, cancel)
+            .await?;
+        let op_res =
+            upload_put_stream(&*conn, local_path, &parsed.path, meta.len(), resume, cancel).await;
+        let _ = conn.disconnect().await;
+        op_res?
+    };
 
     if cli.json {
         serialize_json(

@@ -1962,11 +1962,19 @@ mod tests {
             };
             let guard = self.state.files.lock().expect("lock");
             let mut out = Vec::new();
+            let mut seen_dirs = std::collections::HashSet::new();
             for (k, v) in guard.iter() {
-                if let Some(rest) = k.strip_prefix(&prefix)
-                    && !rest.is_empty()
-                    && !rest.contains('/')
-                {
+                let Some(rest) = k.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if rest.is_empty() {
+                    continue;
+                }
+                if let Some((sub, _)) = rest.split_once('/') {
+                    if !sub.is_empty() && seen_dirs.insert(sub.to_string()) {
+                        out.push(VfsNode::new(sub, dir.join(sub)?, NodeKind::Folder, 0));
+                    }
+                } else {
                     out.push(VfsNode::new(
                         rest,
                         VfsPath::parse(k)?,
@@ -1979,15 +1987,27 @@ mod tests {
         }
         async fn stat(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<VfsNode> {
             let guard = self.state.files.lock().expect("lock");
-            let data = guard
-                .get(path.as_str())
-                .ok_or_else(|| RusmitError::not_found("missing"))?;
-            Ok(VfsNode::new(
-                path.file_name().unwrap_or("item"),
-                path.clone(),
-                NodeKind::File,
-                data.len() as u64,
-            ))
+            if let Some(data) = guard.get(path.as_str()) {
+                return Ok(VfsNode::new(
+                    path.file_name().unwrap_or("item"),
+                    path.clone(),
+                    NodeKind::File,
+                    data.len() as u64,
+                ));
+            }
+            if path.is_root() {
+                return Ok(VfsNode::new("/", VfsPath::root(), NodeKind::Folder, 0));
+            }
+            let dir_prefix = format!("{}/", path.as_str());
+            if guard.keys().any(|k| k.starts_with(&dir_prefix)) {
+                return Ok(VfsNode::new(
+                    path.file_name().unwrap_or("folder"),
+                    path.clone(),
+                    NodeKind::Folder,
+                    0,
+                ));
+            }
+            Err(RusmitError::not_found("missing"))
         }
         async fn mkdir(
             &self,
@@ -2681,6 +2701,59 @@ mod tests {
             1
         );
         assert!(bridge.queue_job_errors_snapshot().await.is_empty());
+        assert_eq!(bridge.clear_finished_transfers().await, 1);
+
+        // Folder drag-drop upload (local folder -> remote) and download (remote folder -> local)
+        let folder_root = temp.path().join("folder_root");
+        let folder_src = folder_root.join("bundle_dir");
+        std::fs::create_dir_all(folder_src.join("nested")).expect("mkdir folder_src");
+        std::fs::write(folder_src.join("readme.txt"), b"folder-readme").expect("write readme");
+        std::fs::write(folder_src.join("nested/data.bin"), b"nested-payload").expect("write data");
+        let folder_upload = DragDropPayload {
+            source_pane: SelectedPane::Left,
+            source_endpoint: DragDropEndpoint::Local {
+                root_dir: folder_root,
+            },
+            items: vec![VfsPath::parse(&folder_src.to_string_lossy()).expect("folder vfs")],
+            bypass_rules: false,
+            conflict_mode: ConflictMode::Overwrite,
+        };
+        bridge
+            .enqueue_drag_drop(tab_id, &folder_upload, &remote_ep)
+            .await
+            .expect("enqueue folder upload");
+        let folder_up_rep = bridge
+            .run_pending_transfers(&cancel)
+            .await
+            .expect("run folder upload");
+        assert_eq!((folder_up_rep.completed, folder_up_rep.failed), (1, 0));
+        assert_eq!(folder_up_rep.bytes_transferred, 13 + 14);
+        assert_eq!(bridge.clear_finished_transfers().await, 1);
+
+        let folder_download = DragDropPayload {
+            source_pane: SelectedPane::Right,
+            source_endpoint: remote_ep.clone(),
+            items: vec![VfsPath::parse("/remote/bundle_dir").expect("remote folder")],
+            bypass_rules: false,
+            conflict_mode: ConflictMode::Overwrite,
+        };
+        let local_dst_ep = DragDropEndpoint::Local {
+            root_dir: dst_dir.clone(),
+        };
+        bridge
+            .enqueue_drag_drop(tab_id, &folder_download, &local_dst_ep)
+            .await
+            .expect("enqueue folder download");
+        let folder_dl_rep = bridge
+            .run_pending_transfers(&cancel)
+            .await
+            .expect("run folder download");
+        assert_eq!((folder_dl_rep.completed, folder_dl_rep.failed), (1, 0));
+        assert_eq!(folder_dl_rep.bytes_transferred, 13 + 14);
+        assert_eq!(
+            std::fs::read(dst_dir.join("bundle_dir/nested/data.bin")).expect("downloaded nested"),
+            b"nested-payload"
+        );
         assert_eq!(bridge.clear_finished_transfers().await, 1);
 
         let direct_job = TransferJob::new(

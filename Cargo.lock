@@ -4751,7 +4751,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
@@ -4772,7 +4772,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chardetng",
@@ -4797,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-favorites"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4813,7 +4813,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-gpui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4844,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-protocols"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4881,7 +4881,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-queue"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-ssh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4918,7 +4918,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-sync"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4942,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-testkit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4982,7 +4982,7 @@ dependencies = [
 
 [[package]]
 name = "rusmit-vfs"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",

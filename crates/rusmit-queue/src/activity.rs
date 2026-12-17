@@ -11,10 +11,11 @@ use rusmit_protocols::connection::{
 };
 use rusmit_protocols::protocol::{ProtocolFamily, ProtocolKind};
 use rusmit_vfs::{
-    ChecksumAlgorithm, ChecksumStream, ConflictMode, LocalFsClient, VfsPath, unique_keep_both_name,
+    ChecksumAlgorithm, ChecksumStream, ConflictMode, LocalFsClient, NodeKind, VfsPath,
+    unique_keep_both_name,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -563,7 +564,7 @@ impl ActivityQueue {
         factory: &Arc<dyn ConnectionFactory>,
         cancel: &CancellationToken,
     ) -> RusmitResult<QueueRunReport> {
-        let predicate = self.rules.compile()?;
+        let predicate = Arc::new(self.rules.compile()?);
         let mut report = QueueRunReport::default();
         let pending_indices = self.sorted_pending_indices();
         let spawn_ctx = PendingSpawnCtx {
@@ -611,7 +612,7 @@ impl ActivityQueue {
     fn triage_or_spawn_job(
         &mut self,
         idx: usize,
-        predicate: &SkipPredicate,
+        predicate: &Arc<SkipPredicate>,
         ctx: &PendingSpawnCtx,
         report: &mut QueueRunReport,
         join_set: &mut JoinSet<JobExecOutcome>,
@@ -659,6 +660,7 @@ impl ActivityQueue {
             factory: Arc::clone(&ctx.factory),
             throttle: self.throttle.clone(),
             resolver: self.conflict_resolver.clone(),
+            predicate: Arc::clone(predicate),
             progress_tx: self.progress_tx.clone(),
             max_retries: self.max_retries,
             prefer_fxp: self.prefer_fxp,
@@ -806,6 +808,7 @@ struct JobExecParams {
     factory: Arc<dyn ConnectionFactory>,
     throttle: SharedBandwidthThrottle,
     resolver: Option<Arc<dyn ConflictResolver>>,
+    predicate: Arc<SkipPredicate>,
     progress_tx: broadcast::Sender<ProgressSnapshot>,
     max_retries: u32,
     prefer_fxp: bool,
@@ -1004,12 +1007,41 @@ fn resolve_conflict(
     mode
 }
 
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const RELAY_DUPLEX_BYTES: usize = 128 * 1024;
+
 #[derive(Clone, Copy)]
 struct RemoteTarget<'a> {
     key: &'a EndpointKey,
     creds: &'a ConnectionCredentials,
     path: &'a VfsPath,
     options: &'a ConnectionOptions,
+}
+
+#[derive(Clone, Copy)]
+struct ProgressOffset {
+    base_bytes: u64,
+    overall_total: u64,
+    items_completed: u64,
+    total_items: u64,
+}
+
+impl ProgressOffset {
+    fn single_file(total_size: u64) -> Self {
+        Self {
+            base_bytes: 0,
+            overall_total: total_size,
+            items_completed: 0,
+            total_items: 1,
+        }
+    }
+}
+
+struct WorkerCtx<'a> {
+    params: &'a JobExecParams,
+    state_lock: &'a Arc<Mutex<JobState>>,
+    pause_rx: &'a mut watch::Receiver<bool>,
+    cancel: &'a CancellationToken,
 }
 
 struct StreamPumpCtx {
@@ -1020,37 +1052,385 @@ struct StreamPumpCtx {
     cancel: CancellationToken,
     bytes_done: Arc<AtomicU64>,
     bytes_per_sec: Arc<AtomicU64>,
+    offset: ProgressOffset,
 }
 
 impl StreamPumpCtx {
-    fn from_job(
-        params: &JobExecParams,
-        state_lock: &Arc<Mutex<JobState>>,
-        pause_rx: &watch::Receiver<bool>,
-        cancel: &CancellationToken,
-    ) -> Self {
+    fn from_job(ctx: &WorkerCtx<'_>, offset: ProgressOffset) -> Self {
         Self {
-            throttle: params.throttle.clone(),
-            progress_tx: params.progress_tx.clone(),
-            pause_rx: pause_rx.clone(),
-            state_lock: Arc::clone(state_lock),
-            cancel: cancel.clone(),
-            bytes_done: Arc::clone(&params.bytes_done),
-            bytes_per_sec: Arc::clone(&params.bytes_per_sec),
+            throttle: ctx.params.throttle.clone(),
+            progress_tx: ctx.params.progress_tx.clone(),
+            pause_rx: ctx.pause_rx.clone(),
+            state_lock: Arc::clone(ctx.state_lock),
+            cancel: ctx.cancel.clone(),
+            bytes_done: Arc::clone(&ctx.params.bytes_done),
+            bytes_per_sec: Arc::clone(&ctx.params.bytes_per_sec),
+            offset,
         }
     }
 
-    fn emit_progress(&self, transferred: u64, total_size: u64, bps: u64, label: &str) {
-        self.bytes_done.store(transferred, Ordering::Relaxed);
+    fn emit_progress(&self, file_transferred: u64, bps: u64, label: &str) {
+        let overall_done = self.offset.base_bytes.saturating_add(file_transferred);
+        self.bytes_done.store(overall_done, Ordering::Relaxed);
         self.bytes_per_sec.store(bps, Ordering::Relaxed);
         let _ = self.progress_tx.send(ProgressSnapshot {
-            bytes_transferred: transferred,
-            total_bytes: Some(total_size),
-            items_completed: 0,
-            total_items: Some(1),
+            bytes_transferred: overall_done,
+            total_bytes: Some(self.offset.overall_total),
+            items_completed: self.offset.items_completed,
+            total_items: Some(self.offset.total_items),
             bytes_per_second: bps,
             current_item: Some(label.to_string()),
         });
+    }
+}
+
+struct LocalFileEntry {
+    local_path: PathBuf,
+    rel_segments: Vec<String>,
+    size_bytes: u64,
+}
+
+struct LocalDirPlan {
+    rel_dirs: Vec<Vec<String>>,
+    files: Vec<LocalFileEntry>,
+    total_bytes: u64,
+}
+
+struct RemoteFileEntry {
+    remote_path: VfsPath,
+    rel_segments: Vec<String>,
+    size_bytes: u64,
+}
+
+struct RemoteDirPlan {
+    rel_dirs: Vec<Vec<String>>,
+    files: Vec<RemoteFileEntry>,
+    total_bytes: u64,
+}
+
+struct UploadFileSpec<'a> {
+    src_local: &'a Path,
+    target_remote: &'a VfsPath,
+    byte_offset: u64,
+    total_size: u64,
+    progress: ProgressOffset,
+}
+
+struct DownloadFileSpec<'a> {
+    remote_path: &'a VfsPath,
+    target_local: &'a Path,
+    byte_offset: u64,
+    total_size: u64,
+    progress: ProgressOffset,
+}
+
+struct RelayFileSpec<'a> {
+    src: RemoteTarget<'a>,
+    dst: RemoteTarget<'a>,
+    total_size: u64,
+    progress: ProgressOffset,
+}
+
+fn is_safe_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn join_vfs_segments(base: &VfsPath, segments: &[String]) -> RusmitResult<VfsPath> {
+    let mut cur = base.clone();
+    for seg in segments {
+        cur = cur.join(seg)?;
+    }
+    Ok(cur)
+}
+
+fn join_local_segments(base: &Path, segments: &[String]) -> PathBuf {
+    let mut cur = base.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+    }
+    cur
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+    }
+    None
+}
+
+fn is_descendant_dir(src: &Path, dst: &Path) -> bool {
+    let (Some(c_src), Some(c_dst)) = (canonicalize_best_effort(src), canonicalize_best_effort(dst))
+    else {
+        return false;
+    };
+    c_dst != c_src && c_dst.starts_with(&c_src)
+}
+
+async fn collect_local_dir_plan(
+    root: &Path,
+    predicate: &SkipPredicate,
+    cancel: &CancellationToken,
+) -> RusmitResult<LocalDirPlan> {
+    let mut plan = LocalDirPlan {
+        rel_dirs: Vec::new(),
+        files: Vec::new(),
+        total_bytes: 0,
+    };
+    let mut visited = HashSet::new();
+    if let Ok(canon) = tokio::fs::canonicalize(root).await {
+        visited.insert(canon);
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), Vec::<String>::new()));
+
+    while let Some((cur_dir, rel_segs)) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("local folder scan cancelled"));
+        }
+        let mut entries = Vec::new();
+        let mut rd = tokio::fs::read_dir(&cur_dir).await?;
+        while let Some(entry) = rd.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_safe_entry_name(&name) {
+                entries.push((name, entry.path()));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, entry_path) in entries {
+            let sym_meta = tokio::fs::symlink_metadata(&entry_path).await?;
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let meta = if is_symlink {
+                match tokio::fs::metadata(&entry_path).await {
+                    Ok(m) if !m.is_dir() => m,
+                    _ => continue,
+                }
+            } else {
+                sym_meta
+            };
+
+            let mut child_rel = rel_segs.clone();
+            child_rel.push(name.clone());
+            let rel_str = child_rel.join("/");
+            let size_hint = if meta.is_file() { meta.len() } else { 0 };
+            if predicate.matches(&name, &rel_str, size_hint) == SkipDecision::Skip {
+                continue;
+            }
+
+            if meta.is_dir() {
+                if let Ok(canon) = tokio::fs::canonicalize(&entry_path).await
+                    && !visited.insert(canon)
+                {
+                    continue;
+                }
+                plan.rel_dirs.push(child_rel.clone());
+                queue.push_back((entry_path, child_rel));
+            } else if meta.is_file() {
+                plan.total_bytes = plan.total_bytes.saturating_add(size_hint);
+                plan.files.push(LocalFileEntry {
+                    local_path: entry_path,
+                    rel_segments: child_rel,
+                    size_bytes: size_hint,
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
+
+async fn collect_remote_dir_plan(
+    conn: &dyn RemoteConnection,
+    root: &VfsPath,
+    predicate: &SkipPredicate,
+    cancel: &CancellationToken,
+) -> RusmitResult<RemoteDirPlan> {
+    let mut plan = RemoteDirPlan {
+        rel_dirs: Vec::new(),
+        files: Vec::new(),
+        total_bytes: 0,
+    };
+    let mut visited = HashSet::new();
+    visited.insert(root.as_str().to_string());
+    let mut queue = VecDeque::new();
+    queue.push_back((root.clone(), Vec::<String>::new()));
+
+    while let Some((cur_dir, rel_segs)) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("remote folder scan cancelled"));
+        }
+        let mut entries = conn.list_dir(&cur_dir, cancel).await?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for node in entries {
+            if !is_safe_entry_name(&node.name) {
+                continue;
+            }
+            let mut child_rel = rel_segs.clone();
+            child_rel.push(node.name.clone());
+            let rel_str = child_rel.join("/");
+            let size_hint = if node.kind == NodeKind::File {
+                node.size_bytes
+            } else {
+                0
+            };
+            if predicate.matches(&node.name, &rel_str, size_hint) == SkipDecision::Skip {
+                continue;
+            }
+
+            if node.kind.is_folder_like() {
+                if visited.insert(node.path.as_str().to_string()) {
+                    plan.rel_dirs.push(child_rel.clone());
+                    queue.push_back((node.path, child_rel));
+                }
+            } else if node.kind == NodeKind::File {
+                plan.total_bytes = plan.total_bytes.saturating_add(node.size_bytes);
+                plan.files.push(RemoteFileEntry {
+                    remote_path: node.path,
+                    rel_segments: child_rel,
+                    size_bytes: node.size_bytes,
+                });
+            }
+        }
+    }
+    Ok(plan)
+}
+
+async fn ensure_remote_dir(
+    conn: &dyn RemoteConnection,
+    dir: &VfsPath,
+    overwrite_file: bool,
+    cancel: &CancellationToken,
+) -> RusmitResult<()> {
+    if dir.is_root() {
+        return Ok(());
+    }
+    match conn.stat(dir, cancel).await {
+        Ok(node) if node.kind.is_folder_like() => Ok(()),
+        Ok(_) if overwrite_file => {
+            conn.delete(dir, cancel).await?;
+            conn.mkdir(dir, None, cancel).await
+        }
+        Ok(_) => Err(RusmitError::already_exists(format!(
+            "remote path exists and is not a folder: {dir}"
+        ))),
+        Err(err) if err.kind == ErrorKind::NotFound => match conn.mkdir(dir, None, cancel).await {
+            Ok(()) => Ok(()),
+            Err(me) if me.kind == ErrorKind::AlreadyExists => Ok(()),
+            Err(me) => match conn.stat(dir, cancel).await {
+                Ok(node) if node.kind.is_folder_like() => Ok(()),
+                _ => Err(me),
+            },
+        },
+        Err(err) => Err(err),
+    }
+}
+
+async fn resolve_remote_dir_target(
+    conn: &dyn RemoteConnection,
+    remote_dst: &VfsPath,
+    effective_mode: ConflictMode,
+    cancel: &CancellationToken,
+) -> RusmitResult<Option<(VfsPath, ConflictMode)>> {
+    let existing = match conn.stat(remote_dst, cancel).await {
+        Ok(node) => node,
+        Err(err) if err.kind == ErrorKind::NotFound => {
+            return Ok(Some((remote_dst.clone(), effective_mode)));
+        }
+        Err(err) => return Err(err),
+    };
+    match effective_mode {
+        ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+            "remote folder target exists: {remote_dst}"
+        ))),
+        ConflictMode::Skip => Ok(None),
+        ConflictMode::KeepBoth => {
+            let parent = remote_dst.parent().unwrap_or_else(VfsPath::root);
+            let siblings = conn.list_dir(&parent, cancel).await.unwrap_or_default();
+            let names = siblings.into_iter().map(|n| n.name).collect();
+            let desired = remote_dst.file_name().unwrap_or("folder");
+            let unique = unique_keep_both_name(desired, &names);
+            Ok(Some((parent.join(&unique)?, ConflictMode::Overwrite)))
+        }
+        ConflictMode::Overwrite => {
+            if !existing.kind.is_folder_like() {
+                conn.delete(remote_dst, cancel).await?;
+            }
+            Ok(Some((remote_dst.clone(), ConflictMode::Overwrite)))
+        }
+        ConflictMode::Resume => {
+            if !existing.kind.is_folder_like() {
+                return Err(RusmitError::already_exists(format!(
+                    "cannot resume folder over remote file: {remote_dst}"
+                )));
+            }
+            Ok(Some((remote_dst.clone(), ConflictMode::Resume)))
+        }
+    }
+}
+
+async fn resolve_local_dir_target(
+    dst_local: &Path,
+    effective_mode: ConflictMode,
+) -> RusmitResult<Option<(PathBuf, ConflictMode)>> {
+    let Ok(existing_meta) = tokio::fs::symlink_metadata(dst_local).await else {
+        return Ok(Some((dst_local.to_path_buf(), effective_mode)));
+    };
+    match effective_mode {
+        ConflictMode::Ask => Err(RusmitError::already_exists(format!(
+            "local folder target exists: {}",
+            dst_local.display()
+        ))),
+        ConflictMode::Skip => Ok(None),
+        ConflictMode::KeepBoth => {
+            let parent = dst_local
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let existing_names = collect_local_sibling_names(parent).await;
+            let desired = dst_local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "folder".to_string());
+            Ok(Some((
+                parent.join(unique_keep_both_name(&desired, &existing_names)),
+                ConflictMode::Overwrite,
+            )))
+        }
+        ConflictMode::Overwrite => {
+            if !existing_meta.is_dir() {
+                tokio::fs::remove_file(dst_local).await?;
+            }
+            Ok(Some((dst_local.to_path_buf(), ConflictMode::Overwrite)))
+        }
+        ConflictMode::Resume => {
+            if !existing_meta.is_dir() {
+                return Err(RusmitError::already_exists(format!(
+                    "cannot resume folder over local file: {}",
+                    dst_local.display()
+                )));
+            }
+            Ok(Some((dst_local.to_path_buf(), ConflictMode::Resume)))
+        }
     }
 }
 
@@ -1092,9 +1472,15 @@ async fn execute_single_attempt(
     pause_rx: &mut watch::Receiver<bool>,
     cancel: &CancellationToken,
 ) -> RusmitResult<(u64, Option<String>, bool)> {
+    let mut ctx = WorkerCtx {
+        params,
+        state_lock,
+        pause_rx,
+        cancel,
+    };
     match (&params.source, &params.destination) {
         (TransferEndpoint::Local(src_local), TransferEndpoint::Local(dst_local)) => {
-            execute_local_to_local(params, state_lock, src_local, dst_local, cancel).await
+            execute_local_to_local(&mut ctx, src_local, dst_local).await
         }
         (
             TransferEndpoint::Local(src_local),
@@ -1111,7 +1497,7 @@ async fn execute_single_attempt(
                 path,
                 options,
             };
-            execute_local_to_remote(params, state_lock, pause_rx, src_local, dst, cancel).await
+            execute_local_to_remote(&mut ctx, src_local, dst).await
         }
         (
             TransferEndpoint::Remote {
@@ -1128,7 +1514,7 @@ async fn execute_single_attempt(
                 path,
                 options,
             };
-            execute_remote_to_local(params, state_lock, pause_rx, src, dst_local, cancel).await
+            execute_remote_to_local(&mut ctx, src, dst_local).await
         }
         (
             TransferEndpoint::Remote {
@@ -1156,36 +1542,58 @@ async fn execute_single_attempt(
                 path: dst_path,
                 options: dst_opts,
             };
-            execute_server_to_server(params, state_lock, pause_rx, src, dst, cancel).await
+            execute_server_to_server(&mut ctx, src, dst).await
         }
     }
 }
 
 async fn execute_local_to_local(
-    params: &JobExecParams,
-    state_lock: &Arc<Mutex<JobState>>,
+    ctx: &mut WorkerCtx<'_>,
     src_local: &Path,
     dst_local: &Path,
-    cancel: &CancellationToken,
 ) -> RusmitResult<(u64, Option<String>, bool)> {
-    if let Ok(meta) = tokio::fs::metadata(src_local).await
-        && meta.is_file()
-    {
-        params.total_bytes.store(meta.len(), Ordering::Relaxed);
+    let meta = tokio::fs::metadata(src_local).await?;
+    let is_dir = meta.is_dir();
+    if is_dir && is_descendant_dir(src_local, dst_local) {
+        return Err(RusmitError::invalid_path(format!(
+            "cannot copy folder '{}' into itself ('{}')",
+            src_local.display(),
+            dst_local.display()
+        )));
     }
-    if let Ok(mut st) = state_lock.lock() {
+    let expected_bytes = if is_dir {
+        collect_local_dir_plan(src_local, &SkipPredicate::default(), ctx.cancel)
+            .await?
+            .total_bytes
+    } else {
+        meta.len()
+    };
+    ctx.params
+        .total_bytes
+        .store(expected_bytes, Ordering::Relaxed);
+    if let Ok(mut st) = ctx.state_lock.lock() {
         *st = JobState::Running;
     }
     let effective_mode = resolve_conflict(
-        params.conflict_mode,
-        &params.dest_path,
-        params.resolver.as_ref(),
+        ctx.params.conflict_mode,
+        &ctx.params.dest_path,
+        ctx.params.resolver.as_ref(),
     );
     let copied = LocalFsClient
-        .copy_file_or_dir_to(src_local, dst_local, effective_mode, cancel)
+        .copy_file_or_dir_to(src_local, dst_local, effective_mode, ctx.cancel)
         .await?;
-    let bytes = copied.map(|n| n.size_bytes).unwrap_or(0);
-    params.bytes_done.store(bytes, Ordering::Relaxed);
+    let bytes = match copied {
+        Some(node) if is_dir => {
+            let dest_path = PathBuf::from(node.path.as_str());
+            collect_local_dir_plan(&dest_path, &SkipPredicate::default(), ctx.cancel)
+                .await
+                .map(|p| p.total_bytes)
+                .unwrap_or(expected_bytes)
+        }
+        Some(node) => node.size_bytes,
+        None => 0,
+    };
+    ctx.params.bytes_done.store(bytes, Ordering::Relaxed);
     Ok((bytes, None, false))
 }
 
@@ -1227,7 +1635,6 @@ async fn resolve_remote_upload_target(
 async fn pump_local_file_to_writer(
     src_path: PathBuf,
     byte_offset: u64,
-    total_size: u64,
     item_label: String,
     mut duplex_writer: tokio::io::DuplexStream,
     mut io_ctx: StreamPumpCtx,
@@ -1236,10 +1643,13 @@ async fn pump_local_file_to_writer(
     if byte_offset > 0 {
         file.seek(std::io::SeekFrom::Start(byte_offset)).await?;
     }
-    io_ctx.bytes_done.store(byte_offset, Ordering::Relaxed);
+    io_ctx.bytes_done.store(
+        io_ctx.offset.base_bytes.saturating_add(byte_offset),
+        Ordering::Relaxed,
+    );
     let started_at = Instant::now();
     let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut transferred = byte_offset;
     loop {
         wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
@@ -1261,64 +1671,35 @@ async fn pump_local_file_to_writer(
             transferred.saturating_sub(byte_offset),
             started_at.elapsed(),
         );
-        io_ctx.emit_progress(transferred, total_size, bps, &item_label);
+        io_ctx.emit_progress(transferred, bps, &item_label);
     }
     duplex_writer.shutdown().await?;
     Ok((transferred - byte_offset, hasher.finalize_hex()))
 }
 
-async fn execute_local_to_remote(
-    params: &JobExecParams,
-    state_lock: &Arc<Mutex<JobState>>,
-    pause_rx: &mut watch::Receiver<bool>,
-    src_local: &Path,
-    dst: RemoteTarget<'_>,
-    cancel: &CancellationToken,
-) -> RusmitResult<(u64, Option<String>, bool)> {
-    let total_size = tokio::fs::metadata(src_local).await?.len();
-    params.total_bytes.store(total_size, Ordering::Relaxed);
-    let mut conn = params
-        .pool
-        .acquire_connection_with_options(
-            dst.key,
-            dst.creds,
-            dst.options,
-            None,
-            params.factory.as_ref(),
-            cancel,
-        )
-        .await?;
-
-    if let Ok(mut st) = state_lock.lock() {
-        *st = JobState::Running;
-    }
-
-    let effective_mode = resolve_conflict(params.conflict_mode, dst.path, params.resolver.as_ref());
-    let Some((target_remote, byte_offset)) =
-        resolve_remote_upload_target(&*conn, dst.path, total_size, effective_mode, cancel).await?
-    else {
-        return Ok((0, None, false));
-    };
-
+async fn upload_single_local_file(
+    conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    spec: &UploadFileSpec<'_>,
+) -> RusmitResult<(u64, String)> {
     let req = TransferRequest {
-        remote_path: target_remote.clone(),
-        byte_offset,
-        total_size: Some(total_size),
+        remote_path: spec.target_remote.clone(),
+        byte_offset: spec.byte_offset,
+        total_size: Some(spec.total_size),
         gzipped: false,
     };
     req.validate()?;
 
-    let (duplex_writer, mut duplex_reader) = tokio::io::duplex(256 * 1024);
-    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
+    let (duplex_writer, mut duplex_reader) = tokio::io::duplex(STREAM_CHUNK_BYTES);
+    let io_ctx = StreamPumpCtx::from_job(ctx, spec.progress);
     let pump_fut = pump_local_file_to_writer(
-        src_local.to_path_buf(),
-        byte_offset,
-        total_size,
-        target_remote.as_str().to_string(),
+        spec.src_local.to_path_buf(),
+        spec.byte_offset,
+        spec.target_remote.as_str().to_string(),
         duplex_writer,
         io_ctx,
     );
-    let upload_fut = stream_upload_to_conn(&*conn, &req, &mut duplex_reader, cancel);
+    let upload_fut = stream_upload_to_conn(&**conn, &req, &mut duplex_reader, ctx.cancel);
     let (pump_res, upload_res) = tokio::join!(pump_fut, upload_fut);
     let uploaded = match upload_res {
         Ok(n) => n,
@@ -1330,11 +1711,138 @@ async fn execute_local_to_remote(
         }
     };
     let (_, digest) = pump_res?;
+    Ok((uploaded, digest))
+}
+
+async fn execute_local_dir_to_remote(
+    conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    src_local: &Path,
+    dst_path: &VfsPath,
+    effective_mode: ConflictMode,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let Some((target_root, child_mode)) =
+        resolve_remote_dir_target(&**conn, dst_path, effective_mode, ctx.cancel).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let plan = collect_local_dir_plan(src_local, &ctx.params.predicate, ctx.cancel).await?;
+    ctx.params
+        .total_bytes
+        .store(plan.total_bytes, Ordering::Relaxed);
+    let overwrite_dirs = child_mode == ConflictMode::Overwrite;
+    ensure_remote_dir(&**conn, &target_root, overwrite_dirs, ctx.cancel).await?;
+
+    for rel_dir in &plan.rel_dirs {
+        wait_if_paused(ctx.pause_rx, ctx.state_lock, ctx.cancel).await?;
+        let remote_sub = join_vfs_segments(&target_root, rel_dir)?;
+        ensure_remote_dir(&**conn, &remote_sub, overwrite_dirs, ctx.cancel).await?;
+    }
+
+    let total_items = plan.files.len().max(1) as u64;
+    let mut cumulative_bytes = 0u64;
+    let mut uploaded_bytes = 0u64;
+
+    for (idx, entry) in plan.files.iter().enumerate() {
+        wait_if_paused(ctx.pause_rx, ctx.state_lock, ctx.cancel).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("folder upload cancelled"));
+        }
+        let remote_file = join_vfs_segments(&target_root, &entry.rel_segments)?;
+        let Some((target_file, byte_offset)) = resolve_remote_upload_target(
+            &**conn,
+            &remote_file,
+            entry.size_bytes,
+            child_mode,
+            ctx.cancel,
+        )
+        .await?
+        else {
+            cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+            ctx.params
+                .bytes_done
+                .store(cumulative_bytes, Ordering::Relaxed);
+            continue;
+        };
+        let spec = UploadFileSpec {
+            src_local: &entry.local_path,
+            target_remote: &target_file,
+            byte_offset,
+            total_size: entry.size_bytes,
+            progress: ProgressOffset {
+                base_bytes: cumulative_bytes,
+                overall_total: plan.total_bytes,
+                items_completed: idx as u64,
+                total_items,
+            },
+        };
+        let (uploaded, _) = upload_single_local_file(conn, ctx, &spec).await?;
+        uploaded_bytes = uploaded_bytes.saturating_add(uploaded);
+        cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+        ctx.params
+            .bytes_done
+            .store(cumulative_bytes, Ordering::Relaxed);
+    }
+
+    Ok((uploaded_bytes, None, false))
+}
+
+async fn execute_local_to_remote(
+    ctx: &mut WorkerCtx<'_>,
+    src_local: &Path,
+    dst: RemoteTarget<'_>,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let src_meta = tokio::fs::metadata(src_local).await?;
+    let mut conn = ctx
+        .params
+        .pool
+        .acquire_connection_with_options(
+            dst.key,
+            dst.creds,
+            dst.options,
+            None,
+            ctx.params.factory.as_ref(),
+            ctx.cancel,
+        )
+        .await?;
+
+    if let Ok(mut st) = ctx.state_lock.lock() {
+        *st = JobState::Running;
+    }
+
+    let effective_mode = resolve_conflict(
+        ctx.params.conflict_mode,
+        dst.path,
+        ctx.params.resolver.as_ref(),
+    );
+    if src_meta.is_dir() {
+        return execute_local_dir_to_remote(&mut conn, ctx, src_local, dst.path, effective_mode)
+            .await;
+    }
+
+    let total_size = src_meta.len();
+    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+    let Some((target_remote, byte_offset)) =
+        resolve_remote_upload_target(&*conn, dst.path, total_size, effective_mode, ctx.cancel)
+            .await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let spec = UploadFileSpec {
+        src_local,
+        target_remote: &target_remote,
+        byte_offset,
+        total_size,
+        progress: ProgressOffset::single_file(total_size),
+    };
+    let (uploaded, digest) = upload_single_local_file(&mut conn, ctx, &spec).await?;
     Ok((uploaded, Some(digest), false))
 }
 
-async fn collect_local_sibling_names(parent: &Path) -> std::collections::HashSet<String> {
-    let mut existing_names = std::collections::HashSet::new();
+async fn collect_local_sibling_names(parent: &Path) -> HashSet<String> {
+    let mut existing_names = HashSet::new();
     let Ok(mut rd) = tokio::fs::read_dir(parent).await else {
         return existing_names;
     };
@@ -1390,7 +1898,6 @@ async fn sink_reader_to_local_file(
     part_path: PathBuf,
     is_resume: bool,
     byte_offset: u64,
-    total_size: u64,
     item_label: String,
     mut duplex_reader: tokio::io::DuplexStream,
     mut io_ctx: StreamPumpCtx,
@@ -1404,10 +1911,13 @@ async fn sink_reader_to_local_file(
     } else {
         tokio::fs::File::create(&part_path).await?
     };
-    io_ctx.bytes_done.store(byte_offset, Ordering::Relaxed);
+    io_ctx.bytes_done.store(
+        io_ctx.offset.base_bytes.saturating_add(byte_offset),
+        Ordering::Relaxed,
+    );
     let started_at = Instant::now();
     let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut received = 0u64;
     loop {
         wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
@@ -1426,74 +1936,44 @@ async fn sink_reader_to_local_file(
         out_file.write_all(&buf[..n]).await?;
         received += n as u64;
         let bps = compute_bps(received, started_at.elapsed());
-        io_ctx.emit_progress(byte_offset + received, total_size, bps, &item_label);
+        io_ctx.emit_progress(byte_offset + received, bps, &item_label);
     }
     out_file.flush().await?;
     out_file.sync_all().await?;
     Ok((received, hasher.finalize_hex()))
 }
 
-async fn execute_remote_to_local(
-    params: &JobExecParams,
-    state_lock: &Arc<Mutex<JobState>>,
-    pause_rx: &mut watch::Receiver<bool>,
-    src: RemoteTarget<'_>,
-    dst_local: &Path,
-    cancel: &CancellationToken,
+async fn download_single_remote_file(
+    conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    spec: &DownloadFileSpec<'_>,
 ) -> RusmitResult<(u64, Option<String>, bool)> {
-    let mut conn = params
-        .pool
-        .acquire_connection_with_options(
-            src.key,
-            src.creds,
-            src.options,
-            None,
-            params.factory.as_ref(),
-            cancel,
-        )
-        .await?;
-
-    if let Ok(mut st) = state_lock.lock() {
-        *st = JobState::Running;
-    }
-
-    let total_size = conn.stat(src.path, cancel).await?.size_bytes;
-    params.total_bytes.store(total_size, Ordering::Relaxed);
-
-    let effective_mode = resolve_conflict(
-        params.conflict_mode,
-        &params.dest_path,
-        params.resolver.as_ref(),
-    );
-    let Some((target_local, byte_offset)) =
-        resolve_local_download_target(dst_local, total_size, effective_mode).await?
-    else {
-        return Ok((0, None, false));
-    };
-
-    if let Some(parent) = target_local.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = spec
+        .target_local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         tokio::fs::create_dir_all(parent).await?;
     }
 
     let req = TransferRequest {
-        remote_path: src.path.clone(),
-        byte_offset,
-        total_size: Some(total_size),
+        remote_path: spec.remote_path.clone(),
+        byte_offset: spec.byte_offset,
+        total_size: Some(spec.total_size),
         gzipped: false,
     };
     req.validate()?;
 
-    let is_resume = byte_offset > 0;
-    let part_path = local_part_path(&target_local, is_resume);
-    let (mut duplex_writer, duplex_reader) = tokio::io::duplex(256 * 1024);
-    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
-    let download_fut = stream_download_from_conn(&*conn, &req, &mut duplex_writer, cancel);
+    let is_resume = spec.byte_offset > 0;
+    let part_path = local_part_path(spec.target_local, is_resume);
+    let (mut duplex_writer, duplex_reader) = tokio::io::duplex(STREAM_CHUNK_BYTES);
+    let io_ctx = StreamPumpCtx::from_job(ctx, spec.progress);
+    let download_fut = stream_download_from_conn(&**conn, &req, &mut duplex_writer, ctx.cancel);
     let sink_fut = sink_reader_to_local_file(
         part_path.clone(),
         is_resume,
-        byte_offset,
-        total_size,
-        src.path.as_str().to_string(),
+        spec.byte_offset,
+        spec.remote_path.as_str().to_string(),
         duplex_reader,
         io_ctx,
     );
@@ -1502,12 +1982,130 @@ async fn execute_remote_to_local(
     finalize_remote_to_local(
         dl_res,
         sink_res,
-        &mut conn,
+        conn,
         &part_path,
-        &target_local,
+        spec.target_local,
         is_resume,
     )
     .await
+}
+
+async fn execute_remote_dir_to_local(
+    conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    src_path: &VfsPath,
+    dst_local: &Path,
+    effective_mode: ConflictMode,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let Some((target_root, child_mode)) =
+        resolve_local_dir_target(dst_local, effective_mode).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let plan =
+        collect_remote_dir_plan(&**conn, src_path, &ctx.params.predicate, ctx.cancel).await?;
+    ctx.params
+        .total_bytes
+        .store(plan.total_bytes, Ordering::Relaxed);
+    tokio::fs::create_dir_all(&target_root).await?;
+
+    for rel_dir in &plan.rel_dirs {
+        let local_sub = join_local_segments(&target_root, rel_dir);
+        tokio::fs::create_dir_all(&local_sub).await?;
+    }
+
+    let total_items = plan.files.len().max(1) as u64;
+    let mut cumulative_bytes = 0u64;
+    let mut downloaded_bytes = 0u64;
+
+    for (idx, entry) in plan.files.iter().enumerate() {
+        wait_if_paused(ctx.pause_rx, ctx.state_lock, ctx.cancel).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("folder download cancelled"));
+        }
+        let local_file = join_local_segments(&target_root, &entry.rel_segments);
+        let Some((target_file, byte_offset)) =
+            resolve_local_download_target(&local_file, entry.size_bytes, child_mode).await?
+        else {
+            cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+            ctx.params
+                .bytes_done
+                .store(cumulative_bytes, Ordering::Relaxed);
+            continue;
+        };
+        let spec = DownloadFileSpec {
+            remote_path: &entry.remote_path,
+            target_local: &target_file,
+            byte_offset,
+            total_size: entry.size_bytes,
+            progress: ProgressOffset {
+                base_bytes: cumulative_bytes,
+                overall_total: plan.total_bytes,
+                items_completed: idx as u64,
+                total_items,
+            },
+        };
+        let (bytes, _, _) = download_single_remote_file(conn, ctx, &spec).await?;
+        downloaded_bytes = downloaded_bytes.saturating_add(bytes);
+        cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+        ctx.params
+            .bytes_done
+            .store(cumulative_bytes, Ordering::Relaxed);
+    }
+
+    Ok((downloaded_bytes, None, false))
+}
+
+async fn execute_remote_to_local(
+    ctx: &mut WorkerCtx<'_>,
+    src: RemoteTarget<'_>,
+    dst_local: &Path,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let mut conn = ctx
+        .params
+        .pool
+        .acquire_connection_with_options(
+            src.key,
+            src.creds,
+            src.options,
+            None,
+            ctx.params.factory.as_ref(),
+            ctx.cancel,
+        )
+        .await?;
+
+    if let Ok(mut st) = ctx.state_lock.lock() {
+        *st = JobState::Running;
+    }
+
+    let src_node = conn.stat(src.path, ctx.cancel).await?;
+    let effective_mode = resolve_conflict(
+        ctx.params.conflict_mode,
+        &ctx.params.dest_path,
+        ctx.params.resolver.as_ref(),
+    );
+    if src_node.kind.is_folder_like() {
+        return execute_remote_dir_to_local(&mut conn, ctx, src.path, dst_local, effective_mode)
+            .await;
+    }
+
+    let total_size = src_node.size_bytes;
+    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+    let Some((target_local, byte_offset)) =
+        resolve_local_download_target(dst_local, total_size, effective_mode).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let spec = DownloadFileSpec {
+        remote_path: src.path,
+        target_local: &target_local,
+        byte_offset,
+        total_size,
+        progress: ProgressOffset::single_file(total_size),
+    };
+    download_single_remote_file(&mut conn, ctx, &spec).await
 }
 
 fn local_part_path(target_local: &Path, is_resume: bool) -> PathBuf {
@@ -1586,7 +2184,6 @@ async fn try_fxp_server_to_server(
 }
 
 async fn relay_duplex_streams(
-    total_size: u64,
     item_label: String,
     mut dl_rx: tokio::io::DuplexStream,
     mut ul_tx: tokio::io::DuplexStream,
@@ -1594,7 +2191,7 @@ async fn relay_duplex_streams(
 ) -> RusmitResult<(u64, String)> {
     let started_at = Instant::now();
     let mut hasher = ChecksumStream::new(ChecksumAlgorithm::Sha256);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut relayed = 0u64;
     loop {
         wait_if_paused(&mut io_ctx.pause_rx, &io_ctx.state_lock, &io_ctx.cancel).await?;
@@ -1617,84 +2214,52 @@ async fn relay_duplex_streams(
         ul_tx.write_all(&buf[..n]).await?;
         relayed += n as u64;
         let bps = compute_bps(relayed, started_at.elapsed());
-        io_ctx.emit_progress(relayed, total_size, bps, &item_label);
+        io_ctx.emit_progress(relayed, bps, &item_label);
     }
     ul_tx.shutdown().await?;
     Ok((relayed, hasher.finalize_hex()))
 }
 
-async fn execute_server_to_server(
-    params: &JobExecParams,
-    state_lock: &Arc<Mutex<JobState>>,
-    pause_rx: &mut watch::Receiver<bool>,
-    src: RemoteTarget<'_>,
-    dst: RemoteTarget<'_>,
-    cancel: &CancellationToken,
+async fn relay_single_remote_file(
+    src_conn: &mut PooledConnection,
+    dst_conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    spec: &RelayFileSpec<'_>,
 ) -> RusmitResult<(u64, Option<String>, bool)> {
-    let mut src_conn = params
-        .pool
-        .acquire_connection_with_options(
-            src.key,
-            src.creds,
-            src.options,
-            None,
-            params.factory.as_ref(),
-            cancel,
-        )
-        .await?;
-    let mut dst_conn = params
-        .pool
-        .acquire_connection_with_options(
-            dst.key,
-            dst.creds,
-            dst.options,
-            None,
-            params.factory.as_ref(),
-            cancel,
-        )
-        .await?;
-
-    if let Ok(mut st) = state_lock.lock() {
-        *st = JobState::Running;
-    }
-
     if let Some(fxp_res) = try_fxp_server_to_server(
-        params.prefer_fxp,
-        &mut src_conn,
-        &mut dst_conn,
-        src,
-        dst,
-        cancel,
+        ctx.params.prefer_fxp,
+        src_conn,
+        dst_conn,
+        spec.src,
+        spec.dst,
+        ctx.cancel,
     )
     .await
     {
         return Ok((fxp_res?, None, true));
     }
 
-    let total_size = src_conn.stat(src.path, cancel).await?.size_bytes;
-    params.total_bytes.store(total_size, Ordering::Relaxed);
-
     let dl_req = TransferRequest {
-        remote_path: src.path.clone(),
+        remote_path: spec.src.path.clone(),
         byte_offset: 0,
-        total_size: Some(total_size),
+        total_size: Some(spec.total_size),
         gzipped: false,
     };
     let ul_req = TransferRequest {
-        remote_path: dst.path.clone(),
+        remote_path: spec.dst.path.clone(),
         byte_offset: 0,
-        total_size: Some(total_size),
+        total_size: Some(spec.total_size),
         gzipped: false,
     };
 
-    let (mut dl_tx, dl_rx) = tokio::io::duplex(128 * 1024);
-    let (ul_tx, mut ul_rx) = tokio::io::duplex(128 * 1024);
-    let io_ctx = StreamPumpCtx::from_job(params, state_lock, pause_rx, cancel);
-    let item_label = format!("{} -> {}", src.path, dst.path);
+    let (mut dl_tx, dl_rx) = tokio::io::duplex(RELAY_DUPLEX_BYTES);
+    let (ul_tx, mut ul_rx) = tokio::io::duplex(RELAY_DUPLEX_BYTES);
+    let io_ctx = StreamPumpCtx::from_job(ctx, spec.progress);
+    let item_label = format!("{} -> {}", spec.src.path, spec.dst.path);
 
-    let download_fut = stream_download_from_conn(&*src_conn, &dl_req, &mut dl_tx, cancel);
-    let relay_fut = relay_duplex_streams(total_size, item_label, dl_rx, ul_tx, io_ctx);
-    let upload_fut = stream_upload_to_conn(&*dst_conn, &ul_req, &mut ul_rx, cancel);
+    let download_fut = stream_download_from_conn(&**src_conn, &dl_req, &mut dl_tx, ctx.cancel);
+    let relay_fut = relay_duplex_streams(item_label, dl_rx, ul_tx, io_ctx);
+    let upload_fut = stream_upload_to_conn(&**dst_conn, &ul_req, &mut ul_rx, ctx.cancel);
 
     let (dl_res, relay_res, ul_res) = tokio::join!(download_fut, relay_fut, upload_fut);
     if let Err(e) = dl_res {
@@ -1711,6 +2276,145 @@ async fn execute_server_to_server(
     }
     let (relayed, digest) = relay_res?;
     Ok((relayed, Some(digest), false))
+}
+
+async fn execute_remote_dir_to_remote(
+    src_conn: &mut PooledConnection,
+    dst_conn: &mut PooledConnection,
+    ctx: &mut WorkerCtx<'_>,
+    src: RemoteTarget<'_>,
+    dst: RemoteTarget<'_>,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let effective_mode = resolve_conflict(
+        ctx.params.conflict_mode,
+        dst.path,
+        ctx.params.resolver.as_ref(),
+    );
+    let Some((target_root, child_mode)) =
+        resolve_remote_dir_target(&**dst_conn, dst.path, effective_mode, ctx.cancel).await?
+    else {
+        return Ok((0, None, false));
+    };
+
+    let plan =
+        collect_remote_dir_plan(&**src_conn, src.path, &ctx.params.predicate, ctx.cancel).await?;
+    ctx.params
+        .total_bytes
+        .store(plan.total_bytes, Ordering::Relaxed);
+    let overwrite_dirs = child_mode == ConflictMode::Overwrite;
+    ensure_remote_dir(&**dst_conn, &target_root, overwrite_dirs, ctx.cancel).await?;
+
+    for rel_dir in &plan.rel_dirs {
+        wait_if_paused(ctx.pause_rx, ctx.state_lock, ctx.cancel).await?;
+        let remote_sub = join_vfs_segments(&target_root, rel_dir)?;
+        ensure_remote_dir(&**dst_conn, &remote_sub, overwrite_dirs, ctx.cancel).await?;
+    }
+
+    let total_items = plan.files.len().max(1) as u64;
+    let mut cumulative_bytes = 0u64;
+    let mut transferred_bytes = 0u64;
+    let mut any_fxp = false;
+
+    for (idx, entry) in plan.files.iter().enumerate() {
+        wait_if_paused(ctx.pause_rx, ctx.state_lock, ctx.cancel).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("folder server relay cancelled"));
+        }
+        let remote_dst_file = join_vfs_segments(&target_root, &entry.rel_segments)?;
+        let Some((target_file, _)) = resolve_remote_upload_target(
+            &**dst_conn,
+            &remote_dst_file,
+            entry.size_bytes,
+            child_mode,
+            ctx.cancel,
+        )
+        .await?
+        else {
+            cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+            ctx.params
+                .bytes_done
+                .store(cumulative_bytes, Ordering::Relaxed);
+            continue;
+        };
+        let file_src = RemoteTarget {
+            path: &entry.remote_path,
+            ..src
+        };
+        let file_dst = RemoteTarget {
+            path: &target_file,
+            ..dst
+        };
+        let spec = RelayFileSpec {
+            src: file_src,
+            dst: file_dst,
+            total_size: entry.size_bytes,
+            progress: ProgressOffset {
+                base_bytes: cumulative_bytes,
+                overall_total: plan.total_bytes,
+                items_completed: idx as u64,
+                total_items,
+            },
+        };
+        let (bytes, _, used_fxp) = relay_single_remote_file(src_conn, dst_conn, ctx, &spec).await?;
+        transferred_bytes = transferred_bytes.saturating_add(bytes);
+        any_fxp |= used_fxp;
+        cumulative_bytes = cumulative_bytes.saturating_add(entry.size_bytes);
+        ctx.params
+            .bytes_done
+            .store(cumulative_bytes, Ordering::Relaxed);
+    }
+
+    Ok((transferred_bytes, None, any_fxp))
+}
+
+async fn execute_server_to_server(
+    ctx: &mut WorkerCtx<'_>,
+    src: RemoteTarget<'_>,
+    dst: RemoteTarget<'_>,
+) -> RusmitResult<(u64, Option<String>, bool)> {
+    let mut src_conn = ctx
+        .params
+        .pool
+        .acquire_connection_with_options(
+            src.key,
+            src.creds,
+            src.options,
+            None,
+            ctx.params.factory.as_ref(),
+            ctx.cancel,
+        )
+        .await?;
+    let mut dst_conn = ctx
+        .params
+        .pool
+        .acquire_connection_with_options(
+            dst.key,
+            dst.creds,
+            dst.options,
+            None,
+            ctx.params.factory.as_ref(),
+            ctx.cancel,
+        )
+        .await?;
+
+    if let Ok(mut st) = ctx.state_lock.lock() {
+        *st = JobState::Running;
+    }
+
+    let src_node = src_conn.stat(src.path, ctx.cancel).await?;
+    if src_node.kind.is_folder_like() {
+        return execute_remote_dir_to_remote(&mut src_conn, &mut dst_conn, ctx, src, dst).await;
+    }
+
+    let total_size = src_node.size_bytes;
+    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+    let spec = RelayFileSpec {
+        src,
+        dst,
+        total_size,
+        progress: ProgressOffset::single_file(total_size),
+    };
+    relay_single_remote_file(&mut src_conn, &mut dst_conn, ctx, &spec).await
 }
 
 #[derive(Debug, Default)]
@@ -1808,37 +2512,66 @@ mod tests {
             _cancel: &CancellationToken,
         ) -> RusmitResult<Vec<VfsNode>> {
             let guard = self.files.lock().expect("files lock");
-            let nodes = guard
-                .iter()
-                .filter_map(|(k, v)| {
-                    let vp = VfsPath::parse(k).ok()?;
-                    if vp.parent().unwrap_or_else(VfsPath::root) != *path {
-                        return None;
+            let prefix = if path.is_root() {
+                "/".to_string()
+            } else {
+                format!("{}/", path.as_str())
+            };
+            let mut nodes = Vec::new();
+            let mut seen_dirs = HashSet::new();
+            for (k, v) in guard.iter() {
+                let Some(rest) = k.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if rest.is_empty() {
+                    continue;
+                }
+                if let Some((dir_name, _)) = rest.split_once('/') {
+                    if !dir_name.is_empty() && seen_dirs.insert(dir_name.to_string()) {
+                        let vp = path.join(dir_name)?;
+                        nodes.push(VfsNode::new(dir_name, vp, NodeKind::Folder, 0));
                     }
-                    let name = vp.file_name().unwrap_or("file").to_string();
-                    Some(VfsNode::new(name, vp, NodeKind::File, v.len() as u64))
-                })
-                .collect();
+                } else {
+                    let vp = VfsPath::parse(k)?;
+                    nodes.push(VfsNode::new(rest, vp, NodeKind::File, v.len() as u64));
+                }
+            }
             Ok(nodes)
         }
         async fn stat(&self, path: &VfsPath, _cancel: &CancellationToken) -> RusmitResult<VfsNode> {
             let guard = self.files.lock().expect("files lock");
-            let data = guard
-                .get(path.as_str())
-                .ok_or_else(|| RusmitError::not_found(format!("missing {path}")))?;
-            Ok(VfsNode::new(
-                path.file_name().unwrap_or("file"),
-                path.clone(),
-                NodeKind::File,
-                data.len() as u64,
-            ))
+            if let Some(data) = guard.get(path.as_str()) {
+                return Ok(VfsNode::new(
+                    path.file_name().unwrap_or("file"),
+                    path.clone(),
+                    NodeKind::File,
+                    data.len() as u64,
+                ));
+            }
+            if path.is_root() {
+                return Ok(VfsNode::new("/", VfsPath::root(), NodeKind::Folder, 0));
+            }
+            let dir_prefix = format!("{}/", path.as_str());
+            if guard.keys().any(|k| k.starts_with(&dir_prefix)) {
+                return Ok(VfsNode::new(
+                    path.file_name().unwrap_or("folder"),
+                    path.clone(),
+                    NodeKind::Folder,
+                    0,
+                ));
+            }
+            Err(RusmitError::not_found(format!("missing {path}")))
         }
         async fn mkdir(
             &self,
-            _path: &VfsPath,
+            path: &VfsPath,
             _perms: Option<&FilePermissions>,
             _cancel: &CancellationToken,
         ) -> RusmitResult<()> {
+            if !path.is_root() {
+                let mut guard = self.files.lock().expect("files lock");
+                guard.entry(format!("{}/", path.as_str())).or_default();
+            }
             Ok(())
         }
         async fn download(
@@ -2676,6 +3409,226 @@ mod tests {
         assert_eq!(post[0].job.state, JobState::Completed);
         assert_eq!(post[0].bytes_transferred, payload.len() as u64);
         assert_eq!(post[0].bytes_per_second, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn activity_queue_folder_upload_download_relay_and_conflicts_matrix() {
+        let tmp = std::env::temp_dir().join(format!("rusmit_folder_tx_{}", Uuid::new_v4()));
+        let local_tree = tmp.join("project");
+        let nested_dir = local_tree.join("sub").join("deep");
+        let empty_dir = local_tree.join("empty_sub");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir nested");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        std::fs::write(local_tree.join("root.txt"), b"hello-root").expect("write root");
+        std::fs::write(nested_dir.join("leaf.bin"), b"0123456789abcdef").expect("write leaf");
+        std::fs::write(local_tree.join("ignore.tmp"), b"skip-me").expect("write tmp");
+
+        let sftp_a = make_creds(ProtocolKind::Sftp, "folder-a.local", 22);
+        let sftp_b = make_creds(ProtocolKind::Sftp, "folder-b.local", 22);
+        let (fac, stores) = MemFactory::basic(0, false);
+        let factory: Arc<dyn ConnectionFactory> = fac;
+        let pool = ConnectionPool::new(PoolConfig::new(4, Duration::from_secs(30)).expect("cfg"));
+        let mut queue = ActivityQueue::with_config(2, 1, false);
+        queue.set_rule_set(RuleSet {
+            rules: vec![SkipRule {
+                name: "skip-tmp".into(),
+                enabled: true,
+                rule: SkipRuleKind::Extension { ext: "tmp".into() },
+            }],
+        });
+
+        // 1. Local folder -> Remote upload (nested + empty subdir + skip rule)
+        let mut up_job = TransferJob::new(
+            VfsPath::parse(&local_tree.to_string_lossy()).expect("src"),
+            VfsPath::parse("/remote/project").expect("dst"),
+        );
+        up_job.conflict_mode = ConflictMode::Overwrite;
+        queue.enqueue_with_endpoints(
+            up_job,
+            TransferEndpoint::Local(local_tree.clone()),
+            remote_ep(&sftp_a, "/remote/project"),
+        );
+        let up_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("folder upload");
+        assert_eq!((up_rep.completed, up_rep.failed), (1, 0));
+        assert_eq!(up_rep.bytes_transferred, 10 + 16);
+        assert_eq!(
+            read_remote_file(&stores, "folder-a.local:22", "/remote/project/root.txt").as_deref(),
+            Some(b"hello-root".as_slice())
+        );
+        assert_eq!(
+            read_remote_file(
+                &stores,
+                "folder-a.local:22",
+                "/remote/project/sub/deep/leaf.bin"
+            )
+            .as_deref(),
+            Some(b"0123456789abcdef".as_slice())
+        );
+        assert!(
+            read_remote_file(&stores, "folder-a.local:22", "/remote/project/empty_sub/").is_some()
+        );
+        assert!(
+            read_remote_file(&stores, "folder-a.local:22", "/remote/project/ignore.tmp").is_none()
+        );
+
+        // 2. Upload folder conflict modes: Ask fails, Skip skips, KeepBoth creates sibling
+        let mut ask_job = TransferJob::new(
+            VfsPath::parse(&local_tree.to_string_lossy()).expect("src"),
+            VfsPath::parse("/remote/project").expect("dst"),
+        );
+        ask_job.conflict_mode = ConflictMode::Ask;
+        let ask_id = queue.enqueue_with_endpoints(
+            ask_job,
+            TransferEndpoint::Local(local_tree.clone()),
+            remote_ep(&sftp_a, "/remote/project"),
+        );
+        let mut keep_job = TransferJob::new(
+            VfsPath::parse(&local_tree.to_string_lossy()).expect("src"),
+            VfsPath::parse("/remote/project").expect("dst"),
+        );
+        keep_job.conflict_mode = ConflictMode::KeepBoth;
+        queue.enqueue_with_endpoints(
+            keep_job,
+            TransferEndpoint::Local(local_tree.clone()),
+            remote_ep(&sftp_a, "/remote/project"),
+        );
+        let conflict_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("folder conflicts");
+        assert_eq!((conflict_rep.completed, conflict_rep.failed), (1, 1));
+        assert_eq!(
+            queue.job_error(ask_id).map(|e| e.kind.clone()),
+            Some(ErrorKind::AlreadyExists)
+        );
+        assert_eq!(
+            read_remote_file(&stores, "folder-a.local:22", "/remote/project 2/root.txt").as_deref(),
+            Some(b"hello-root".as_slice())
+        );
+
+        // 3. Remote folder -> Local download (with nested + empty subdir + Resume partial child)
+        let dl_target = tmp.join("downloaded_project");
+        let mut dl_job = TransferJob::new(
+            VfsPath::parse("/remote/project").expect("src"),
+            VfsPath::parse(&dl_target.to_string_lossy()).expect("dst"),
+        );
+        dl_job.conflict_mode = ConflictMode::Overwrite;
+        queue.enqueue_with_endpoints(
+            dl_job,
+            remote_ep(&sftp_a, "/remote/project"),
+            TransferEndpoint::Local(dl_target.clone()),
+        );
+        let dl_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("folder download");
+        assert_eq!((dl_rep.completed, dl_rep.failed), (1, 0));
+        assert_eq!(dl_rep.bytes_transferred, 10 + 16);
+        assert_eq!(
+            std::fs::read(dl_target.join("root.txt")).expect("read root"),
+            b"hello-root"
+        );
+        assert_eq!(
+            std::fs::read(dl_target.join("sub/deep/leaf.bin")).expect("read leaf"),
+            b"0123456789abcdef"
+        );
+        assert!(dl_target.join("empty_sub").is_dir());
+
+        // Resume partial child inside existing downloaded folder
+        std::fs::write(dl_target.join("sub/deep/leaf.bin"), b"012345").expect("partial");
+        let mut dl_resume = TransferJob::new(
+            VfsPath::parse("/remote/project").expect("src"),
+            VfsPath::parse(&dl_target.to_string_lossy()).expect("dst"),
+        );
+        dl_resume.conflict_mode = ConflictMode::Resume;
+        queue.enqueue_with_endpoints(
+            dl_resume,
+            remote_ep(&sftp_a, "/remote/project"),
+            TransferEndpoint::Local(dl_target.clone()),
+        );
+        let res_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("folder resume");
+        assert_eq!((res_rep.completed, res_rep.failed), (1, 0));
+        assert_eq!(res_rep.bytes_transferred, 10);
+        assert_eq!(
+            std::fs::read(dl_target.join("sub/deep/leaf.bin")).expect("resumed leaf"),
+            b"0123456789abcdef"
+        );
+
+        // 4. Remote folder -> Remote folder relay
+        let mut relay_job = TransferJob::new(
+            VfsPath::parse("/remote/project").expect("src"),
+            VfsPath::parse("/mirror/project").expect("dst"),
+        );
+        relay_job.conflict_mode = ConflictMode::Overwrite;
+        queue.enqueue_with_endpoints(
+            relay_job,
+            remote_ep(&sftp_a, "/remote/project"),
+            remote_ep(&sftp_b, "/mirror/project"),
+        );
+        let relay_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("folder relay");
+        assert_eq!((relay_rep.completed, relay_rep.failed), (1, 0));
+        assert_eq!(relay_rep.bytes_transferred, 10 + 16);
+        assert_eq!(
+            read_remote_file(
+                &stores,
+                "folder-b.local:22",
+                "/mirror/project/sub/deep/leaf.bin"
+            )
+            .as_deref(),
+            Some(b"0123456789abcdef".as_slice())
+        );
+        assert!(
+            read_remote_file(&stores, "folder-b.local:22", "/mirror/project/empty_sub/").is_some()
+        );
+
+        // 5. Local folder -> Local folder copy + self-descendant guard
+        let local_copy = tmp.join("local_copy");
+        let mut l2l_job = TransferJob::new(
+            VfsPath::parse(&local_tree.to_string_lossy()).expect("src"),
+            VfsPath::parse(&local_copy.to_string_lossy()).expect("dst"),
+        );
+        l2l_job.conflict_mode = ConflictMode::Overwrite;
+        queue.enqueue_with_endpoints(
+            l2l_job,
+            TransferEndpoint::Local(local_tree.clone()),
+            TransferEndpoint::Local(local_copy.clone()),
+        );
+        let self_dst = local_tree.join("sub").join("project_loop");
+        let mut bad_job = TransferJob::new(
+            VfsPath::parse(&local_tree.to_string_lossy()).expect("src"),
+            VfsPath::parse(&self_dst.to_string_lossy()).expect("dst"),
+        );
+        bad_job.conflict_mode = ConflictMode::Overwrite;
+        let bad_id = queue.enqueue_with_endpoints(
+            bad_job,
+            TransferEndpoint::Local(local_tree.clone()),
+            TransferEndpoint::Local(self_dst),
+        );
+        let l2l_rep = queue
+            .run_pending(&pool, &factory, &CancellationToken::new())
+            .await
+            .expect("l2l folder");
+        assert_eq!((l2l_rep.completed, l2l_rep.failed), (1, 1));
+        assert_eq!(l2l_rep.bytes_transferred, 10 + 16 + 7);
+        assert_eq!(
+            queue.job_error(bad_id).map(|e| e.kind.clone()),
+            Some(ErrorKind::InvalidPath)
+        );
+        assert_eq!(
+            std::fs::read(local_copy.join("sub/deep/leaf.bin")).expect("local copy leaf"),
+            b"0123456789abcdef"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
