@@ -1,7 +1,9 @@
 use crate::state::{ActiveSheet, ProtocolKindDraft};
 use crate::ui::RootWindowView;
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
-use crate::ui::widgets::{ButtonVariant, render_button, render_field_row, render_modal_overlay};
+use crate::ui::widgets::{
+    ButtonVariant, render_badge, render_button, render_field_row, render_modal_overlay,
+};
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use rusmit_favorites::{FavoriteGroup, FavoriteRecord};
 use rusmit_protocols::ProtocolKind;
@@ -450,26 +452,179 @@ pub fn render_favorites_editor_sheet(
             palette,
             view.inputs.fav_name.clone(),
         ))
-        .child(render_field_row(
-            "Server / Host",
-            palette,
-            view.inputs.fav_host.clone(),
-        ))
-        .child(render_field_row(
-            "Port",
-            palette,
-            view.inputs.fav_port.clone(),
-        ))
-        .child(render_field_row(
-            "Username",
-            palette,
-            view.inputs.fav_username.clone(),
-        ))
-        .child(render_field_row(
-            "Password / Token",
-            palette,
-            view.inputs.fav_secret.clone(),
-        ))
+        .when(
+            !matches!(
+                ed.draft_protocol.0.family(),
+                rusmit_protocols::ProtocolFamily::GoogleDrive
+                    | rusmit_protocols::ProtocolFamily::Dropbox
+                    | rusmit_protocols::ProtocolFamily::Box
+                    | rusmit_protocols::ProtocolFamily::OneDrive
+            ),
+            |col| {
+                col.child(render_field_row(
+                    "Server / Host",
+                    palette,
+                    view.inputs.fav_host.clone(),
+                ))
+                .child(render_field_row(
+                    "Port",
+                    palette,
+                    view.inputs.fav_port.clone(),
+                ))
+                .child(render_field_row(
+                    "Username",
+                    palette,
+                    view.inputs.fav_username.clone(),
+                ))
+                .child(render_field_row(
+                    "Password / Token",
+                    palette,
+                    view.inputs.fav_secret.clone(),
+                ))
+            },
+        )
+        .when(
+            matches!(
+                ed.draft_protocol.0.family(),
+                rusmit_protocols::ProtocolFamily::GoogleDrive
+                    | rusmit_protocols::ProtocolFamily::Dropbox
+                    | rusmit_protocols::ProtocolFamily::Box
+                    | rusmit_protocols::ProtocolFamily::OneDrive
+            ),
+            |col| {
+                let proto = ed.draft_protocol.0;
+                let is_dropbox = proto == ProtocolKind::Dropbox;
+                let has_builtin_key = crate::oauth_config::has_default_oauth_client_id(proto);
+                let parsed_token = ed.draft_secret.as_deref().and_then(|s| {
+                    let t = s.trim();
+                    if t.starts_with('{') {
+                        serde_json::from_str::<rusmit_protocols::OAuthTokenSet>(t).ok()
+                    } else {
+                        None
+                    }
+                });
+                let has_refresh = parsed_token
+                    .as_ref()
+                    .and_then(|ts| ts.refresh_token.as_deref())
+                    .is_some_and(|r| !r.trim().is_empty());
+                let has_any_token = ed
+                    .draft_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let btn_label = if is_dropbox {
+                    if has_any_token {
+                        "Re-authorize Dropbox…"
+                    } else {
+                        "Sign in with Dropbox…"
+                    }
+                } else if has_any_token {
+                    "Re-authorize OAuth2…"
+                } else {
+                    "Authorize OAuth2…"
+                };
+                let view_ent_fav_oauth = cx.entity();
+                let show_manual = !has_builtin_key;
+                col.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(palette.surface_alt_bg)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_secondary)
+                                                .child("OAUTH 2.0"),
+                                        )
+                                        .when(has_builtin_key, |row| {
+                                            row.child(render_badge(
+                                                "Built-in App Key",
+                                                palette.accent_soft,
+                                                palette.accent,
+                                            ))
+                                        })
+                                        .when(has_refresh, |row| {
+                                            row.child(render_badge(
+                                                "Auto-Refresh Ready",
+                                                palette.success_soft,
+                                                palette.success,
+                                            ))
+                                        })
+                                        .when(!has_refresh && has_any_token, |row| {
+                                            row.child(render_badge(
+                                                "Token Saved",
+                                                palette.success_soft,
+                                                palette.success,
+                                            ))
+                                        }),
+                                )
+                                .child(render_button(
+                                    "fav-oauth-btn",
+                                    btn_label,
+                                    ButtonVariant::Primary,
+                                    false,
+                                    palette,
+                                    move |window, cx| {
+                                        view_ent_fav_oauth.update(cx, |v, cx| {
+                                            let pk = v.state.favorites_editor.draft_protocol.0;
+                                            v.start_oauth_flow_from(
+                                                pk,
+                                                ActiveSheet::FavoritesEditor,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(if has_refresh {
+                                    "Account authorized with refresh token — click Save Favorite to store securely in Keychain."
+                                } else if has_builtin_key {
+                                    "Click Sign in with Dropbox… to link your account, then Save Favorite."
+                                } else {
+                                    "Enter Client ID and click Authorize OAuth2…, or paste a manual Access Token below."
+                                }),
+                        )
+                        .when(show_manual, |box_col| {
+                            box_col
+                                .child(render_field_row(
+                                    if is_dropbox {
+                                        "App Key (Client ID)"
+                                    } else {
+                                        "Client ID"
+                                    },
+                                    palette,
+                                    view.inputs.conn_oauth_client_id.clone(),
+                                ))
+                                .child(render_field_row(
+                                    "Access Token",
+                                    palette,
+                                    view.inputs.fav_secret.clone(),
+                                ))
+                        }),
+                )
+            },
+        )
         .child(render_field_row(
             "Initial Path",
             palette,
@@ -699,18 +854,34 @@ pub fn protocol_short_label(pk: ProtocolKind) -> &'static str {
 impl RootWindowView {
     pub fn save_favorite_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ed = &mut self.state.favorites_editor;
-        let host = ed.draft_host.trim().to_string();
-        if host.is_empty() {
+        let is_oauth = matches!(
+            ed.draft_protocol.0.family(),
+            rusmit_protocols::ProtocolFamily::GoogleDrive
+                | rusmit_protocols::ProtocolFamily::Dropbox
+                | rusmit_protocols::ProtocolFamily::Box
+                | rusmit_protocols::ProtocolFamily::OneDrive
+        );
+        let raw_host = ed.draft_host.trim();
+        let host = if !raw_host.is_empty() {
+            raw_host.to_string()
+        } else if is_oauth {
+            ed.draft_protocol.0.family().canonical_id().to_string()
+        } else {
             ed.validation_error = Some("Host/endpoint cannot be empty".to_string());
             cx.notify();
             return;
-        }
+        };
+        let default_name = if is_oauth {
+            protocol_short_label(ed.draft_protocol.0)
+        } else {
+            host.as_str()
+        };
         let name = ed
             .draft_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&host)
+            .unwrap_or(default_name)
             .to_string();
         let mut rec = FavoriteRecord::new(name, ed.draft_protocol.0, host);
         if let Some(id) = ed.selected_id {

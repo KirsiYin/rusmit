@@ -18,6 +18,13 @@ pub fn render_connect_sheet(
 ) -> AnyElement {
     let sheet = view.state.connect_sheet.clone();
     let family = sheet.protocol.family();
+    let is_oauth_drive = matches!(
+        family,
+        ProtocolFamily::GoogleDrive
+            | ProtocolFamily::Dropbox
+            | ProtocolFamily::Box
+            | ProtocolFamily::OneDrive
+    );
     let view_ent_cancel = cx.entity();
     let view_ent_conn = cx.entity();
     let view_ent_regions = cx.entity();
@@ -84,27 +91,29 @@ pub fn render_connect_sheet(
                     ),
                 ),
         )
-        // Common endpoint fields
-        .child(render_field_row(
-            "Server / Endpoint",
-            palette,
-            view.inputs.conn_host.clone(),
-        ))
-        .child(render_field_row(
-            "Port",
-            palette,
-            view.inputs.conn_port.clone(),
-        ))
-        .child(render_field_row(
-            "Username / Key ID",
-            palette,
-            view.inputs.conn_username.clone(),
-        ))
-        .child(render_field_row(
-            "Password / Secret",
-            palette,
-            view.inputs.conn_password.clone(),
-        ))
+        // Common endpoint fields (hidden for OAuth cloud drives that use fixed API endpoints)
+        .when(!is_oauth_drive, |col| {
+            col.child(render_field_row(
+                "Server / Endpoint",
+                palette,
+                view.inputs.conn_host.clone(),
+            ))
+            .child(render_field_row(
+                "Port",
+                palette,
+                view.inputs.conn_port.clone(),
+            ))
+            .child(render_field_row(
+                "Username / Key ID",
+                palette,
+                view.inputs.conn_username.clone(),
+            ))
+            .child(render_field_row(
+                "Password / Secret",
+                palette,
+                view.inputs.conn_password.clone(),
+            ))
+        })
         .child(render_field_row(
             "Initial Path",
             palette,
@@ -518,92 +527,124 @@ pub fn render_connect_sheet(
                     )),
             )
         })
-        .when(
-            matches!(
-                family,
-                ProtocolFamily::GoogleDrive
-                    | ProtocolFamily::Dropbox
-                    | ProtocolFamily::Box
-                    | ProtocolFamily::OneDrive
-            ),
-            |col| {
-                col.child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_alt_bg)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
+        .when(is_oauth_drive, |col| {
+            let client_id_label = if family == ProtocolFamily::Dropbox {
+                "App Key (Client ID)"
+            } else {
+                "Client ID"
+            };
+            let has_refresh = sheet
+                .form_fields
+                .oauth_refresh_token
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty());
+            let has_builtin_key =
+                crate::oauth_config::has_default_oauth_client_id(sheet.protocol)
+                    && sheet.form_fields.oauth_client_id.trim().is_empty();
+            let show_manual_fields = !has_builtin_key;
+            let auth_btn_label = if family == ProtocolFamily::Dropbox {
+                if has_refresh {
+                    "Re-authorize Dropbox…"
+                } else {
+                    "Sign in with Dropbox…"
+                }
+            } else {
+                "Authorize OAuth2…"
+            };
+            col.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(palette.surface_alt_bg)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_secondary)
+                                            .child("OAUTH 2.0 PKCE"),
+                                    )
+                                    .when(has_builtin_key, |row| {
+                                        row.child(render_badge(
+                                            "Built-in App Key",
+                                            palette.accent_soft,
+                                            palette.accent,
+                                        ))
+                                    })
+                                    .when(has_refresh, |row| {
+                                        row.child(render_badge(
+                                            "Auto-Refresh Ready",
+                                            palette.success_soft,
+                                            palette.success,
+                                        ))
+                                    }),
+                            )
+                            .child(render_button(
+                                "conn-oauth-btn",
+                                auth_btn_label,
+                                ButtonVariant::Primary,
+                                false,
+                                palette,
+                                move |window, cx| {
+                                    view_ent_oauth.update(cx, |v, cx| {
+                                        let protocol = v.state.connect_sheet.protocol;
+                                        v.start_oauth_flow_from(
+                                            protocol,
+                                            ActiveSheet::Connect,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
+                    )
+                    .when(family == ProtocolFamily::Dropbox, |box_col| {
+                        let hint = if has_builtin_key {
+                            if has_refresh {
+                                "Dropbox account authorized — click Connect to browse your files."
+                            } else {
+                                "Click Sign in with Dropbox… to authorize in your browser and return automatically."
+                            }
+                        } else {
+                            "Dropbox: enter App Key (or set DEFAULT_DROPBOX_CLIENT_ID in .env) and click Sign in with Dropbox…."
+                        };
+                        box_col.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_secondary)
-                                        .child("OAUTH 2.0 LOOPBACK PKCE"),
-                                )
-                                .child(render_button(
-                                    "conn-oauth-btn",
-                                    "Authorize OAuth2…",
-                                    ButtonVariant::Secondary,
-                                    false,
-                                    palette,
-                                    move |window, cx| {
-                                        view_ent_oauth.update(cx, |v, cx| {
-                                            if let Some(prev) = v.oauth_cancel_token.take() {
-                                                prev.cancel();
-                                            }
-                                            v.state.oauth_sheet.reset();
-                                            let protocol = v.state.connect_sheet.protocol;
-                                            let form_fields =
-                                                v.state.connect_sheet.form_fields.clone();
-                                            match v.engine.prepare_oauth_sheet(
-                                                protocol,
-                                                &form_fields,
-                                                &mut v.state.oauth_sheet,
-                                            ) {
-                                                Ok(_) => {
-                                                    let cancel = v
-                                                        .state
-                                                        .active_window()
-                                                        .dual_pane
-                                                        .active_tab()
-                                                        .new_child_cancel();
-                                                    v.oauth_cancel_token = Some(cancel);
-                                                }
-                                                Err(err) => {
-                                                    v.state.oauth_sheet.provider = protocol;
-                                                    v.state.oauth_sheet.in_progress = false;
-                                                    v.state.oauth_sheet.completed = false;
-                                                    v.state.oauth_sheet.error =
-                                                        Some(err.to_string());
-                                                }
-                                            }
-                                            v.open_sheet(ActiveSheet::OAuth, window, cx);
-                                        });
-                                    },
-                                )),
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(hint),
                         )
-                        .child(render_field_row(
-                            "Client ID",
-                            palette,
-                            view.inputs.conn_oauth_client_id.clone(),
-                        ))
-                        .child(render_field_row(
-                            "Access Token",
-                            palette,
-                            view.inputs.conn_oauth_access_token.clone(),
-                        )),
-                )
-            },
-        )
+                    })
+                    .when(show_manual_fields, |box_col| {
+                        box_col
+                            .child(render_field_row(
+                                client_id_label,
+                                palette,
+                                view.inputs.conn_oauth_client_id.clone(),
+                            ))
+                            .child(render_field_row(
+                                "Access Token",
+                                palette,
+                                view.inputs.conn_oauth_access_token.clone(),
+                            ))
+                    }),
+            )
+        })
         // TLS + Favorites options
         .child(
             div()
@@ -1295,8 +1336,12 @@ pub fn render_oauth_status_sheet(
     let view_ent_cancel = cx.entity();
     let view_ent_back = cx.entity();
     let view_ent_copy = cx.entity();
+    let view_ent_open = cx.entity();
     let view_ent_loopback = cx.entity();
     let view_ent_exchange = cx.entity();
+    let view_ent_mode = cx.entity();
+    let is_copy_code_mode = oauth.redirect_uri.trim().is_empty();
+    let is_custom_scheme = oauth.redirect_uri.starts_with("x-rusmit-oauth://");
 
     let body = div()
         .w_full()
@@ -1307,18 +1352,65 @@ pub fn render_oauth_status_sheet(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.))
-                .child(render_icon(IconKind::Cloud, 22.0, palette.accent))
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(format!(
-                            "Loopback OAuth 2.0 PKCE — {}",
-                            protocol_short_label(oauth.provider)
-                        )),
-                ),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(render_icon(IconKind::Cloud, 22.0, palette.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(format!(
+                                    "OAuth 2.0 PKCE — {}",
+                                    protocol_short_label(oauth.provider)
+                                )),
+                        ),
+                )
+                .when(oauth.provider == ProtocolKind::Dropbox, |row| {
+                    let toggle_label = if is_copy_code_mode {
+                        "Use App Redirect"
+                    } else {
+                        "No Redirect (Copy Code)"
+                    };
+                    row.child(render_button(
+                        "oauth-mode-toggle",
+                        toggle_label,
+                        ButtonVariant::Secondary,
+                        oauth.completed,
+                        palette,
+                        move |_, cx| {
+                            view_ent_mode.update(cx, |v, cx| {
+                                if let Some(prev) = v.oauth_cancel_token.take() {
+                                    prev.cancel();
+                                }
+                                let next_redirect = if v.state.oauth_sheet.redirect_uri.trim().is_empty() {
+                                    crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI
+                                } else {
+                                    ""
+                                };
+                                let protocol = v.state.connect_sheet.protocol;
+                                let form_fields = v.state.connect_sheet.form_fields.clone();
+                                v.state.oauth_sheet.reset();
+                                if let Err(err) = v.engine.prepare_oauth_sheet_with_redirect(
+                                    protocol,
+                                    &form_fields,
+                                    next_redirect,
+                                    &mut v.state.oauth_sheet,
+                                ) {
+                                    v.state.oauth_sheet.provider = protocol;
+                                    v.state.oauth_sheet.in_progress = false;
+                                    v.state.oauth_sheet.error = Some(err.to_string());
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ))
+                }),
         )
         .child(
             div()
@@ -1332,19 +1424,31 @@ pub fn render_oauth_status_sheet(
                 .gap(px(4.))
                 .text_xs()
                 .text_color(palette.text_secondary)
-                .child(format!("Redirect URI: {}", oauth.redirect_uri))
+                .child(if is_copy_code_mode {
+                    "Redirect URI: None (Dropbox displays code directly on web — no Redirect URI setup needed)".to_string()
+                } else {
+                    format!("Redirect URI: {}", oauth.redirect_uri)
+                })
+                .when(oauth.provider == ProtocolKind::Dropbox, |col| {
+                    col.child("Dropbox App Console permissions: files.metadata.read, files.metadata.write, files.content.read, files.content.write")
+                })
                 .child(format!(
                     "Status: {}",
                     if oauth.completed {
                         "Authorized"
+                    } else if is_copy_code_mode {
+                        "Click Open in Browser → Allow on Dropbox → copy the code shown and paste below"
+                    } else if is_custom_scheme {
+                        "Click Authorize in Browser → Allow on Dropbox → macOS returns directly to Rusmit"
                     } else if oauth.in_progress {
-                        "PKCE session ready — authorize in browser or paste code below"
+                        "Ready — click Authorize in Browser or paste code / callback URL below"
                     } else {
                         "Idle"
                     }
                 ))
                 .when_some(oauth.auth_url.clone(), |col, url| {
                     let url_copy = url.clone();
+                    let url_open = url.clone();
                     col.child(
                         div()
                             .mt(px(4.))
@@ -1360,6 +1464,38 @@ pub fn render_oauth_status_sheet(
                                     .truncate()
                                     .child(url),
                             )
+                            .when(is_copy_code_mode, |row| {
+                                row.child(render_button(
+                                    "oauth-open-url",
+                                    "Open in Browser",
+                                    ButtonVariant::Primary,
+                                    false,
+                                    palette,
+                                    move |window, cx| {
+                                        let target_url = url_open.clone();
+                                        view_ent_open.update(cx, |v, cx| {
+                                            let bridge = v.engine.clone();
+                                            v.spawn_engine(
+                                                window,
+                                                cx,
+                                                async move {
+                                                    bridge.open_external_url(&target_url).await
+                                                },
+                                                |this, res, _, _| match res {
+                                                    Ok(()) => this.set_status(
+                                                        "Opened Dropbox in browser — copy the code shown and paste it here",
+                                                        false,
+                                                    ),
+                                                    Err(e) => this.set_status(
+                                                        format!("Failed to open browser: {e}"),
+                                                        true,
+                                                    ),
+                                                },
+                                            );
+                                        });
+                                    },
+                                ))
+                            })
                             .child(render_button(
                                 "oauth-copy-url",
                                 "Copy URL",
@@ -1380,7 +1516,11 @@ pub fn render_oauth_status_sheet(
                 }),
         )
         .child(render_field_row(
-            "Authorization Code",
+            if is_copy_code_mode {
+                "Authorization Code"
+            } else {
+                "Code or Callback URL"
+            },
             palette,
             view.inputs.oauth_auth_code.clone(),
         ))
@@ -1389,72 +1529,68 @@ pub fn render_oauth_status_sheet(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(render_button(
-                    "oauth-loopback-btn",
-                    "Listen on Loopback",
-                    ButtonVariant::Secondary,
-                    oauth.completed,
-                    palette,
-                    move |window, cx| {
-                        view_ent_loopback.update(cx, |v, cx| {
-                            if let Some(prev) = v.oauth_cancel_token.take() {
-                                prev.cancel();
-                            }
-                            let cancel = v
-                                .state
-                                .active_window()
-                                .dual_pane
-                                .active_tab()
-                                .new_child_cancel();
-                            v.oauth_cancel_token = Some(cancel.clone());
-                            v.state.oauth_sheet.in_progress = true;
-                            v.state.oauth_sheet.error = None;
-                            let protocol = v.state.connect_sheet.protocol;
-                            let mut fields = v.state.connect_sheet.form_fields.clone();
-                            let mut sheet = v.state.oauth_sheet.clone();
-                            let bridge = v.engine.clone();
-                            v.spawn_engine(
-                                window,
-                                cx,
-                                async move {
-                                    let res = bridge
-                                        .authorize_oauth_loopback(
-                                            protocol,
-                                            &mut fields,
-                                            &mut sheet,
-                                            &cancel,
-                                        )
-                                        .await;
-                                    (res, fields, sheet)
-                                },
-                                |this, (res, fields, sheet), window, cx| {
-                                    this.oauth_cancel_token = None;
-                                    this.state.connect_sheet.form_fields = fields;
-                                    this.state.oauth_sheet = sheet;
-                                    this.focus_handle.focus(window);
-                                    this.sync_inputs_from_state(window, cx);
-                                    match res {
-                                        Ok(_) => {
-                                            this.set_status(
-                                                "OAuth2 loopback authorization completed",
-                                                false,
-                                            );
-                                            this.open_sheet(ActiveSheet::Connect, window, cx);
-                                        }
-                                        Err(e) => {
-                                            this.state.oauth_sheet.in_progress = false;
-                                            this.state.oauth_sheet.error = Some(e.to_string());
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    },
-                ))
+                .when(!is_copy_code_mode, |row| {
+                    row.child(render_button(
+                        "oauth-loopback-btn",
+                        "Authorize in Browser",
+                        ButtonVariant::Primary,
+                        oauth.completed,
+                        palette,
+                        move |window, cx| {
+                            view_ent_loopback.update(cx, |v, cx| {
+                                if let Some(prev) = v.oauth_cancel_token.take() {
+                                    prev.cancel();
+                                }
+                                let cancel = v
+                                    .state
+                                    .active_window()
+                                    .dual_pane
+                                    .active_tab()
+                                    .new_child_cancel();
+                                v.oauth_cancel_token = Some(cancel.clone());
+                                v.state.oauth_sheet.in_progress = true;
+                                v.state.oauth_sheet.error = None;
+                                let protocol = v.state.connect_sheet.protocol;
+                                let mut fields = v.state.connect_sheet.form_fields.clone();
+                                let mut sheet = v.state.oauth_sheet.clone();
+                                let bridge = v.engine.clone();
+                                v.spawn_engine(
+                                    window,
+                                    cx,
+                                    async move {
+                                        let res = bridge
+                                            .authorize_oauth_loopback(
+                                                protocol,
+                                                &mut fields,
+                                                &mut sheet,
+                                                &cancel,
+                                            )
+                                            .await;
+                                        (res, fields, sheet)
+                                    },
+                                    |this, (res, fields, sheet), window, cx| {
+                                        this.finish_oauth_flow(
+                                            fields,
+                                            sheet,
+                                            res,
+                                            "OAuth2 authorization completed",
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                );
+                            });
+                        },
+                    ))
+                })
                 .child(render_button(
                     "oauth-exchange-btn",
                     "Complete / Exchange Code",
-                    ButtonVariant::Primary,
+                    if is_copy_code_mode {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
                     oauth.completed,
                     palette,
                     move |window, cx| {
@@ -1486,26 +1622,14 @@ pub fn render_oauth_status_sheet(
                                     (res, fields, sheet)
                                 },
                                 |this, (res, fields, sheet), window, cx| {
-                                    this.oauth_cancel_token = None;
-                                    this.state.connect_sheet.form_fields = fields;
-                                    this.state.oauth_sheet = sheet;
-                                    this.focus_handle.focus(window);
-                                    this.sync_inputs_from_state(window, cx);
-                                    match res {
-                                        Ok(_) => {
-                                            this.set_status(
-                                                "OAuth2 token exchange succeeded",
-                                                false,
-                                            );
-                                            this.open_sheet(ActiveSheet::Connect, window, cx);
-                                        }
-                                        Err(e) => {
-                                            this.set_status(
-                                                format!("OAuth2 exchange failed: {e}"),
-                                                true,
-                                            );
-                                        }
-                                    }
+                                    this.finish_oauth_flow(
+                                        fields,
+                                        sheet,
+                                        res,
+                                        "OAuth2 token exchange succeeded",
+                                        window,
+                                        cx,
+                                    );
                                 },
                             );
                         });
@@ -1524,6 +1648,11 @@ pub fn render_oauth_status_sheet(
             )
         });
 
+    let back_label = if view.oauth_return_sheet == ActiveSheet::FavoritesEditor {
+        "Back to Favorite"
+    } else {
+        "Back to Connect"
+    };
     let footer = div()
         .flex()
         .gap(px(8.))
@@ -1543,20 +1672,22 @@ pub fn render_oauth_status_sheet(
                     v.state.oauth_sheet.completed = false;
                     v.focus_handle.focus(window);
                     v.sync_inputs_from_state(window, cx);
-                    v.open_sheet(ActiveSheet::Connect, window, cx);
+                    let ret = v.oauth_return_sheet;
+                    v.open_sheet(ret, window, cx);
                 });
             },
         ))
         .child(render_button(
             "oauth-finish",
-            "Back to Connect",
+            back_label,
             ButtonVariant::Secondary,
             false,
             palette,
             move |window, cx| {
                 view_ent_back.update(cx, |v, cx| {
                     v.state.oauth_sheet.in_progress = false;
-                    v.open_sheet(ActiveSheet::Connect, window, cx);
+                    let ret = v.oauth_return_sheet;
+                    v.open_sheet(ret, window, cx);
                 });
             },
         ));
@@ -1572,7 +1703,8 @@ pub fn render_oauth_status_sheet(
             move |window, cx| {
                 view_ent.update(cx, |v, cx| {
                     v.state.oauth_sheet.in_progress = false;
-                    v.open_sheet(ActiveSheet::Connect, window, cx);
+                    let ret = v.oauth_return_sheet;
+                    v.open_sheet(ret, window, cx);
                 })
             }
         },

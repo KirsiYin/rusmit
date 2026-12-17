@@ -238,8 +238,12 @@ impl OAuth2PkceFlow {
             let mut qp = auth_url.query_pairs_mut();
             qp.append_pair("response_type", "code");
             qp.append_pair("client_id", &self.client_id);
-            qp.append_pair("redirect_uri", redirect_uri);
-            qp.append_pair("scope", &self.config.scopes.join(" "));
+            if !redirect_uri.trim().is_empty() {
+                qp.append_pair("redirect_uri", redirect_uri.trim());
+            }
+            if !self.config.scopes.is_empty() {
+                qp.append_pair("scope", &self.config.scopes.join(" "));
+            }
             qp.append_pair("state", &challenge.state);
             qp.append_pair("code_challenge", &challenge.code_challenge);
             qp.append_pair("code_challenge_method", &challenge.code_challenge_method);
@@ -290,90 +294,113 @@ impl OAuth2PkceFlow {
         expected_state: &str,
         cancel: &CancellationToken,
     ) -> RusmitResult<String> {
-        if cancel.is_cancelled() {
-            return Err(RusmitError::cancelled("OAuth2 callback listener cancelled"));
-        }
-        let (mut stream, _) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback listener cancelled")),
-            accept_res = listener.accept() => {
-                accept_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback accept error: {e}")))?
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RusmitError::cancelled("OAuth2 callback listener cancelled"));
             }
-        };
+            let (mut stream, _) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback listener cancelled")),
+                accept_res = listener.accept() => {
+                    accept_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback accept error: {e}")))?
+                }
+            };
 
-        let mut buf = vec![0u8; 8192];
-        let n = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback read cancelled")),
-            read_res = stream.read(&mut buf) => {
-                read_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback read error: {e}")))?
+            let mut buf = vec![0u8; 8192];
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(RusmitError::cancelled("OAuth2 callback read cancelled")),
+                read_res = stream.read(&mut buf) => {
+                    read_res.map_err(|e| RusmitError::network_io(format!("OAuth2 callback read error: {e}")))?
+                }
+            };
+            if n == 0 {
+                continue;
             }
-        };
 
-        let request_text = String::from_utf8_lossy(&buf[..n]);
-        let target = request_text
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or("");
-        let parsed = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|e| {
-            RusmitError::malformed_response(format!("malformed OAuth2 callback URL: {e}"))
-        })?;
+            let request_text = String::from_utf8_lossy(&buf[..n]);
+            let first_line = request_text.lines().next().unwrap_or("");
+            let target = first_line.split_whitespace().nth(1).unwrap_or("");
+            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                Self::write_loopback_html_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body><h1>Malformed Request</h1></body></html>",
+                )
+                .await;
+                return Err(RusmitError::malformed_response(
+                    "malformed OAuth2 callback URL",
+                ));
+            };
 
-        let mut code = None;
-        let mut state = None;
-        let mut error = None;
-        let mut error_desc = None;
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
-                "error" => error = Some(v.into_owned()),
-                "error_description" => error_desc = Some(v.into_owned()),
-                _ => {}
+            // Ignore browser auxiliary probes such as /favicon.ico while waiting for the real OAuth2 redirect.
+            if parsed.path() == "/favicon.ico"
+                || (parsed.path() != "/callback" && parsed.query().is_none())
+            {
+                Self::write_loopback_html_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "<html><body>Not Found</body></html>",
+                )
+                .await;
+                continue;
             }
-        }
 
-        if let Some(err_code) = error {
+            let mut code = None;
+            let mut state = None;
+            let mut error = None;
+            let mut error_desc = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => error = Some(v.into_owned()),
+                    "error_description" => error_desc = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+
+            if let Some(err_code) = error {
+                Self::write_loopback_html_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body><h1>Authorization Denied</h1></body></html>",
+                )
+                .await;
+                return Err(RusmitError::auth_failed(format!(
+                    "OAuth2 authorization error '{err_code}': {}",
+                    error_desc.unwrap_or_default()
+                )));
+            }
+            if state.as_deref() != Some(expected_state) {
+                Self::write_loopback_html_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body><h1>Invalid OAuth2 State</h1></body></html>",
+                )
+                .await;
+                return Err(RusmitError::auth_failed("OAuth2 callback state mismatch"));
+            }
+            let Some(auth_code) = code.filter(|c| !c.is_empty()) else {
+                Self::write_loopback_html_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body><h1>Missing Authorization Code</h1></body></html>",
+                )
+                .await;
+                return Err(RusmitError::malformed_response(
+                    "OAuth2 callback missing 'code' parameter",
+                ));
+            };
+
             Self::write_loopback_html_response(
                 &mut stream,
-                "400 Bad Request",
-                "<html><body><h1>Authorization Denied</h1></body></html>",
+                "200 OK",
+                "<html><body><h1>Authentication Complete</h1><p>You may close this window and return to Rusmit.</p></body></html>",
             )
             .await;
-            return Err(RusmitError::auth_failed(format!(
-                "OAuth2 authorization error '{err_code}': {}",
-                error_desc.unwrap_or_default()
-            )));
+            return Ok(auth_code);
         }
-        if state.as_deref() != Some(expected_state) {
-            Self::write_loopback_html_response(
-                &mut stream,
-                "400 Bad Request",
-                "<html><body><h1>Invalid OAuth2 State</h1></body></html>",
-            )
-            .await;
-            return Err(RusmitError::auth_failed("OAuth2 callback state mismatch"));
-        }
-        let Some(auth_code) = code.filter(|c| !c.is_empty()) else {
-            Self::write_loopback_html_response(
-                &mut stream,
-                "400 Bad Request",
-                "<html><body><h1>Missing Authorization Code</h1></body></html>",
-            )
-            .await;
-            return Err(RusmitError::malformed_response(
-                "OAuth2 callback missing 'code' parameter",
-            ));
-        };
-
-        Self::write_loopback_html_response(
-            &mut stream,
-            "200 OK",
-            "<html><body><h1>Authentication Complete</h1><p>You may close this window.</p></body></html>",
-        )
-        .await;
-        Ok(auth_code)
     }
 
     pub async fn run_loopback_callback_listener(
@@ -398,7 +425,9 @@ impl OAuth2PkceFlow {
             form.append_pair("grant_type", "authorization_code");
             form.append_pair("code", code);
             form.append_pair("code_verifier", code_verifier);
-            form.append_pair("redirect_uri", redirect_uri);
+            if !redirect_uri.trim().is_empty() {
+                form.append_pair("redirect_uri", redirect_uri.trim());
+            }
             form.append_pair("client_id", &self.client_id);
             if let Some(secret) = &self.client_secret {
                 form.append_pair("client_secret", secret);
@@ -416,7 +445,7 @@ impl OAuth2PkceFlow {
         .bytes_body(Bytes::from(body_str));
 
         let resp = self.rest_client.send_bytes(spec, cancel).await?;
-        let tokens = Self::parse_token_response(&resp, None)?;
+        let tokens = Self::parse_token_response(&resp, None, Some(&self.client_id))?;
         self.save_tokens(&tokens).await?;
         Ok(tokens)
     }
@@ -448,7 +477,7 @@ impl OAuth2PkceFlow {
         .bytes_body(Bytes::from(body_str));
 
         let resp = self.rest_client.send_bytes(spec, cancel).await?;
-        let tokens = Self::parse_token_response(&resp, Some(refresh_token))?;
+        let tokens = Self::parse_token_response(&resp, Some(refresh_token), Some(&self.client_id))?;
         self.save_tokens(&tokens).await?;
         Ok(tokens)
     }
@@ -456,6 +485,7 @@ impl OAuth2PkceFlow {
     fn parse_token_response(
         resp: &RestResponseData,
         fallback_refresh_token: Option<&str>,
+        client_id: Option<&str>,
     ) -> RusmitResult<OAuthTokenSet> {
         if !(200..300).contains(&resp.status) {
             if let Ok(wire) = serde_json::from_slice::<OAuthTokenResponseWire>(&resp.body) {
@@ -499,6 +529,10 @@ impl OAuth2PkceFlow {
             expires_at,
             token_type: wire.token_type,
             scope: wire.scope,
+            client_id: client_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
         })
     }
 
@@ -661,6 +695,17 @@ impl PkceOAuthTokenProvider {
     }
 }
 
+fn default_pkce_config_for_protocol(protocol: ProtocolKind) -> Option<OAuth2PkceConfig> {
+    match protocol {
+        ProtocolKind::GoogleDrive => Some(GoogleDriveConnection::default_pkce_config()),
+        ProtocolKind::Dropbox => Some(DropboxConnection::default_pkce_config()),
+        ProtocolKind::Box => Some(BoxConnection::default_pkce_config()),
+        ProtocolKind::OneDrive => Some(OneDriveConnection::personal_pkce_config()),
+        ProtocolKind::OneDriveForBusiness => Some(OneDriveConnection::business_pkce_config()),
+        _ => None,
+    }
+}
+
 fn resolve_rest_client(
     creds: &ConnectionCredentials,
     overrides: &RestEndpointOverrides,
@@ -687,7 +732,8 @@ fn resolve_rest_client(
         let base = format!("{scheme}://{host_fmt}:{}", creds.port);
         effective_overrides = effective_overrides
             .with_api_base_url(base.clone())
-            .with_upload_base_url(base);
+            .with_upload_base_url(base.clone())
+            .with_token_base_url(base);
     }
 
     let mut client = AbstractRestClient::with_options(
@@ -697,7 +743,7 @@ fn resolve_rest_client(
         true,
     )?
     .with_transcript(transcript)
-    .with_overrides(effective_overrides);
+    .with_overrides(effective_overrides.clone());
 
     if let Some(tp) = token_provider {
         client = client.with_token_provider(tp);
@@ -708,6 +754,30 @@ fn resolve_rest_client(
         }
         if trimmed.starts_with('{') {
             if let Ok(token_set) = serde_json::from_str::<OAuthTokenSet>(trimmed) {
+                let has_refresh = token_set
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty());
+                if has_refresh
+                    && let Some(cid) = token_set
+                        .client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Some(pkce_cfg) = default_pkce_config_for_protocol(creds.protocol)
+                {
+                    let token_rest = AbstractRestClient::with_options(
+                        rate_limit.clone(),
+                        deadline.clone(),
+                        &creds.trust_policy,
+                        true,
+                    )?
+                    .with_overrides(effective_overrides);
+                    let flow = OAuth2PkceFlow::new(pkce_cfg, cid)?.with_rest_client(token_rest);
+                    let provider = PkceOAuthTokenProvider::new(flow, Some(token_set));
+                    client = client.with_token_provider(Arc::new(provider));
+                    return Ok(client);
+                }
                 if token_set.access_token.trim().is_empty() {
                     return Err(RusmitError::auth_failed(
                         "OAuth2 token JSON missing access_token",
@@ -769,7 +839,7 @@ fn escape_ascii_json_header(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         let code = ch as u32;
-        if code <= 0x7F {
+        if code < 0x7F {
             out.push(ch);
         } else if code <= 0xFFFF {
             out.push_str(&format!("\\u{code:04x}"));
@@ -2238,8 +2308,10 @@ impl DropboxConnection {
             auth_endpoint: "https://www.dropbox.com/oauth2/authorize".to_string(),
             token_endpoint: "https://api.dropboxapi.com/oauth2/token".to_string(),
             scopes: vec![
-                "files.content.write".to_string(),
+                "files.metadata.read".to_string(),
+                "files.metadata.write".to_string(),
                 "files.content.read".to_string(),
+                "files.content.write".to_string(),
             ],
             use_pkce: true,
         }
@@ -2406,6 +2478,25 @@ impl DropboxConnection {
     fn map_dropbox_error(resp: &RestResponseData) -> RusmitError {
         let retry_after = resp.header("retry-after").and_then(parse_retry_after_ms);
         let text = resp.text_lossy();
+        if resp.status == 403 && text.contains("missing_scope") {
+            let required = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("required_scope"))
+                        .and_then(|s| s.as_str())
+                        .map(ToString::to_string)
+                });
+            let detail = match required {
+                Some(scope) => format!(
+                    "Dropbox app is missing required scope '{scope}' (enable it in Dropbox App Console -> Permissions and re-authorize): {text}"
+                ),
+                None => format!(
+                    "Dropbox app is missing required scope (check Dropbox App Console -> Permissions and re-authorize): {text}"
+                ),
+            };
+            return RusmitError::permission_denied(detail).with_protocol_code("403");
+        }
         if resp.status == 409 {
             if text.contains("not_found") {
                 return RusmitError::not_found(format!("Dropbox path not found: {text}"))
@@ -2418,7 +2509,11 @@ impl DropboxConnection {
                 )
                 .with_protocol_code("409");
             }
-            if text.contains("disallowed_name") || text.contains("malformed_path") {
+            if text.contains("not_folder")
+                || text.contains("not_file")
+                || text.contains("disallowed_name")
+                || text.contains("malformed_path")
+            {
                 return RusmitError::invalid_path(format!("Dropbox invalid path: {text}"))
                     .with_protocol_code("409");
             }
@@ -2946,7 +3041,8 @@ impl StreamingRemoteConnection for DropboxConnection {
             RestEndpointKind::Api,
         );
         let resp = client.send_bytes(spec, cancel).await?;
-        if resp.status == 404 {
+        if resp.status == 404 || (resp.status == 403 && resp.text_lossy().contains("missing_scope"))
+        {
             return Ok(None);
         }
         if !(200..300).contains(&resp.status) {
@@ -5161,6 +5257,7 @@ mod tests {
             expires_at: Some(Utc::now() - chrono::Duration::seconds(120)),
             token_type: Some("Bearer".to_string()),
             scope: None,
+            client_id: Some("cid".to_string()),
         };
         provider.set_tokens(expired).await.expect("set_tokens");
         assert_eq!(
@@ -5259,5 +5356,87 @@ mod tests {
             resolved.overrides().api_base_url.as_deref(),
             Some("http://127.0.0.1:18999")
         );
+    }
+
+    #[tokio::test]
+    async fn dropbox_pkce_scopes_error_mapping_and_loopback_ignores_favicon() {
+        let cfg = DropboxConnection::default_pkce_config();
+        for required in [
+            "files.metadata.read",
+            "files.metadata.write",
+            "files.content.read",
+            "files.content.write",
+        ] {
+            assert!(
+                cfg.scopes.iter().any(|s| s == required),
+                "missing Dropbox default scope: {required}"
+            );
+        }
+
+        let flow = OAuth2PkceFlow::new(cfg, "dbx-app-key").expect("dropbox flow");
+        let sess = flow
+            .start_authorization("http://127.0.0.1:8765/callback")
+            .expect("auth session");
+        assert!(sess.authorization_url.contains("token_access_type=offline"));
+        assert!(sess.authorization_url.contains("files.metadata.read"));
+        assert!(sess.authorization_url.contains("code_challenge_method=S256"));
+
+        assert_eq!(escape_ascii_json_header("x\u{007f}Tài"), "x\\u007fT\\u00e0i");
+
+        let scope_err = DropboxConnection::map_dropbox_error(&RestResponseData {
+            status: 403,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(
+                br#"{"error_summary":"missing_scope/..","error":{".tag":"missing_scope","required_scope":"files.metadata.read"}}"#,
+            ),
+        });
+        assert_eq!(scope_err.kind, ErrorKind::PermissionDenied);
+        assert!(scope_err.to_string().contains("files.metadata.read"));
+
+        let not_folder_err = DropboxConnection::map_dropbox_error(&RestResponseData {
+            status: 409,
+            headers: reqwest::header::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"error_summary":"path/not_folder/."}"#),
+        });
+        assert_eq!(not_folder_err.kind, ErrorKind::InvalidPath);
+
+        // Verify loopback callback ignores /favicon.ico and still accepts /callback with valid state
+        let (addr, listener) = OAuth2PkceFlow::bind_loopback_callback_listener(0)
+            .await
+            .expect("bind");
+        let expected_state = sess.state.clone();
+        let cancel = CancellationToken::new();
+        let waiter = tokio::spawn(async move {
+            OAuth2PkceFlow::await_loopback_callback(listener, &expected_state, &cancel).await
+        });
+
+        let mut fav_sock = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect favicon");
+        fav_sock
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write favicon");
+        let mut fav_resp = [0u8; 256];
+        let n = fav_sock.read(&mut fav_resp).await.expect("read favicon");
+        assert!(String::from_utf8_lossy(&fav_resp[..n]).starts_with("HTTP/1.1 404"));
+
+        let mut cb_sock = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect callback");
+        let cb_req = format!(
+            "GET /callback?code=dbx_auth_code_99&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            sess.state
+        );
+        cb_sock
+            .write_all(cb_req.as_bytes())
+            .await
+            .expect("write cb");
+        let mut cb_resp = [0u8; 512];
+        let cn = cb_sock.read(&mut cb_resp).await.expect("read cb");
+        assert!(String::from_utf8_lossy(&cb_resp[..cn]).starts_with("HTTP/1.1 200"));
+
+        let got_code = waiter.await.expect("join").expect("callback code");
+        assert_eq!(got_code, "dbx_auth_code_99");
     }
 }

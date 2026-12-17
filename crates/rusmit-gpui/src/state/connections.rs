@@ -1,8 +1,9 @@
+use chrono::{DateTime, Utc};
 use rusmit_core::{RusmitError, RusmitResult, TlsTrustPolicy};
 use rusmit_favorites::{BonjourServiceRecord, FavoriteGroup, FavoriteRecord, HistoryEntry};
 use rusmit_protocols::{
-    AzureStorageMode, ConnectionCredentials, ConnectionOptions, ProtocolFamily, ProtocolKind,
-    S3IamConfig, SwiftAuthMode,
+    AzureStorageMode, ConnectionCredentials, ConnectionOptions, OAuthTokenSet, ProtocolFamily,
+    ProtocolKind, S3IamConfig, SwiftAuthMode,
 };
 use rusmit_vfs::VfsPath;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ pub struct ProtocolFormFields {
     pub oauth_access_token: Option<String>,
     #[serde(skip)]
     pub oauth_refresh_token: Option<String>,
+    #[serde(skip)]
+    pub oauth_token_expires_at: Option<DateTime<Utc>>,
 }
 
 impl Default for ProtocolFormFields {
@@ -98,6 +101,7 @@ impl Default for ProtocolFormFields {
             oauth_scopes: Vec::new(),
             oauth_access_token: None,
             oauth_refresh_token: None,
+            oauth_token_expires_at: None,
         }
     }
 }
@@ -158,6 +162,7 @@ impl fmt::Debug for ProtocolFormFields {
                 "oauth_refresh_token",
                 &self.oauth_refresh_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("oauth_token_expires_at", &self.oauth_token_expires_at)
             .finish()
     }
 }
@@ -292,6 +297,7 @@ impl ConnectSheetModel {
         self.form_fields.swift_api_key = None;
         self.form_fields.oauth_access_token = None;
         self.form_fields.oauth_refresh_token = None;
+        self.form_fields.oauth_token_expires_at = None;
     }
 
     pub fn cancel_draft(&mut self) {
@@ -317,9 +323,38 @@ impl ConnectSheetModel {
         let clean_key = ssh_key_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let form_fields = ProtocolFormFields {
+        let mut form_fields = ProtocolFormFields {
             sftp_key_path: clean_key.clone(),
             ..Default::default()
+        };
+        let is_oauth = matches!(
+            fav.protocol.family(),
+            ProtocolFamily::GoogleDrive
+                | ProtocolFamily::Dropbox
+                | ProtocolFamily::Box
+                | ProtocolFamily::OneDrive
+        );
+        let password_or_token = if is_oauth {
+            if let Some(raw_secret) = secret {
+                let trimmed = raw_secret.trim();
+                if trimmed.starts_with('{')
+                    && let Ok(token_set) = serde_json::from_str::<OAuthTokenSet>(trimmed)
+                {
+                    if let Some(cid) = token_set.client_id {
+                        form_fields.oauth_client_id = cid;
+                    }
+                    if !token_set.access_token.is_empty() {
+                        form_fields.oauth_access_token = Some(token_set.access_token);
+                    }
+                    form_fields.oauth_refresh_token = token_set.refresh_token;
+                    form_fields.oauth_token_expires_at = token_set.expires_at;
+                } else if !trimmed.is_empty() {
+                    form_fields.oauth_access_token = Some(trimmed.to_string());
+                }
+            }
+            None
+        } else {
+            secret
         };
         Self {
             protocol: fav.protocol,
@@ -328,7 +363,7 @@ impl ConnectSheetModel {
             username: fav.username.clone().unwrap_or_default(),
             initial_path: fav.initial_path.clone().unwrap_or_else(|| "/".to_string()),
             draft_dirty: false,
-            password_or_token: secret,
+            password_or_token,
             ssh_key_path: clean_key,
             favorite_name: fav.name.clone(),
             form_fields,
@@ -348,7 +383,40 @@ impl ConnectSheetModel {
             ProtocolFamily::GoogleDrive
             | ProtocolFamily::Dropbox
             | ProtocolFamily::Box
-            | ProtocolFamily::OneDrive => self.form_fields.oauth_access_token.clone(),
+            | ProtocolFamily::OneDrive => {
+                let refresh = self
+                    .form_fields
+                    .oauth_refresh_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let client_id = crate::oauth_config::effective_oauth_client_id(
+                    self.protocol,
+                    &self.form_fields.oauth_client_id,
+                );
+                let access = self
+                    .form_fields
+                    .oauth_access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if refresh.is_some() && !client_id.is_empty() {
+                    let token_set = OAuthTokenSet {
+                        access_token: access.clone().unwrap_or_default(),
+                        refresh_token: refresh,
+                        expires_at: self.form_fields.oauth_token_expires_at,
+                        token_type: Some("bearer".to_string()),
+                        scope: None,
+                        client_id: Some(client_id),
+                    };
+                    if let Ok(serialized) = serde_json::to_string(&token_set) {
+                        return Some(serialized);
+                    }
+                }
+                access
+            }
             _ => None,
         }
     }
@@ -1095,5 +1163,31 @@ mod tests {
             ),
             Some(("SHA256:AbCdEf123".to_string(), "::1".to_string(), 2222))
         );
+
+        // Dropbox OAuth2 refreshable token bundle serialization & favorite round-trip
+        let mut dbx_sheet = ConnectSheetModel::default();
+        dbx_sheet.set_protocol(ProtocolKind::Dropbox);
+        dbx_sheet.form_fields.oauth_client_id = "dbx_key_99".to_string();
+        dbx_sheet.form_fields.oauth_access_token = Some("dbx_acc_1".to_string());
+        dbx_sheet.form_fields.oauth_refresh_token = Some("dbx_ref_1".to_string());
+        let serialized = dbx_sheet.effective_secret().expect("serialized token set");
+        assert!(serialized.starts_with('{'));
+        let parsed: OAuthTokenSet = serde_json::from_str(&serialized).expect("json token set");
+        assert_eq!(parsed.access_token, "dbx_acc_1");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("dbx_ref_1"));
+        assert_eq!(parsed.client_id.as_deref(), Some("dbx_key_99"));
+
+        let dbx_fav = FavoriteRecord::new("My Dropbox", ProtocolKind::Dropbox, "dropbox");
+        let restored = ConnectSheetModel::from_favorite(&dbx_fav, Some(serialized));
+        assert_eq!(restored.form_fields.oauth_client_id, "dbx_key_99");
+        assert_eq!(
+            restored.form_fields.oauth_access_token.as_deref(),
+            Some("dbx_acc_1")
+        );
+        assert_eq!(
+            restored.form_fields.oauth_refresh_token.as_deref(),
+            Some("dbx_ref_1")
+        );
+        assert!(restored.password_or_token.is_none());
     }
 }

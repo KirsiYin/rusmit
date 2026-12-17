@@ -4,3 +4,5 @@ infra/docker/certs/*.pem
 .DS_Store
 **/*.rs.bk
 *.swp
+.env
+.env.local

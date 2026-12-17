@@ -118,7 +118,14 @@ fn main() {
     let isolated = opts.isolated;
     let launch_url = opts.launch_url;
 
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new();
+    let engine_for_urls = Arc::clone(&engine);
+    app.on_open_urls(move |urls| {
+        for raw in urls {
+            let _ = engine_for_urls.deliver_oauth_callback_url(&raw);
+        }
+    });
+    app.run(move |cx: &mut App| {
         install_app_menus_and_quit(cx);
         register_keybindings(cx);
 

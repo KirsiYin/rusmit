@@ -201,6 +201,8 @@ pub struct OAuthTokenSet {
     pub token_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 impl fmt::Debug for OAuthTokenSet {
@@ -214,6 +216,7 @@ impl fmt::Debug for OAuthTokenSet {
             .field("expires_at", &self.expires_at)
             .field("token_type", &self.token_type)
             .field("scope", &self.scope)
+            .field("client_id", &self.client_id)
             .finish()
     }
 }
@@ -837,6 +840,7 @@ mod tests {
             expires_at: None,
             token_type: Some("Bearer".to_string()),
             scope: Some("read".to_string()),
+            client_id: None,
         };
         assert!(!tokens.is_expired(30));
         tokens.expires_at = Some(now + chrono::Duration::seconds(120));

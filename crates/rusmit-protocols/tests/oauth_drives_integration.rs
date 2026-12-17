@@ -321,6 +321,7 @@ async fn pkce_flow_rate_limit_and_single_flight_refresh() {
             expires_at: None,
             token_type: Some("Bearer".to_string()),
             scope: None,
+            client_id: Some("cid-test".to_string()),
         }),
     ));
     let authed_client = AbstractRestClient::new(
@@ -1427,6 +1428,108 @@ async fn dropbox_full_lifecycle_cursor_and_sessions() {
     conn.delete(&VfsPath::parse("/work/copied.txt").unwrap(), &cancel)
         .await
         .expect("delete");
+    conn.disconnect().await.expect("disconnect");
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn dropbox_auto_refresh_from_serialized_token_set_and_missing_scope_space_usage() {
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_hits_token = Arc::clone(&refresh_hits);
+
+    let router = Router::new()
+        .route(
+            "/oauth2/token",
+            post(move |body: Bytes| {
+                let hits = Arc::clone(&refresh_hits_token);
+                async move {
+                    let form = String::from_utf8_lossy(&body).to_string();
+                    assert!(form.contains("grant_type=refresh_token"));
+                    assert!(form.contains("refresh_token=dbx_ref_long_lived"));
+                    assert!(form.contains("client_id=dbx_app_key_123"));
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "access_token": "dbx_fresh_access_tok",
+                        "token_type": "bearer",
+                        "expires_in": 14400
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/2/files/list_folder",
+            post(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != "Bearer dbx_fresh_access_tok" {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({"error_summary": "expired_access_token/."})),
+                    )
+                        .into_response();
+                }
+                Json(serde_json::json!({
+                    "entries": [],
+                    "cursor": "cur_fresh",
+                    "has_more": false
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/2/users/get_space_usage",
+            post(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error_summary": "missing_scope/.",
+                        "error": {
+                            ".tag": "missing_scope",
+                            "required_scope": "account_info.read"
+                        }
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+
+    let (base_url, server_task) = spawn_axum(router).await;
+    let url = url::Url::parse(&base_url).unwrap();
+    let expired_bundle = serde_json::to_string(&rusmit_protocols::rest::OAuthTokenSet {
+        access_token: "dbx_expired_tok".to_string(),
+        refresh_token: Some("dbx_ref_long_lived".to_string()),
+        expires_at: Some(chrono::Utc::now() - chrono::Duration::seconds(300)),
+        token_type: Some("bearer".to_string()),
+        scope: None,
+        client_id: Some("dbx_app_key_123".to_string()),
+    })
+    .unwrap();
+
+    // No explicit token_provider or overrides: resolve_rest_client auto-builds PkceOAuthTokenProvider
+    let mut conn = DropboxConnection::new();
+    let cancel = CancellationToken::new();
+    conn.connect(
+        &test_creds(
+            ProtocolKind::Dropbox,
+            "127.0.0.1",
+            url.port().unwrap(),
+            &expired_bundle,
+        ),
+        &cancel,
+    )
+    .await
+    .expect("connect should auto-refresh expired Dropbox access token");
+
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        conn.stat_filesystem(&VfsPath::root(), &cancel)
+            .await
+            .expect("missing account_info.read should degrade gracefully to None"),
+        None
+    );
+
     conn.disconnect().await.expect("disconnect");
     server_task.abort();
 }

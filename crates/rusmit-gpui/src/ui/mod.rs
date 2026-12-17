@@ -1295,6 +1295,7 @@ pub struct RootWindowView {
     pub active_dropdown: Option<String>,
     pub context_menu: Option<ContextMenuState>,
     pub oauth_cancel_token: Option<CancellationToken>,
+    pub oauth_return_sheet: ActiveSheet,
     pub dual_pane_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
     pub resizing_dual_pane: bool,
 }
@@ -1326,6 +1327,7 @@ impl RootWindowView {
             active_dropdown: None,
             context_menu: None,
             oauth_cancel_token: None,
+            oauth_return_sheet: ActiveSheet::Connect,
             dual_pane_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             resizing_dual_pane: false,
         };
@@ -1443,6 +1445,108 @@ impl RootWindowView {
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_banner = Some((msg.into(), is_error));
+    }
+
+    pub fn start_oauth_flow_from(
+        &mut self,
+        protocol: ProtocolKind,
+        return_sheet: ActiveSheet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.oauth_cancel_token.take() {
+            prev.cancel();
+        }
+        self.oauth_return_sheet = return_sheet;
+        self.state.oauth_sheet.reset();
+        if return_sheet == ActiveSheet::FavoritesEditor
+            && self.state.connect_sheet.protocol != protocol
+        {
+            self.state.connect_sheet.set_protocol(protocol);
+            self.state.connect_sheet.form_fields.oauth_client_id.clear();
+        }
+        let form_fields = self.state.connect_sheet.form_fields.clone();
+        match self
+            .engine
+            .prepare_oauth_sheet(protocol, &form_fields, &mut self.state.oauth_sheet)
+        {
+            Ok(_) => {
+                let cancel = self
+                    .state
+                    .active_window()
+                    .dual_pane
+                    .active_tab()
+                    .new_child_cancel();
+                self.oauth_cancel_token = Some(cancel);
+            }
+            Err(err) => {
+                self.state.oauth_sheet.provider = protocol;
+                self.state.oauth_sheet.in_progress = false;
+                self.state.oauth_sheet.completed = false;
+                self.state.oauth_sheet.error = Some(err.to_string());
+            }
+        }
+        self.open_sheet(ActiveSheet::OAuth, window, cx);
+    }
+
+    pub fn finish_oauth_flow(
+        &mut self,
+        fields: crate::state::ProtocolFormFields,
+        sheet: crate::state::OAuthSheetModel,
+        res: rusmit_core::RusmitResult<rusmit_protocols::OAuthTokenSet>,
+        ok_status: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.oauth_cancel_token = None;
+        self.state.connect_sheet.form_fields = fields;
+        self.state.oauth_sheet = sheet;
+        let return_sheet = self.oauth_return_sheet;
+        match res {
+            Ok(tokens) => {
+                if return_sheet == ActiveSheet::FavoritesEditor {
+                    let serialized = serde_json::to_string(&tokens)
+                        .unwrap_or_else(|_| tokens.access_token.clone());
+                    self.state.favorites_editor.draft_secret = Some(serialized);
+                    if self.state.favorites_editor.draft_host.trim().is_empty() {
+                        self.state.favorites_editor.draft_host = self
+                            .state
+                            .favorites_editor
+                            .draft_protocol
+                            .0
+                            .family()
+                            .canonical_id()
+                            .to_string();
+                    }
+                    if self
+                        .state
+                        .favorites_editor
+                        .draft_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        self.state.favorites_editor.draft_name = Some(
+                            servers_view::protocol_short_label(
+                                self.state.favorites_editor.draft_protocol.0,
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
+                self.focus_handle.focus(window);
+                self.sync_inputs_from_state(window, cx);
+                self.set_status(ok_status, false);
+                self.open_sheet(return_sheet, window, cx);
+            }
+            Err(e) => {
+                self.state.oauth_sheet.in_progress = false;
+                self.state.oauth_sheet.error = Some(e.to_string());
+                self.focus_handle.focus(window);
+                self.sync_inputs_from_state(window, cx);
+                self.set_status(format!("OAuth2 failed: {e}"), true);
+            }
+        }
     }
 
     pub fn open_sheet(&mut self, sheet: ActiveSheet, window: &mut Window, cx: &mut Context<Self>) {
@@ -3049,14 +3153,127 @@ impl RootWindowView {
         cx.notify();
     }
 
+    fn selected_local_paths(&self, which: SelectedPane) -> Vec<PathBuf> {
+        let pane = self
+            .state
+            .active_window()
+            .dual_pane
+            .active_tab()
+            .pane(which);
+        if pane.endpoint.is_remote() {
+            return Vec::new();
+        }
+        pane.selected_paths
+            .iter()
+            .map(|p| PathBuf::from(p.as_str()))
+            .collect()
+    }
+
+    fn format_open_selection_label(paths: &[PathBuf]) -> String {
+        if paths.len() == 1 {
+            paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| paths[0].display().to_string())
+        } else {
+            format!("{} item(s)", paths.len())
+        }
+    }
+
+    pub fn open_selected_local_items(
+        &mut self,
+        which: SelectedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.selected_local_paths(which);
+        if paths.is_empty() {
+            self.set_status("Select one or more local items to open", true);
+            cx.notify();
+            return;
+        }
+        let label = Self::format_open_selection_label(&paths);
+        let bridge = self.engine.clone();
+        self.spawn_engine(
+            window,
+            cx,
+            async move { bridge.open_local_paths(&paths, None).await },
+            move |this, res, _, _| match res {
+                Ok(()) => this.set_status(format!("Opened {label}"), false),
+                Err(e) => this.set_status(format!("Open failed: {e}"), true),
+            },
+        );
+    }
+
+    pub fn open_selected_local_items_with(
+        &mut self,
+        which: SelectedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.selected_local_paths(which);
+        if paths.is_empty() {
+            self.set_status("Select one or more local items to open", true);
+            cx.notify();
+            return;
+        }
+        let label = Self::format_open_selection_label(&paths);
+        let bridge = self.engine.clone();
+        let prompt_rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Application".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(selected_apps))) = prompt_rx.await else {
+                return;
+            };
+            let Some(app_path) = selected_apps.into_iter().next() else {
+                return;
+            };
+            let app_name = app_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| app_path.display().to_string());
+            let app_for_task = app_path.clone();
+            let handle = bridge.runtime_handle().clone();
+            let result = handle
+                .spawn(async move { bridge.open_local_paths(&paths, Some(&app_for_task)).await })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(Ok(())) => view.set_status(format!("Opened {label} with {app_name}"), false),
+                    Ok(Err(e)) => view.set_status(format!("Open With failed: {e}"), true),
+                    Err(e) => view.set_status(format!("Open With failed: {e}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_context_menu_action(
         &mut self,
         action_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_pane = self
+            .context_menu
+            .as_ref()
+            .map(|c| c.pane)
+            .unwrap_or_else(|| {
+                self.state
+                    .active_window()
+                    .dual_pane
+                    .active_tab()
+                    .active_pane
+            });
         self.context_menu = None;
         match action_id {
+            "open_local" => self.open_selected_local_items(target_pane, window, cx),
+            "open_local_with" => self.open_selected_local_items_with(target_pane, window, cx),
             "transfer" => self.execute_menu_command(MenuCommand::TransferSelected, window, cx),
             "transfer_no_rules" => {
                 self.execute_menu_command(MenuCommand::TransferWithoutRules, window, cx)
@@ -3699,116 +3916,16 @@ impl Render for RootWindowView {
             .when_some(ctx_menu_state, |wrap, cm| {
                 let view_ent_dismiss = cx.entity();
                 let view_ent_sel = cx.entity();
-                let is_remote = self
+                let target_pane = self
                     .state
                     .active_window()
                     .dual_pane
                     .active_tab()
-                    .pane(cm.pane)
-                    .endpoint
-                    .is_remote();
-                let mut items = vec![
-                    ContextMenuItemSpec {
-                        label: "Transfer Selected".into(),
-                        shortcut: Some("⇧⌘R".into()),
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "transfer".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Transfer Without Rules".into(),
-                        shortcut: Some("⌥⇧⌘R".into()),
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "transfer_no_rules".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Quick Look".into(),
-                        shortcut: Some("⌘Y".into()),
-                        destructive: false,
-                        separator_before: true,
-                        action_id: "quick_look".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Get Info".into(),
-                        shortcut: Some("⌘I".into()),
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "get_info".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Edit in Remote Editor".into(),
-                        shortcut: None,
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "edit_remote".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Batch Rename…".into(),
-                        shortcut: None,
-                        destructive: false,
-                        separator_before: true,
-                        action_id: "batch_rename".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Duplicate".into(),
-                        shortcut: Some("⌘D".into()),
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "duplicate".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Move…".into(),
-                        shortcut: None,
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "move_files".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "New Folder…".into(),
-                        shortcut: Some("⇧⌘N".into()),
-                        destructive: false,
-                        separator_before: true,
-                        action_id: "new_folder".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "New File…".into(),
-                        shortcut: Some("⌥⌘N".into()),
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "new_file".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "New Symbolic Link…".into(),
-                        shortcut: None,
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "new_symlink".into(),
-                    },
-                    ContextMenuItemSpec {
-                        label: "Copy URL".into(),
-                        shortcut: Some("⇧⌘C".into()),
-                        destructive: false,
-                        separator_before: true,
-                        action_id: "copy_url".into(),
-                    },
-                ];
-                if is_remote {
-                    items.push(ContextMenuItemSpec {
-                        label: "Send Raw Command…".into(),
-                        shortcut: None,
-                        destructive: false,
-                        separator_before: false,
-                        action_id: "raw_command".into(),
-                    });
-                }
-                items.push(ContextMenuItemSpec {
-                    label: "Delete".into(),
-                    shortcut: Some("⌘⌫".into()),
-                    destructive: true,
-                    separator_before: true,
-                    action_id: "delete".into(),
-                });
+                    .pane(cm.pane);
+                let items = build_pane_context_menu_items(
+                    target_pane.endpoint.is_remote(),
+                    !target_pane.selected_paths.is_empty(),
+                );
                 let viewport = window.viewport_size();
                 wrap.child(render_context_menu_overlay(
                     cm.position,
@@ -4137,6 +4254,71 @@ pub fn dispatch_menu_command(state: &mut AppState, cmd: MenuCommand) -> bool {
     }
 }
 
+fn context_menu_item(
+    label: &str,
+    shortcut: Option<&str>,
+    separator_before: bool,
+    action_id: &str,
+) -> ContextMenuItemSpec {
+    ContextMenuItemSpec {
+        label: label.to_string(),
+        shortcut: shortcut.map(str::to_string),
+        destructive: false,
+        separator_before,
+        action_id: action_id.to_string(),
+    }
+}
+
+fn build_pane_context_menu_items(is_remote: bool, has_selection: bool) -> Vec<ContextMenuItemSpec> {
+    let mut items = Vec::with_capacity(16);
+    let show_local_open = !is_remote && has_selection;
+    if show_local_open {
+        items.push(context_menu_item("Open", None, false, "open_local"));
+        items.push(context_menu_item(
+            "Open With…",
+            None,
+            false,
+            "open_local_with",
+        ));
+    }
+    items.extend([
+        context_menu_item(
+            "Transfer Selected",
+            Some("⇧⌘R"),
+            show_local_open,
+            "transfer",
+        ),
+        context_menu_item(
+            "Transfer Without Rules",
+            Some("⌥⇧⌘R"),
+            false,
+            "transfer_no_rules",
+        ),
+        context_menu_item("Quick Look", Some("⌘Y"), true, "quick_look"),
+        context_menu_item("Get Info", Some("⌘I"), false, "get_info"),
+        context_menu_item("Edit in Remote Editor", None, false, "edit_remote"),
+        context_menu_item("Batch Rename…", None, true, "batch_rename"),
+        context_menu_item("Duplicate", Some("⌘D"), false, "duplicate"),
+        context_menu_item("Move…", None, false, "move_files"),
+        context_menu_item("New Folder…", Some("⇧⌘N"), true, "new_folder"),
+        context_menu_item("New File…", Some("⌥⌘N"), false, "new_file"),
+        context_menu_item("New Symbolic Link…", None, false, "new_symlink"),
+        context_menu_item("Copy URL", Some("⇧⌘C"), true, "copy_url"),
+    ]);
+    if is_remote {
+        items.push(context_menu_item(
+            "Send Raw Command…",
+            None,
+            false,
+            "raw_command",
+        ));
+    }
+    let mut delete_item = context_menu_item("Delete", Some("⌘⌫"), true, "delete");
+    delete_item.destructive = true;
+    items.push(delete_item);
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4340,5 +4522,31 @@ mod tests {
         assert!(!light.is_dark);
         assert!(dark.is_dark);
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn local_pane_context_menu_includes_open_and_open_with() {
+        let local_sel = build_pane_context_menu_items(false, true);
+        let local_ids: Vec<&str> = local_sel.iter().map(|i| i.action_id.as_ref()).collect();
+        assert_eq!(&local_ids[..2], &["open_local", "open_local_with"]);
+        assert!(!local_ids.contains(&"raw_command"));
+        assert!(
+            local_sel
+                .iter()
+                .find(|i| i.action_id == "transfer")
+                .expect("transfer")
+                .separator_before
+        );
+
+        let local_empty = build_pane_context_menu_items(false, false);
+        let empty_ids: Vec<&str> = local_empty.iter().map(|i| i.action_id.as_ref()).collect();
+        assert!(!empty_ids.contains(&"open_local"));
+        assert!(!empty_ids.contains(&"open_local_with"));
+
+        let remote_sel = build_pane_context_menu_items(true, true);
+        let remote_ids: Vec<&str> = remote_sel.iter().map(|i| i.action_id.as_ref()).collect();
+        assert!(!remote_ids.contains(&"open_local"));
+        assert!(!remote_ids.contains(&"open_local_with"));
+        assert!(remote_ids.contains(&"raw_command"));
     }
 }

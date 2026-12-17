@@ -1,10 +1,14 @@
 pub mod bundle;
 pub mod engine;
+pub mod oauth_config;
 pub mod state;
 #[cfg(feature = "gpui-native")]
 pub mod ui;
 
 pub use engine::{AppEngineBridge, AppEngineConfig, IsolatedMode};
+pub use oauth_config::{
+    DEFAULT_DROPBOX_CLIENT_ID, DEFAULT_DROPBOX_CLIENT_SECRET, OAUTH_CUSTOM_REDIRECT_URI,
+};
 pub use state::*;
 
 #[cfg(test)]
