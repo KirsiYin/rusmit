@@ -659,15 +659,24 @@ fn render_no_access_overlay(
                 .flex()
                 .gap(px(8.))
                 .when(pane.no_access.can_retry, |d| {
+                    let is_remote = matches!(
+                        &pane.endpoint,
+                        PaneEndpointKind::Remote { host, .. } if !host.is_empty()
+                    );
+                    let label = if is_remote { "Reconnect" } else { "Retry" };
                     d.child(render_button(
                         ("no-access-retry", which as usize),
-                        "Retry",
+                        label,
                         ButtonVariant::Primary,
                         false,
                         palette,
                         move |window, cx| {
                             view_ent_retry.update(cx, |v, cx| {
-                                v.refresh_pane(which, window, cx);
+                                if is_remote {
+                                    v.reconnect_remote_pane(which, window, cx);
+                                } else {
+                                    v.refresh_pane(which, window, cx);
+                                }
                             });
                         },
                     ))

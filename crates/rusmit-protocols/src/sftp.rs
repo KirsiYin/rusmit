@@ -512,8 +512,14 @@ impl RemoteConnection for SftpConnection {
         let mut guard = self.state.lock().await;
         if let Some(mut active) = guard.take() {
             self.log_transcript(TranscriptDirection::Outgoing, "SFTP CLOSE");
-            let _ = active.sftp.close().await;
-            let _ = active.ssh.close().await;
+            let cancel = CancellationToken::new();
+            let _ =
+                run_with_cancel_and_timeout(&cancel, std::time::Duration::from_secs(2), async {
+                    let _ = active.sftp.close().await;
+                    let _ = active.ssh.close().await;
+                    Ok(())
+                })
+                .await;
         }
         Ok(())
     }

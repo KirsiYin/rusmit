@@ -8,7 +8,7 @@ use rand::RngCore;
 use rusmit_core::{
     CancellationToken, DeadlinePolicy, EncodingDetector, ErrorKind, InMemoryKeychainStore,
     KeychainStore, MimeTypeRegistry, NonInteractivePromptHandler, PromptHandler, RusmitError,
-    RusmitResult, TranscriptSink, encode_for_remote,
+    RusmitResult, TranscriptDirection, TranscriptSink, encode_for_remote,
 };
 #[cfg(target_os = "macos")]
 use rusmit_core::{KeychainScope, MacOsKeychainStore};
@@ -21,7 +21,7 @@ use rusmit_protocols::oauth_providers::OAuth2AuthorizationSession;
 use rusmit_protocols::{
     BoxConnection, ConnectionCredentials, ConnectionFactory, ConnectionOptions, DropboxConnection,
     GoogleDriveConnection, OAuth2PkceConfig, OAuth2PkceFlow, OAuthTokenSet, OneDriveConnection,
-    ProtocolConnectionFactory, ProtocolKind, RemoteConnection, RestEndpointOverrides,
+    ProtocolConnectionFactory, ProtocolKind, RemoteConnection, RestEndpointOverrides, S3IamConfig,
     TransferRequest,
 };
 use rusmit_queue::{
@@ -195,6 +195,8 @@ pub struct AppEngineBridge {
     transcript: TranscriptSink,
     active_connections: Arc<RwLock<HashMap<Uuid, Arc<dyn RemoteConnection>>>>,
     tab_endpoints: Arc<RwLock<HashMap<Uuid, (ConnectionCredentials, ConnectionOptions)>>>,
+    tab_s3_iam: Arc<RwLock<HashMap<Uuid, S3IamConfig>>>,
+    tab_reconnect_locks: Arc<Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>>,
     staging_files: Arc<Mutex<HashMap<Uuid, Vec<PathBuf>>>>,
     local_fs: LocalFsClient,
 }
@@ -291,6 +293,8 @@ impl AppEngineBridge {
             transcript,
             active_connections: Arc::new(RwLock::new(HashMap::new())),
             tab_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            tab_s3_iam: Arc::new(RwLock::new(HashMap::new())),
+            tab_reconnect_locks: Arc::new(Mutex::new(HashMap::new())),
             staging_files: Arc::new(Mutex::new(HashMap::new())),
             local_fs: LocalFsClient,
         })
@@ -667,6 +671,34 @@ impl AppEngineBridge {
     // Remote connections & operations
     // -------------------------------------------------------------------------
 
+    async fn open_tab_connection(
+        &self,
+        creds: &ConnectionCredentials,
+        opts: &ConnectionOptions,
+        s3_iam: Option<&S3IamConfig>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Arc<dyn RemoteConnection>> {
+        let boxed = if let Some(iam_cfg) = s3_iam {
+            let factory = ProtocolConnectionFactory::new()
+                .with_options(opts.clone())
+                .with_s3_iam_config(iam_cfg.clone());
+            factory
+                .open_with_endpoints(
+                    creds,
+                    opts,
+                    &RestEndpointOverrides::default(),
+                    Some(self.transcript.clone()),
+                    cancel,
+                )
+                .await?
+        } else {
+            self.connection_factory
+                .open_with_options(creds, opts, Some(self.transcript.clone()), cancel)
+                .await?
+        };
+        Ok(Arc::from(boxed))
+    }
+
     pub async fn connect_tab_with_sheet(
         &self,
         tab_id: Uuid,
@@ -681,27 +713,11 @@ impl AppEngineBridge {
         let opts = self.effective_connection_options(sheet.to_connection_options());
         let s3_iam = sheet.s3_iam_config();
 
-        let conn_arc: Arc<dyn RemoteConnection> = if let Some(iam_cfg) = s3_iam {
-            let factory = ProtocolConnectionFactory::new()
-                .with_options(opts.clone())
-                .with_s3_iam_config(iam_cfg);
-            let boxed = factory
-                .open_with_endpoints(
-                    &creds,
-                    &opts,
-                    &RestEndpointOverrides::default(),
-                    Some(self.transcript.clone()),
-                    &cancel,
-                )
-                .await?;
-            Arc::from(boxed)
-        } else {
-            let boxed = self
-                .connection_factory
-                .open_with_options(&creds, &opts, Some(self.transcript.clone()), &cancel)
-                .await?;
-            Arc::from(boxed)
-        };
+        self.connection_pool
+            .evict_endpoint(&EndpointKey::from_credentials(&creds));
+        let conn_arc = self
+            .open_tab_connection(&creds, &opts, s3_iam.as_ref(), &cancel)
+            .await?;
 
         let pwd = conn_arc
             .pwd(&cancel)
@@ -716,6 +732,13 @@ impl AppEngineBridge {
             .write()
             .await
             .insert(tab_id, (creds.clone(), opts));
+        let mut iam_guard = self.tab_s3_iam.write().await;
+        if let Some(iam_cfg) = s3_iam {
+            iam_guard.insert(tab_id, iam_cfg);
+        } else {
+            iam_guard.remove(&tab_id);
+        }
+        drop(iam_guard);
 
         let _ = self
             .favorites_store
@@ -812,16 +835,11 @@ impl AppEngineBridge {
     ) -> RusmitResult<VfsPath> {
         let cancel = parent_cancel.child_token();
         let effective_opts = self.effective_connection_options(options);
-        let boxed = self
-            .connection_factory
-            .open_with_options(
-                &creds,
-                &effective_opts,
-                Some(self.transcript.clone()),
-                &cancel,
-            )
+        self.connection_pool
+            .evict_endpoint(&EndpointKey::from_credentials(&creds));
+        let conn_arc = self
+            .open_tab_connection(&creds, &effective_opts, None, &cancel)
             .await?;
-        let conn_arc: Arc<dyn RemoteConnection> = Arc::from(boxed);
         let pwd = conn_arc
             .pwd(&cancel)
             .await
@@ -834,13 +852,145 @@ impl AppEngineBridge {
             .write()
             .await
             .insert(tab_id, (creds, effective_opts));
+        self.tab_s3_iam.write().await.remove(&tab_id);
         Ok(pwd)
     }
 
     pub async fn disconnect_tab(&self, tab_id: Uuid) {
         self.active_connections.write().await.remove(&tab_id);
-        self.tab_endpoints.write().await.remove(&tab_id);
+        if let Some((creds, _)) = self.tab_endpoints.write().await.remove(&tab_id) {
+            self.connection_pool
+                .evict_endpoint(&EndpointKey::from_credentials(&creds));
+        }
+        self.tab_s3_iam.write().await.remove(&tab_id);
+        if let Ok(mut locks) = self.tab_reconnect_locks.lock() {
+            locks.remove(&tab_id);
+        }
         self.cleanup_tab_staging(tab_id);
+    }
+
+    fn tab_reconnect_lock(&self, tab_id: Uuid) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .tab_reconnect_locks
+            .lock()
+            .expect("tab_reconnect_locks poisoned");
+        Arc::clone(
+            locks
+                .entry(tab_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn is_reconnectable_error(err: &RusmitError) -> bool {
+        err.kind != ErrorKind::Cancelled
+            && (err.retryable || matches!(err.kind, ErrorKind::NetworkIo | ErrorKind::Timeout))
+    }
+
+    pub async fn reconnect_tab(
+        &self,
+        tab_id: Uuid,
+        parent_cancel: &CancellationToken,
+    ) -> RusmitResult<Arc<dyn RemoteConnection>> {
+        let cancel = parent_cancel.child_token();
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("reconnect cancelled"));
+        }
+        let lock = self.tab_reconnect_lock(tab_id);
+        let _guard = lock.lock().await;
+        self.reconnect_tab_locked(tab_id, &cancel).await
+    }
+
+    async fn reconnect_tab_if_stale(
+        &self,
+        tab_id: Uuid,
+        failed_conn: &Arc<dyn RemoteConnection>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Arc<dyn RemoteConnection>> {
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("reconnect cancelled"));
+        }
+        let lock = self.tab_reconnect_lock(tab_id);
+        let _guard = lock.lock().await;
+        if let Some(current) = self.active_connections.read().await.get(&tab_id).cloned()
+            && !Arc::ptr_eq(&current, failed_conn)
+        {
+            return Ok(current);
+        }
+        self.reconnect_tab_locked(tab_id, cancel).await
+    }
+
+    async fn reconnect_tab_locked(
+        &self,
+        tab_id: Uuid,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<Arc<dyn RemoteConnection>> {
+        let (creds, base_opts) = self
+            .tab_endpoints
+            .read()
+            .await
+            .get(&tab_id)
+            .cloned()
+            .ok_or_else(|| {
+                RusmitError::not_found("tab has no saved remote endpoint to reconnect")
+            })?;
+        let s3_iam = self.tab_s3_iam.read().await.get(&tab_id).cloned();
+        let effective_opts = self.effective_connection_options(base_opts);
+
+        self.transcript.append(
+            TranscriptDirection::System,
+            &format!(
+                "Reconnecting {} to {}:{}…",
+                creds.protocol.family().display_name(),
+                creds.host,
+                creds.port
+            ),
+        );
+        self.connection_pool
+            .evict_endpoint(&EndpointKey::from_credentials(&creds));
+
+        let fresh = self
+            .open_tab_connection(&creds, &effective_opts, s3_iam.as_ref(), cancel)
+            .await?;
+        self.active_connections
+            .write()
+            .await
+            .insert(tab_id, Arc::clone(&fresh));
+        self.tab_endpoints
+            .write()
+            .await
+            .insert(tab_id, (creds.clone(), effective_opts));
+        self.transcript.append(
+            TranscriptDirection::System,
+            &format!("Reconnected to {}:{}", creds.host, creds.port),
+        );
+        Ok(fresh)
+    }
+
+    async fn with_tab_connection_retry<T, F, Fut>(
+        &self,
+        tab_id: Uuid,
+        cancel: &CancellationToken,
+        mut op: F,
+    ) -> RusmitResult<T>
+    where
+        F: FnMut(Arc<dyn RemoteConnection>) -> Fut,
+        Fut: Future<Output = RusmitResult<T>>,
+    {
+        let conn = match self.get_tab_connection(tab_id).await {
+            Ok(c) => c,
+            Err(_) if self.tab_endpoints.read().await.contains_key(&tab_id) => {
+                self.reconnect_tab(tab_id, cancel).await?
+            }
+            Err(e) => return Err(e),
+        };
+        match op(Arc::clone(&conn)).await {
+            Ok(val) => Ok(val),
+            Err(err) if !cancel.is_cancelled() && Self::is_reconnectable_error(&err) => {
+                let fresh = self.reconnect_tab_if_stale(tab_id, &conn, cancel).await?;
+                op(fresh).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn get_tab_connection(
@@ -862,8 +1012,12 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<Vec<VfsNode>> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.list_dir(path, &cancel).await
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let path = path.clone();
+            let cancel = cancel.clone();
+            async move { conn.list_dir(&path, &cancel).await }
+        })
+        .await
     }
 
     pub async fn remote_mkdir(
@@ -874,8 +1028,14 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.mkdir(path, perms, &cancel).await
+        let perms_owned = perms.cloned();
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let path = path.clone();
+            let perms_owned = perms_owned.clone();
+            let cancel = cancel.clone();
+            async move { conn.mkdir(&path, perms_owned.as_ref(), &cancel).await }
+        })
+        .await
     }
 
     pub async fn create_remote_bucket_or_dir(
@@ -896,8 +1056,12 @@ impl AppEngineBridge {
         let _region = region.map(str::trim).filter(|r| !r.is_empty());
         let clean_name = crate::state::validate_non_empty_name(name)?;
         let bucket_path = VfsPath::parse(&format!("/{clean_name}"))?;
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.mkdir(&bucket_path, None, &cancel).await?;
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let bucket_path = bucket_path.clone();
+            let cancel = cancel.clone();
+            async move { conn.mkdir(&bucket_path, None, &cancel).await }
+        })
+        .await?;
         Ok(bucket_path)
     }
 
@@ -1050,14 +1214,18 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
         let req = TransferRequest {
             remote_path: path.clone(),
             byte_offset: 0,
             total_size: Some(0),
             gzipped: false,
         };
-        conn.upload(&req, &[], &cancel).await.map(|_| ())
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let req = req.clone();
+            let cancel = cancel.clone();
+            async move { conn.upload(&req, &[], &cancel).await.map(|_| ()) }
+        })
+        .await
     }
 
     pub async fn remote_create_symlink(
@@ -1068,8 +1236,13 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.create_symlink(link_path, target, &cancel).await
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let link_path = link_path.clone();
+            let target = target.clone();
+            let cancel = cancel.clone();
+            async move { conn.create_symlink(&link_path, &target, &cancel).await }
+        })
+        .await
     }
 
     pub async fn remote_rename(
@@ -1080,8 +1253,13 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.rename(from, to, &cancel).await
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let from = from.clone();
+            let to = to.clone();
+            let cancel = cancel.clone();
+            async move { conn.rename(&from, &to, &cancel).await }
+        })
+        .await
     }
 
     pub async fn batch_rename_remote(
@@ -1095,7 +1273,6 @@ impl AppEngineBridge {
         if let Some(ref err) = model.regex_error {
             return Err(RusmitError::configuration_invalid(err.clone()));
         }
-        let conn = self.get_tab_connection(tab_id).await?;
         let mut renamed = 0usize;
         for (old_name, new_name) in &model.preview_names {
             if cancel.is_cancelled() {
@@ -1107,7 +1284,13 @@ impl AppEngineBridge {
             let valid_new = crate::state::validate_non_empty_name(new_name)?;
             let from = dir.join(old_name)?;
             let to = dir.join(&valid_new)?;
-            conn.rename(&from, &to, &cancel).await?;
+            self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+                let from = from.clone();
+                let to = to.clone();
+                let cancel = cancel.clone();
+                async move { conn.rename(&from, &to, &cancel).await }
+            })
+            .await?;
             renamed += 1;
         }
         Ok(renamed)
@@ -1122,8 +1305,18 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.move_node(from, to_dir, new_name, &cancel).await
+        let new_name_owned = new_name.to_string();
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let from = from.clone();
+            let to_dir = to_dir.clone();
+            let new_name_owned = new_name_owned.clone();
+            let cancel = cancel.clone();
+            async move {
+                conn.move_node(&from, &to_dir, &new_name_owned, &cancel)
+                    .await
+            }
+        })
+        .await
     }
 
     pub async fn remote_delete(
@@ -1133,9 +1326,13 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
         for path in paths {
-            conn.delete(path, &cancel).await?;
+            self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+                let path = path.clone();
+                let cancel = cancel.clone();
+                async move { conn.delete(&path, &cancel).await }
+            })
+            .await?;
         }
         Ok(())
     }
@@ -1148,8 +1345,14 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<()> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.change_attributes(path, perms, &cancel).await
+        let perms_owned = perms.clone();
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let path = path.clone();
+            let perms_owned = perms_owned.clone();
+            let cancel = cancel.clone();
+            async move { conn.change_attributes(&path, &perms_owned, &cancel).await }
+        })
+        .await
     }
 
     pub async fn remote_raw_command(
@@ -1159,8 +1362,13 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<String> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        conn.raw_command(command, &cancel).await
+        let command_owned = command.to_string();
+        self.with_tab_connection_retry(tab_id, &cancel, |conn| {
+            let command_owned = command_owned.clone();
+            let cancel = cancel.clone();
+            async move { conn.raw_command(&command_owned, &cancel).await }
+        })
+        .await
     }
 
     // -------------------------------------------------------------------------
@@ -1502,6 +1710,30 @@ impl AppEngineBridge {
     // Remote Editor & QuickLook Preview (with staging cleanup & dirty/save invariants)
     // -------------------------------------------------------------------------
 
+    async fn download_remote_with_meta(
+        &self,
+        tab_id: Uuid,
+        remote_path: &VfsPath,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<(Option<VfsNode>, Vec<u8>)> {
+        self.with_tab_connection_retry(tab_id, cancel, |conn| {
+            let remote_path = remote_path.clone();
+            let cancel = cancel.clone();
+            async move {
+                let meta = conn.stat(&remote_path, &cancel).await.ok();
+                let req = TransferRequest {
+                    remote_path,
+                    byte_offset: 0,
+                    total_size: meta.as_ref().map(|m| m.size_bytes),
+                    gzipped: false,
+                };
+                let bytes = conn.download(&req, &cancel).await?;
+                Ok((meta, bytes))
+            }
+        })
+        .await
+    }
+
     pub async fn open_remote_editor(
         &self,
         tab_id: Uuid,
@@ -1512,15 +1744,9 @@ impl AppEngineBridge {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("open_remote_editor cancelled"));
         }
-        let conn = self.get_tab_connection(tab_id).await?;
-        let meta = conn.stat(remote_path, &cancel).await.ok();
-        let req = TransferRequest {
-            remote_path: remote_path.clone(),
-            byte_offset: 0,
-            total_size: meta.as_ref().map(|m| m.size_bytes),
-            gzipped: false,
-        };
-        let bytes = conn.download(&req, &cancel).await?;
+        let (meta, bytes) = self
+            .download_remote_with_meta(tab_id, remote_path, &cancel)
+            .await?;
 
         tokio::fs::create_dir_all(&self.config.staging_root).await?;
         let safe_name = remote_path
@@ -1581,14 +1807,6 @@ impl AppEngineBridge {
             return Err(err);
         }
 
-        let conn = match self.get_tab_connection(tab_id).await {
-            Ok(c) => c,
-            Err(err) => {
-                editor.mark_save_failed(err.to_string());
-                return Err(err);
-            }
-        };
-
         let req = TransferRequest {
             remote_path: editor.remote_path.clone(),
             byte_offset: 0,
@@ -1596,7 +1814,16 @@ impl AppEngineBridge {
             gzipped: false,
         };
 
-        match conn.upload(&req, &encoded, &cancel).await {
+        let upload_res = self
+            .with_tab_connection_retry(tab_id, &cancel, |conn| {
+                let req = req.clone();
+                let encoded = encoded.clone();
+                let cancel = cancel.clone();
+                async move { conn.upload(&req, &encoded, &cancel).await }
+            })
+            .await;
+
+        match upload_res {
             Ok(written) => {
                 if let Some(ref staging) = editor.local_staging_path {
                     let _ = tokio::fs::write(staging, &encoded).await;
@@ -1635,15 +1862,9 @@ impl AppEngineBridge {
         parent_cancel: &CancellationToken,
     ) -> RusmitResult<QuickLookPreviewModel> {
         let cancel = parent_cancel.child_token();
-        let conn = self.get_tab_connection(tab_id).await?;
-        let meta = conn.stat(remote_path, &cancel).await.ok();
-        let req = TransferRequest {
-            remote_path: remote_path.clone(),
-            byte_offset: 0,
-            total_size: meta.as_ref().map(|m| m.size_bytes),
-            gzipped: false,
-        };
-        let bytes = conn.download(&req, &cancel).await?;
+        let (meta, bytes) = self
+            .download_remote_with_meta(tab_id, remote_path, &cancel)
+            .await?;
         let mut ql = QuickLookPreviewModel::default();
         ql.open_bytes(
             remote_path.clone(),
@@ -1893,7 +2114,7 @@ mod tests {
     use rusmit_core::TranscriptDirection;
     use rusmit_sync::SyncDirection;
     use rusmit_vfs::NodeKind;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct TempDir(PathBuf);
 
@@ -1919,10 +2140,27 @@ mod tests {
     struct EngineMockState {
         files: Mutex<HashMap<String, Vec<u8>>>,
         fail_uploads: AtomicBool,
+        network_down: AtomicBool,
+        dead_generation: AtomicUsize,
+        open_count: AtomicUsize,
     }
 
     struct EngineMockConn {
         state: Arc<EngineMockState>,
+        generation: usize,
+    }
+
+    impl EngineMockConn {
+        fn check_alive(&self) -> RusmitResult<()> {
+            if self.state.network_down.load(Ordering::SeqCst)
+                || self.generation <= self.state.dead_generation.load(Ordering::SeqCst)
+            {
+                return Err(RusmitError::network_io(
+                    "simulated broken socket after network drop",
+                ));
+            }
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -1955,6 +2193,7 @@ mod tests {
             dir: &VfsPath,
             _cancel: &CancellationToken,
         ) -> RusmitResult<Vec<VfsNode>> {
+            self.check_alive()?;
             let prefix = if dir.is_root() {
                 "/".to_string()
             } else {
@@ -2015,6 +2254,7 @@ mod tests {
             _perms: Option<&FilePermissions>,
             _cancel: &CancellationToken,
         ) -> RusmitResult<()> {
+            self.check_alive()?;
             Ok(())
         }
         async fn download(
@@ -2022,6 +2262,7 @@ mod tests {
             req: &TransferRequest,
             _cancel: &CancellationToken,
         ) -> RusmitResult<Vec<u8>> {
+            self.check_alive()?;
             self.state
                 .files
                 .lock()
@@ -2120,6 +2361,7 @@ mod tests {
             command: &str,
             _cancel: &CancellationToken,
         ) -> RusmitResult<String> {
+            self.check_alive()?;
             Ok(format!("200 OK: {command}"))
         }
         async fn keep_alive(&self, _cancel: &CancellationToken) -> RusmitResult<()> {
@@ -2140,11 +2382,16 @@ mod tests {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled("open cancelled"));
             }
+            if self.0.network_down.load(Ordering::SeqCst) {
+                return Err(RusmitError::network_io("network unreachable"));
+            }
             if let Some(sink) = transcript {
                 sink.append(TranscriptDirection::Outgoing, "OPEN mock-sftp");
             }
+            let generation = self.0.open_count.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(Box::new(EngineMockConn {
                 state: Arc::clone(&self.0),
+                generation,
             }))
         }
     }
@@ -2939,5 +3186,106 @@ mod tests {
             .expect("vault sync")
             .expect("cursor");
         assert_eq!(cursor.revision, 1);
+    }
+
+    #[tokio::test]
+    async fn engine_auto_reconnects_after_network_drop_and_recovers_on_retry() {
+        let temp = TempDir::new("rusmit_eng_reconnect");
+        let mock_state = Arc::new(EngineMockState::default());
+        mock_state
+            .files
+            .lock()
+            .expect("lock")
+            .insert("/remote/hello.txt".to_string(), b"hello-reconnect".to_vec());
+        let bridge = AppEngineBridge::isolated(temp.path())
+            .expect("bridge")
+            .with_connection_factory(Arc::new(EngineMockFactory(Arc::clone(&mock_state))));
+
+        let tab_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let sheet = ConnectSheetModel {
+            host: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        let pwd = bridge
+            .connect_tab_with_sheet(tab_id, &sheet, &cancel)
+            .await
+            .expect("initial connect");
+        assert_eq!(pwd.as_str(), "/remote");
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 1);
+
+        let nodes = bridge
+            .list_remote_dir(tab_id, &pwd, &cancel)
+            .await
+            .expect("initial list");
+        assert_eq!(nodes.len(), 1);
+
+        // Simulate full network outage: existing connection #1 dies AND new connects fail
+        mock_state.dead_generation.store(1, Ordering::SeqCst);
+        mock_state.network_down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            bridge
+                .list_remote_dir(tab_id, &pwd, &cancel)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::NetworkIo
+        );
+        assert_eq!(
+            bridge
+                .reconnect_tab(tab_id, &cancel)
+                .await
+                .err()
+                .expect("offline reconnect err")
+                .kind,
+            ErrorKind::NetworkIo
+        );
+
+        // Network recovers: old connection #1 is still broken, so list_remote_dir must auto-reconnect to #2
+        mock_state.network_down.store(false, Ordering::SeqCst);
+        let recovered = bridge
+            .list_remote_dir(tab_id, &pwd, &cancel)
+            .await
+            .expect("auto-reconnect list");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 2);
+
+        // Explicit reconnect_tab opens fresh connection #3
+        bridge
+            .reconnect_tab(tab_id, &cancel)
+            .await
+            .expect("explicit reconnect");
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 3);
+
+        // Drop #3 and verify other remote operations (raw_command / mkdir) also auto-reconnect cleanly
+        mock_state.dead_generation.store(3, Ordering::SeqCst);
+        assert_eq!(
+            bridge
+                .remote_raw_command(tab_id, "NOOP", &cancel)
+                .await
+                .expect("raw after drop"),
+            "200 OK: NOOP"
+        );
+        assert_eq!(mock_state.open_count.load(Ordering::SeqCst), 4);
+        bridge
+            .remote_mkdir(
+                tab_id,
+                &VfsPath::parse("/remote/newdir").expect("p"),
+                None,
+                &cancel,
+            )
+            .await
+            .expect("mkdir after reconnect");
+
+        bridge.disconnect_tab(tab_id).await;
+        assert_eq!(
+            bridge
+                .reconnect_tab(tab_id, &cancel)
+                .await
+                .err()
+                .expect("disconnected reconnect err")
+                .kind,
+            ErrorKind::NotFound
+        );
     }
 }

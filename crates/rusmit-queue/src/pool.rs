@@ -10,6 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+const KEEP_ALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCONNECT_EVICT_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn disconnect_bounded(mut conn: Box<dyn RemoteConnection>) {
+    let _ = tokio::time::timeout(DISCONNECT_EVICT_TIMEOUT, conn.disconnect()).await;
+}
+
+fn spawn_disconnect_bounded(conn: Box<dyn RemoteConnection>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(disconnect_bounded(conn));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EndpointKey {
     pub protocol: ProtocolKind,
@@ -304,15 +317,16 @@ impl ConnectionPool {
                 })?;
                 guard.get_mut(key).and_then(|q| q.pop_back())
             };
-            let Some(mut slot) = popped else {
+            let Some(slot) = popped else {
                 break;
             };
             if self.config.is_idle_expired(slot.idle_since, Instant::now()) {
-                let _ = slot.conn.disconnect().await;
+                disconnect_bounded(slot.conn).await;
                 continue;
             }
-            match slot.conn.keep_alive(cancel).await {
-                Ok(()) => {
+            match tokio::time::timeout(KEEP_ALIVE_PROBE_TIMEOUT, slot.conn.keep_alive(cancel)).await
+            {
+                Ok(Ok(())) => {
                     tracing::debug!(?key, "reusing pooled connection");
                     return Ok(PooledConnection {
                         key: key.clone(),
@@ -323,13 +337,13 @@ impl ConnectionPool {
                         max_connections: self.config.max_connections,
                     });
                 }
-                Err(err) if err.kind == ErrorKind::Cancelled => {
-                    let _ = slot.conn.disconnect().await;
+                Ok(Err(err)) if err.kind == ErrorKind::Cancelled => {
+                    disconnect_bounded(slot.conn).await;
                     return Err(err);
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     tracing::debug!(?key, "evicting unhealthy pooled connection");
-                    let _ = slot.conn.disconnect().await;
+                    disconnect_bounded(slot.conn).await;
                 }
             }
         }
@@ -376,8 +390,25 @@ impl ConnectionPool {
             evicted
         };
         let count = expired.len();
-        for mut conn in expired {
-            let _ = conn.disconnect().await;
+        for conn in expired {
+            disconnect_bounded(conn).await;
+        }
+        count
+    }
+
+    pub fn evict_endpoint(&self, key: &EndpointKey) -> usize {
+        let evicted: Vec<Box<dyn RemoteConnection>> = {
+            let Ok(mut guard) = self.slots.lock() else {
+                return 0;
+            };
+            match guard.remove(key) {
+                Some(queue) => queue.into_iter().map(|s| s.conn).collect(),
+                None => Vec::new(),
+            }
+        };
+        let count = evicted.len();
+        for conn in evicted {
+            spawn_disconnect_bounded(conn);
         }
         count
     }
@@ -395,8 +426,8 @@ impl ConnectionPool {
             }
             out
         };
-        for mut conn in all {
-            let _ = conn.disconnect().await;
+        for conn in all {
+            disconnect_bounded(conn).await;
         }
     }
 }
@@ -710,6 +741,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(pool.expire_idle_connections().await, 1);
         assert_eq!(pool.idle_count(&key), 0);
+
+        let c5 = pool
+            .acquire_connection(&key, &creds, &factory, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(c5.raw_command("", &cancel).await.unwrap(), "conn-4");
+        c5.release().await;
+        assert_eq!(pool.idle_count(&key), 1);
+        assert_eq!(pool.evict_endpoint(&key), 1);
+        assert_eq!(pool.idle_count(&key), 0);
+        let c6 = pool
+            .acquire_connection(&key, &creds, &factory, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(c6.raw_command("", &cancel).await.unwrap(), "conn-5");
+        drop(c6);
+
         pool.drain_all().await;
     }
 

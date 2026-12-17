@@ -1788,6 +1788,12 @@ async fn execute_local_dir_to_remote(
     Ok((uploaded_bytes, None, false))
 }
 
+fn poison_if_transport_error(conn: &mut PooledConnection, err: &RusmitError) {
+    if err.retryable || matches!(err.kind, ErrorKind::NetworkIo | ErrorKind::Timeout) {
+        conn.mark_poisoned();
+    }
+}
+
 async fn execute_local_to_remote(
     ctx: &mut WorkerCtx<'_>,
     src_local: &Path,
@@ -1816,29 +1822,34 @@ async fn execute_local_to_remote(
         dst.path,
         ctx.params.resolver.as_ref(),
     );
-    if src_meta.is_dir() {
-        return execute_local_dir_to_remote(&mut conn, ctx, src_local, dst.path, effective_mode)
-            .await;
+    let res = if src_meta.is_dir() {
+        execute_local_dir_to_remote(&mut conn, ctx, src_local, dst.path, effective_mode).await
+    } else {
+        let total_size = src_meta.len();
+        ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+        match resolve_remote_upload_target(&*conn, dst.path, total_size, effective_mode, ctx.cancel)
+            .await
+        {
+            Ok(Some((target_remote, byte_offset))) => {
+                let spec = UploadFileSpec {
+                    src_local,
+                    target_remote: &target_remote,
+                    byte_offset,
+                    total_size,
+                    progress: ProgressOffset::single_file(total_size),
+                };
+                upload_single_local_file(&mut conn, ctx, &spec)
+                    .await
+                    .map(|(uploaded, digest)| (uploaded, Some(digest), false))
+            }
+            Ok(None) => Ok((0, None, false)),
+            Err(err) => Err(err),
+        }
+    };
+    if let Err(ref err) = res {
+        poison_if_transport_error(&mut conn, err);
     }
-
-    let total_size = src_meta.len();
-    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
-    let Some((target_remote, byte_offset)) =
-        resolve_remote_upload_target(&*conn, dst.path, total_size, effective_mode, ctx.cancel)
-            .await?
-    else {
-        return Ok((0, None, false));
-    };
-
-    let spec = UploadFileSpec {
-        src_local,
-        target_remote: &target_remote,
-        byte_offset,
-        total_size,
-        progress: ProgressOffset::single_file(total_size),
-    };
-    let (uploaded, digest) = upload_single_local_file(&mut conn, ctx, &spec).await?;
-    Ok((uploaded, Some(digest), false))
+    res
 }
 
 async fn collect_local_sibling_names(parent: &Path) -> HashSet<String> {
@@ -2079,33 +2090,46 @@ async fn execute_remote_to_local(
         *st = JobState::Running;
     }
 
-    let src_node = conn.stat(src.path, ctx.cancel).await?;
-    let effective_mode = resolve_conflict(
-        ctx.params.conflict_mode,
-        &ctx.params.dest_path,
-        ctx.params.resolver.as_ref(),
-    );
-    if src_node.kind.is_folder_like() {
-        return execute_remote_dir_to_local(&mut conn, ctx, src.path, dst_local, effective_mode)
+    let res = async {
+        let src_node = conn.stat(src.path, ctx.cancel).await?;
+        let effective_mode = resolve_conflict(
+            ctx.params.conflict_mode,
+            &ctx.params.dest_path,
+            ctx.params.resolver.as_ref(),
+        );
+        if src_node.kind.is_folder_like() {
+            return execute_remote_dir_to_local(
+                &mut conn,
+                ctx,
+                src.path,
+                dst_local,
+                effective_mode,
+            )
             .await;
+        }
+
+        let total_size = src_node.size_bytes;
+        ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+        let Some((target_local, byte_offset)) =
+            resolve_local_download_target(dst_local, total_size, effective_mode).await?
+        else {
+            return Ok((0, None, false));
+        };
+
+        let spec = DownloadFileSpec {
+            remote_path: src.path,
+            target_local: &target_local,
+            byte_offset,
+            total_size,
+            progress: ProgressOffset::single_file(total_size),
+        };
+        download_single_remote_file(&mut conn, ctx, &spec).await
     }
-
-    let total_size = src_node.size_bytes;
-    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
-    let Some((target_local, byte_offset)) =
-        resolve_local_download_target(dst_local, total_size, effective_mode).await?
-    else {
-        return Ok((0, None, false));
-    };
-
-    let spec = DownloadFileSpec {
-        remote_path: src.path,
-        target_local: &target_local,
-        byte_offset,
-        total_size,
-        progress: ProgressOffset::single_file(total_size),
-    };
-    download_single_remote_file(&mut conn, ctx, &spec).await
+    .await;
+    if let Err(ref err) = res {
+        poison_if_transport_error(&mut conn, err);
+    }
+    res
 }
 
 fn local_part_path(target_local: &Path, is_resume: bool) -> PathBuf {
@@ -2401,20 +2425,28 @@ async fn execute_server_to_server(
         *st = JobState::Running;
     }
 
-    let src_node = src_conn.stat(src.path, ctx.cancel).await?;
-    if src_node.kind.is_folder_like() {
-        return execute_remote_dir_to_remote(&mut src_conn, &mut dst_conn, ctx, src, dst).await;
-    }
+    let res = async {
+        let src_node = src_conn.stat(src.path, ctx.cancel).await?;
+        if src_node.kind.is_folder_like() {
+            return execute_remote_dir_to_remote(&mut src_conn, &mut dst_conn, ctx, src, dst).await;
+        }
 
-    let total_size = src_node.size_bytes;
-    ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
-    let spec = RelayFileSpec {
-        src,
-        dst,
-        total_size,
-        progress: ProgressOffset::single_file(total_size),
-    };
-    relay_single_remote_file(&mut src_conn, &mut dst_conn, ctx, &spec).await
+        let total_size = src_node.size_bytes;
+        ctx.params.total_bytes.store(total_size, Ordering::Relaxed);
+        let spec = RelayFileSpec {
+            src,
+            dst,
+            total_size,
+            progress: ProgressOffset::single_file(total_size),
+        };
+        relay_single_remote_file(&mut src_conn, &mut dst_conn, ctx, &spec).await
+    }
+    .await;
+    if let Err(ref err) = res {
+        poison_if_transport_error(&mut src_conn, err);
+        poison_if_transport_error(&mut dst_conn, err);
+    }
+    res
 }
 
 #[derive(Debug, Default)]

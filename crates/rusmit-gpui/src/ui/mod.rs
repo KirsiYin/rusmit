@@ -2107,6 +2107,63 @@ impl RootWindowView {
         );
     }
 
+    pub fn reconnect_remote_pane(
+        &mut self,
+        which: SelectedPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.state.active_window().dual_pane.active_tab().clone();
+        let tab_id = tab.id;
+        let pane = tab.pane(which).clone();
+        let cancel = tab.new_child_cancel();
+        let target_path = pane.current_path.clone();
+        let host = match &pane.endpoint {
+            PaneEndpointKind::Remote { host, .. } if !host.is_empty() => host.clone(),
+            _ => {
+                self.refresh_pane(which, window, cx);
+                return;
+            }
+        };
+
+        self.state
+            .active_window_mut()
+            .dual_pane
+            .active_tab_mut()
+            .pane_mut(which)
+            .loading = true;
+        self.set_status(format!("Reconnecting to {host}…"), false);
+        let bridge = self.engine.clone();
+
+        self.spawn_engine(
+            window,
+            cx,
+            async move {
+                bridge.reconnect_tab(tab_id, &cancel).await?;
+                bridge.list_remote_dir(tab_id, &target_path, &cancel).await
+            },
+            move |this, res, _, cx| {
+                let p = this
+                    .state
+                    .active_window_mut()
+                    .dual_pane
+                    .active_tab_mut()
+                    .pane_mut(which);
+                match res {
+                    Ok(nodes) => {
+                        p.set_nodes(nodes);
+                        this.set_status(format!("Reconnected to {host}"), false);
+                    }
+                    Err(e) => {
+                        p.set_error(&e);
+                        this.set_status(format!("Reconnect failed: {e}"), true);
+                    }
+                }
+                this.refresh_transcript_entries(cx);
+            },
+        );
+    }
+
     pub fn navigate_pane_local_path(
         &mut self,
         which: SelectedPane,
