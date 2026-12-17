@@ -39,6 +39,8 @@ pub struct BundleConfig {
     pub build_version: String,
     pub minimum_system_version: String,
     pub release_profile: bool,
+    #[serde(default)]
+    pub fast_release: bool,
     pub skip_build: bool,
     pub skip_smoke: bool,
 }
@@ -57,6 +59,7 @@ impl Default for BundleConfig {
             build_version: DEFAULT_BUILD_VERSION.to_string(),
             minimum_system_version: DEFAULT_MIN_SYSTEM_VERSION.to_string(),
             release_profile: true,
+            fast_release: false,
             skip_build: false,
             skip_smoke: false,
         }
@@ -80,7 +83,9 @@ impl BundleConfig {
     }
 
     pub fn profile_dir_name(&self) -> &'static str {
-        if self.release_profile {
+        if self.fast_release {
+            "release-fast"
+        } else if self.release_profile {
             "release"
         } else {
             "debug"
@@ -915,7 +920,9 @@ pub fn package_app_bundle(config: &BundleConfig) -> Result<BundleReport, String>
     if !config.skip_build {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(&workspace_root).arg("build");
-        if config.release_profile {
+        if config.fast_release {
+            cmd.args(["--profile", "release-fast"]);
+        } else if config.release_profile {
             cmd.arg("--release");
         }
         cmd.args(["-p", "rusmit-gpui", "--bin", &config.executable_name]);
@@ -1020,6 +1027,11 @@ mod tests {
             PathBuf::from("/tmp/Custom.APP")
         );
         assert_eq!(BundleConfig::default().profile_dir_name(), "release");
+        let fast_cfg = BundleConfig {
+            fast_release: true,
+            ..Default::default()
+        };
+        assert_eq!(fast_cfg.profile_dir_name(), "release-fast");
         let debug_cfg = BundleConfig {
             release_profile: false,
             display_name: "Rusmit & <Clean> \"App\" '1'".to_string(),

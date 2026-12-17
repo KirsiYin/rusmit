@@ -13,6 +13,7 @@ fn print_usage() {
          Options:\n\
          \x20 --output <dir>   Output directory or .app path (default: target/bundle)\n\
          \x20 --release        Build release profile (default)\n\
+         \x20 --fast           Build release-fast profile (no LTO, incremental)\n\
          \x20 --debug          Build debug profile\n\
          \x20 --skip-build     Bundle an already-built binary without invoking cargo build\n\
          \x20 --skip-smoke     Skip --isolated --smoke-exit launch check\n\
@@ -66,8 +67,18 @@ fn parse_args_from<S: AsRef<str>>(
                 output_override = Some(PathBuf::from(val.as_ref()));
                 idx += 1;
             }
-            "--release" => cfg.release_profile = true,
-            "--debug" => cfg.release_profile = false,
+            "--release" => {
+                cfg.release_profile = true;
+                cfg.fast_release = false;
+            }
+            "--fast" => {
+                cfg.release_profile = true;
+                cfg.fast_release = true;
+            }
+            "--debug" => {
+                cfg.release_profile = false;
+                cfg.fast_release = false;
+            }
             "--skip-build" => cfg.skip_build = true,
             "--skip-smoke" => cfg.skip_smoke = true,
             "--verify-launch" => cfg.skip_smoke = false,
@@ -186,6 +197,10 @@ mod tests {
         .expect("direct .app");
         assert!(app_cfg.release_profile && !app_cfg.skip_smoke);
         assert_eq!(app_cfg.output_dir, PathBuf::from("/tmp/Direct.app"));
+
+        let (fast_cfg, _) = parse_args_from(&["--fast"], Some(PathBuf::from("/ws"))).expect("fast");
+        assert!(fast_cfg.fast_release && fast_cfg.release_profile);
+        assert_eq!(fast_cfg.profile_dir_name(), "release-fast");
 
         assert_eq!(parse_args_from(&["-h"], None), Err(ParseArgsError::Help));
         assert_eq!(

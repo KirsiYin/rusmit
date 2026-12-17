@@ -115,9 +115,20 @@ fn load_native_root_store(strict: bool) -> RusmitResult<RootCertStore> {
     Ok(roots)
 }
 
+pub fn default_crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+    let _ = ClientConfig::builder();
+    Arc::clone(
+        CryptoProvider::get_default()
+            .expect("rustls crate features must provide a default CryptoProvider"),
+    )
+}
+
 impl TrustPolicyCertVerifier {
     pub fn new(policy: TlsTrustPolicy) -> RusmitResult<Self> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = default_crypto_provider();
         let webpki = match policy {
             TlsTrustPolicy::InsecureTestbedOnly => None,
             TlsTrustPolicy::SystemRootsStrict | TlsTrustPolicy::AllowFingerprint { .. } => {
@@ -232,7 +243,7 @@ impl ServerCertVerifier for TrustPolicyCertVerifier {
 }
 
 pub fn build_rustls_client_config(policy: &TlsTrustPolicy) -> RusmitResult<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = default_crypto_provider();
     let verifier = Arc::new(TrustPolicyCertVerifier::new(policy.clone())?);
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

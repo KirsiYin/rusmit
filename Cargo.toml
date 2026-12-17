@@ -20,7 +20,7 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -40,8 +40,8 @@ chardetng = "0.1"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-tokio-rustls = "0.26"
-rustls = "0.23"
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 hmac = "0.12"
@@ -79,5 +79,12 @@ rusmit-testkit = { path = "crates/rusmit-testkit" }
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
+panic = "abort"
 strip = "symbols"
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

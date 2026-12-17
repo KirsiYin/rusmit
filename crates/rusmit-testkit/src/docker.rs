@@ -405,10 +405,7 @@ async fn connect_ftps_control_tls(cfg: &DockerTestbedConfig) -> RusmitResult<Tls
 
     let policy = load_ftps_trust_policy(&cfg.ftps_cert_path)?;
     let verifier = Arc::new(PinnedTlsVerifier { policy });
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls_cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| RusmitError::new(ErrorKind::Internal, format!("rustls versions: {e}")))?
+    let tls_cfg = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
