@@ -13,7 +13,7 @@ pub const DEFAULT_DISPLAY_NAME: &str = "Rusmit";
 pub const DEFAULT_BUNDLE_IDENTIFIER: &str = "dev.rusmit.app";
 pub const DEFAULT_EXECUTABLE_NAME: &str = "rusmit";
 pub const DEFAULT_ICON_FILE: &str = "AppIcon";
-pub const DEFAULT_SHORT_VERSION: &str = "0.1.0";
+pub const DEFAULT_SHORT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_BUILD_VERSION: &str = "1";
 pub const DEFAULT_MIN_SYSTEM_VERSION: &str = "13.0";
 
