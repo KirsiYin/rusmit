@@ -1,6 +1,6 @@
 use crate::state::{ActiveSheet, SelectedPane};
 use crate::ui::RootWindowView;
-use crate::ui::servers_view::protocol_short_label;
+use crate::ui::servers_view::{is_protocol_enabled_in_ui, protocol_short_label};
 use crate::ui::theme::{IconKind, ThemePalette, render_icon};
 use crate::ui::widgets::{
     ButtonVariant, render_badge, render_button, render_checkbox, render_field_row,
@@ -36,7 +36,7 @@ pub fn render_connect_sheet(
         .flex()
         .flex_col()
         .gap(px(10.))
-        // Protocol switcher across all 18 ProtocolKind variants
+        // Protocol switcher: verified protocols enabled, unverified protocols disabled as Incoming
         .child(
             div()
                 .flex()
@@ -47,14 +47,16 @@ pub fn render_connect_sheet(
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text_secondary)
-                        .child("PROTOCOL (18 VARIANTS)"),
+                        .child("PROTOCOL"),
                 )
                 .child(
                     div().flex().flex_row().flex_wrap().gap(px(4.)).children(
                         ProtocolKind::all_variants()
                             .iter()
+                            .copied()
+                            .filter(|&pk| is_protocol_enabled_in_ui(pk))
                             .enumerate()
-                            .map(|(ix, &pk)| {
+                            .map(|(ix, pk)| {
                                 let active = sheet.protocol == pk;
                                 div()
                                     .id(("conn-proto", ix))
@@ -86,6 +88,37 @@ pub fn render_connect_sheet(
                                         });
                                         cx.notify();
                                     }))
+                                    .child(protocol_short_label(pk))
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("INCOMING (DISABLED)"),
+                )
+                .child(
+                    div().flex().flex_row().flex_wrap().gap(px(4.)).children(
+                        ProtocolKind::all_variants()
+                            .iter()
+                            .copied()
+                            .filter(|&pk| !is_protocol_enabled_in_ui(pk))
+                            .enumerate()
+                            .map(|(ix, pk)| {
+                                div()
+                                    .id(("conn-proto-disabled", ix))
+                                    .px(px(7.))
+                                    .py(px(4.))
+                                    .rounded(px(5.))
+                                    .bg(palette.surface_alt_bg)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .opacity(0.45)
+                                    .cursor_default()
                                     .child(protocol_short_label(pk))
                             }),
                     ),
@@ -392,39 +425,46 @@ pub fn render_connect_sheet(
                                     .child("AZURE STORAGE"),
                             )
                             .child(
-                                div().flex().gap(px(6.)).children(
-                                    [
-                                        (AzureStorageMode::Blob, "Blob Storage"),
-                                        (AzureStorageMode::FileShares, "File Shares"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, (m, lbl))| {
-                                        let active = sheet.form_fields.azure_mode == m;
-                                        div()
-                                            .id(("az-mode", ix))
-                                            .px(px(8.))
-                                            .py(px(3.))
-                                            .rounded(px(4.))
-                                            .bg(if active {
-                                                palette.accent
-                                            } else {
-                                                palette.badge_bg
-                                            })
-                                            .text_xs()
-                                            .text_color(if active {
+                                div().flex().gap(px(6.)).children([
+                                    div()
+                                        .id(("az-mode", 0usize))
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .bg(if sheet.form_fields.azure_mode == AzureStorageMode::Blob {
+                                            palette.accent
+                                        } else {
+                                            palette.badge_bg
+                                        })
+                                        .text_xs()
+                                        .text_color(
+                                            if sheet.form_fields.azure_mode
+                                                == AzureStorageMode::Blob
+                                            {
                                                 palette.text_on_accent
                                             } else {
                                                 palette.text_primary
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |v, _, _, cx| {
-                                                v.state.connect_sheet.form_fields.azure_mode = m;
-                                                cx.notify();
-                                            }))
-                                            .child(lbl)
-                                    }),
-                                ),
+                                            },
+                                        )
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.state.connect_sheet.form_fields.azure_mode =
+                                                AzureStorageMode::Blob;
+                                            cx.notify();
+                                        }))
+                                        .child("Blob Storage"),
+                                    div()
+                                        .id(("az-mode", 1usize))
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(4.))
+                                        .bg(palette.badge_bg)
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .opacity(0.45)
+                                        .cursor_default()
+                                        .child("File Shares (Incoming)"),
+                                ]),
                             ),
                     )
                     .child(render_field_row(

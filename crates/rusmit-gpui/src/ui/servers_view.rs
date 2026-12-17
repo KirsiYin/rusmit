@@ -406,8 +406,10 @@ pub fn render_favorites_editor_sheet(
                     div().flex().flex_row().flex_wrap().gap(px(5.)).children(
                         ProtocolKind::all_variants()
                             .iter()
+                            .copied()
+                            .filter(|&pk| is_protocol_enabled_in_ui(pk))
                             .enumerate()
-                            .map(|(ix, &pk)| {
+                            .map(|(ix, pk)| {
                                 let active = ed.draft_protocol.0 == pk;
                                 div()
                                     .id(("fav-proto-item", ix))
@@ -442,6 +444,37 @@ pub fn render_favorites_editor_sheet(
                                         let _ = window;
                                         cx.notify();
                                     }))
+                                    .child(protocol_short_label(pk))
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("INCOMING (DISABLED)"),
+                )
+                .child(
+                    div().flex().flex_row().flex_wrap().gap(px(5.)).children(
+                        ProtocolKind::all_variants()
+                            .iter()
+                            .copied()
+                            .filter(|&pk| !is_protocol_enabled_in_ui(pk))
+                            .enumerate()
+                            .map(|(ix, pk)| {
+                                div()
+                                    .id(("fav-proto-disabled", ix))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(5.))
+                                    .bg(palette.surface_alt_bg)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .opacity(0.45)
+                                    .cursor_default()
                                     .child(protocol_short_label(pk))
                             }),
                     ),
@@ -828,6 +861,23 @@ pub fn render_favorites_editor_sheet(
     )
 }
 
+/// Returns whether a protocol has been verified against a live service or real Docker server
+/// and is enabled for selection in the desktop UI. Unverified (mock-only) protocols remain
+/// disabled as "Incoming" until verified against real endpoints.
+pub fn is_protocol_enabled_in_ui(pk: ProtocolKind) -> bool {
+    matches!(
+        pk,
+        ProtocolKind::Sftp
+            | ProtocolKind::Ftp
+            | ProtocolKind::FtpExplicitTls
+            | ProtocolKind::WebDav
+            | ProtocolKind::WebDavHttps
+            | ProtocolKind::S3
+            | ProtocolKind::Azure
+            | ProtocolKind::Dropbox
+    )
+}
+
 pub fn protocol_short_label(pk: ProtocolKind) -> &'static str {
     match pk {
         ProtocolKind::Sftp => ProtocolKind::LABEL_SFTP,
@@ -991,5 +1041,29 @@ mod tests {
 
         let unique: HashSet<&str> = actual.iter().copied().collect();
         assert_eq!(unique.len(), ProtocolKind::all_variants().len());
+
+        let enabled: Vec<ProtocolKind> = ProtocolKind::all_variants()
+            .iter()
+            .copied()
+            .filter(|&pk| is_protocol_enabled_in_ui(pk))
+            .collect();
+        assert_eq!(
+            enabled,
+            vec![
+                ProtocolKind::Ftp,
+                ProtocolKind::FtpExplicitTls,
+                ProtocolKind::Sftp,
+                ProtocolKind::WebDav,
+                ProtocolKind::WebDavHttps,
+                ProtocolKind::S3,
+                ProtocolKind::Azure,
+                ProtocolKind::Dropbox,
+            ]
+        );
+        assert!(!is_protocol_enabled_in_ui(ProtocolKind::GoogleDrive));
+        assert!(!is_protocol_enabled_in_ui(ProtocolKind::OneDrive));
+        assert!(!is_protocol_enabled_in_ui(ProtocolKind::Box));
+        assert!(!is_protocol_enabled_in_ui(ProtocolKind::B2));
+        assert!(!is_protocol_enabled_in_ui(ProtocolKind::OpenStackSwift));
     }
 }
