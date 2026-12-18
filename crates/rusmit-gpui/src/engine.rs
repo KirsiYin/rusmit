@@ -1480,7 +1480,7 @@ impl AppEngineBridge {
         protocol: ProtocolKind,
         form_fields: &ProtocolFormFields,
     ) -> RusmitResult<OAuth2AuthorizationSession> {
-        let redirect_uri = if protocol == ProtocolKind::Dropbox && cfg!(target_os = "macos") {
+        let redirect_uri = if protocol == ProtocolKind::Dropbox {
             crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI.to_string()
         } else {
             let port = if form_fields.oauth_redirect_port == 0 {
@@ -1646,11 +1646,11 @@ impl AppEngineBridge {
                 .is_some_and(|v| !v.trim().is_empty())
             && !oauth_sheet.state_token.trim().is_empty();
 
-        // Custom URL scheme flow (x-rusmit-oauth://callback) on macOS — no localhost port needed.
+        // Custom URL scheme flow (x-rusmit-oauth://callback) across macOS, Windows, and Linux.
         let use_custom_scheme = if has_existing_session {
             oauth_sheet.redirect_uri.starts_with("x-rusmit-oauth://")
         } else {
-            protocol == ProtocolKind::Dropbox && cfg!(target_os = "macos")
+            protocol == ProtocolKind::Dropbox
         };
 
         if use_custom_scheme {
@@ -1669,6 +1669,10 @@ impl AppEngineBridge {
                 (session.state, session.authorization_url)
             };
 
+            if !self.is_isolated() {
+                crate::oauth_scheme::register_custom_url_scheme_if_needed();
+            }
+
             let (tx, rx) = tokio::sync::oneshot::channel();
             {
                 let mut map = self
@@ -1678,8 +1682,55 @@ impl AppEngineBridge {
                 map.insert(expected_state.clone(), tx);
             }
 
+            #[cfg(not(target_os = "macos"))]
+            let ipc_listener = crate::oauth_scheme::OAuthIpcListener::bind(&self.config.storage_root)
+                .await
+                .ok();
+
             let _ = self.open_external_url(&auth_url).await;
 
+            #[cfg(not(target_os = "macos"))]
+            let code = if let Some(ipc) = ipc_listener {
+                let mut rx = rx;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                            map.remove(&expected_state);
+                            return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
+                        }
+                        recv = &mut rx => {
+                            match recv {
+                                Ok(res) => break res?,
+                                Err(_) => return Err(RusmitError::cancelled("OAuth2 callback channel closed")),
+                            }
+                        }
+                        fwd = ipc.wait_for_callback_url(&cancel) => {
+                            if let Ok(raw_url) = fwd {
+                                let _ = self.deliver_oauth_callback_url(&raw_url);
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                        map.remove(&expected_state);
+                        return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
+                    }
+                    recv = rx => {
+                        match recv {
+                            Ok(res) => res?,
+                            Err(_) => return Err(RusmitError::cancelled("OAuth2 callback channel closed")),
+                        }
+                    }
+                }
+            };
+
+            #[cfg(target_os = "macos")]
             let code = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -3895,7 +3946,7 @@ mod tests {
             ErrorKind::ConfigurationInvalid
         );
 
-        // Dropbox defaults to x-rusmit-oauth://callback on macOS (loopback on Win/Linux) and supports copy-code mode
+        // Dropbox defaults to x-rusmit-oauth://callback on all platforms and supports copy-code mode
         let form = ProtocolFormFields {
             oauth_client_id: "dbx-test-key".to_string(),
             ..Default::default()
@@ -3904,17 +3955,12 @@ mod tests {
         let sess = bridge
             .prepare_oauth_sheet(ProtocolKind::Dropbox, &form, &mut sheet)
             .expect("dropbox default session");
-        if cfg!(target_os = "macos") {
-            assert_eq!(sheet.redirect_uri, "x-rusmit-oauth://callback");
-            assert!(
-                sess.authorization_url
-                    .contains("x-rusmit-oauth%3A%2F%2Fcallback")
-            );
-            assert!(!sess.authorization_url.contains("127.0.0.1"));
-        } else {
-            assert_eq!(sheet.redirect_uri, "http://127.0.0.1:8765/callback");
-            assert!(sess.authorization_url.contains("127.0.0.1%3A8765"));
-        }
+        assert_eq!(sheet.redirect_uri, "x-rusmit-oauth://callback");
+        assert!(
+            sess.authorization_url
+                .contains("x-rusmit-oauth%3A%2F%2Fcallback")
+        );
+        assert!(!sess.authorization_url.contains("127.0.0.1"));
 
         // Verify FileKeychainStore persistence across instances
         let kc_path = temp.path().join("keychain_test.json");

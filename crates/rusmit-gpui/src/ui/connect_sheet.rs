@@ -1413,11 +1413,7 @@ pub fn render_oauth_status_sheet(
                 )
                 .when(oauth.provider == ProtocolKind::Dropbox, |row| {
                     let toggle_label = if is_copy_code_mode {
-                        if cfg!(target_os = "macos") {
-                            "Use App Redirect"
-                        } else {
-                            "Use Localhost Redirect"
-                        }
+                        "Use App Redirect"
                     } else {
                         "No Redirect (Copy Code)"
                     };
@@ -1433,18 +1429,9 @@ pub fn render_oauth_status_sheet(
                                     prev.cancel();
                                 }
                                 let next_redirect = if v.state.oauth_sheet.redirect_uri.trim().is_empty() {
-                                    if cfg!(target_os = "macos") {
-                                        crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI.to_string()
-                                    } else {
-                                        let port = if v.state.connect_sheet.form_fields.oauth_redirect_port == 0 {
-                                            8765
-                                        } else {
-                                            v.state.connect_sheet.form_fields.oauth_redirect_port
-                                        };
-                                        format!("http://127.0.0.1:{port}/callback")
-                                    }
+                                    crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI
                                 } else {
-                                    String::new()
+                                    ""
                                 };
                                 let protocol = v.state.connect_sheet.protocol;
                                 let form_fields = v.state.connect_sheet.form_fields.clone();
@@ -1452,7 +1439,7 @@ pub fn render_oauth_status_sheet(
                                 if let Err(err) = v.engine.prepare_oauth_sheet_with_redirect(
                                     protocol,
                                     &form_fields,
-                                    &next_redirect,
+                                    next_redirect,
                                     &mut v.state.oauth_sheet,
                                 ) {
                                     v.state.oauth_sheet.provider = protocol;
@@ -1492,7 +1479,7 @@ pub fn render_oauth_status_sheet(
                     } else if is_copy_code_mode {
                         "Click Open in Browser → Allow on Dropbox → copy the code shown and paste below"
                     } else if is_custom_scheme {
-                        "Click Authorize in Browser → Allow on Dropbox → macOS returns directly to Rusmit"
+                        "Click Authorize in Browser → Allow on Dropbox → returns directly to Rusmit"
                     } else if oauth.in_progress {
                         "Ready — click Authorize in Browser or paste code / callback URL below"
                     } else {

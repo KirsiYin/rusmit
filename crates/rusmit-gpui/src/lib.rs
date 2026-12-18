@@ -1,6 +1,7 @@
 pub mod bundle;
 pub mod engine;
 pub mod oauth_config;
+pub mod oauth_scheme;
 pub mod state;
 #[cfg(feature = "gpui-native")]
 pub mod ui;

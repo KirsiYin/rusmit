@@ -107,6 +107,20 @@ fn main() {
             )
         };
 
+    // On Windows/Linux, opening `x-rusmit-oauth://callback?...` spawns a helper process with the
+    // callback URL as argv[1]. Forward it directly to the already-running instance and exit
+    // before initializing GPUI so no duplicate window is ever opened.
+    if let Some(ref raw_url) = opts.launch_url
+        && raw_url.trim().starts_with("x-rusmit-oauth://")
+        && rusmit_gpui::oauth_scheme::try_forward_oauth_callback(&engine_config.storage_root, raw_url)
+    {
+        return;
+    }
+
+    if !opts.isolated && !opts.smoke_exit && !opts.smoke_ui_audit {
+        rusmit_gpui::oauth_scheme::register_custom_url_scheme_if_needed();
+    }
+
     let mut bridge =
         AppEngineBridge::with_config(engine_config).expect("initialize Rusmit engine bridge");
     let rt = bridge.runtime_handle().clone();
