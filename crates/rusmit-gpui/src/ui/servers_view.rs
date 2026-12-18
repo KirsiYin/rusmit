@@ -825,7 +825,7 @@ pub fn render_favorites_editor_sheet(
             move |window, cx| {
                 view_ent_cancel.update(cx, |v, cx| {
                     v.state.favorites_editor.discard_draft();
-                    v.focus_handle.focus(window);
+                    v.focus_handle.focus(window, cx);
                     v.sync_inputs_from_state(window, cx);
                     v.open_sheet(ActiveSheet::Servers, window, cx);
                 });
@@ -966,7 +966,7 @@ impl RootWindowView {
                         .set_favorite_ssh_key(saved_id, ssh_key_path);
                     this.apply_favorites_snapshot(snap);
                     this.state.favorites_editor.discard_draft();
-                    this.focus_handle.focus(window);
+                    this.focus_handle.focus(window, cx);
                     this.sync_inputs_from_state(window, cx);
                     this.open_sheet(ActiveSheet::Servers, window, cx);
                     this.set_status("Saved favorite", false);

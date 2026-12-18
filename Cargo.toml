@@ -63,7 +63,8 @@ mdns-sd = "0.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = "0.8"
 security-framework = "3"
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest", "runtime_shaders"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 
 flate2 = "1.1"
 rusmit-core = { path = "crates/rusmit-core" }

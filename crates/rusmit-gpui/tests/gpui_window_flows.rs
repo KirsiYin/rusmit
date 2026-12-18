@@ -1,7 +1,7 @@
 #![cfg(feature = "gpui-native")]
 
 use rusmit_core::{CancellationToken, TranscriptDirection};
-use rusmit_gpui::ui::gpui::{App, Application, AsyncApp, WindowHandle, point, px};
+use rusmit_gpui::ui::gpui::{App, AsyncApp, WindowHandle, point, px};
 use rusmit_gpui::ui::theme::ThemePalette;
 use rusmit_gpui::ui::widgets::{build_hover_tooltip, render_progress_bar};
 use rusmit_gpui::ui::{
@@ -25,25 +25,26 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-fn render_configured_hidden_window(
+async fn render_configured_hidden_window(
     base_state: &AppState,
     engine: &Arc<AppEngineBridge>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
     configure: impl FnOnce(&mut AppState),
 ) {
     let mut st = base_state.clone();
     configure(&mut st);
-    let win = open_rusmit_window_with_visibility(st, Arc::clone(engine), None, false, cx)
-        .expect("open hidden GPUI window");
+    let open_task = cx
+        .update(|cx| open_rusmit_window_with_visibility(st, Arc::clone(engine), None, false, cx));
+    let win = open_task.await.expect("open hidden GPUI window");
     let _ = win.update(cx, |_, window, _| {
         window.remove_window();
     });
 }
 
-fn audit_browser_views_splitter_progress_and_palettes(
+async fn audit_browser_views_splitter_progress_and_palettes(
     base_state: &AppState,
     engine: &Arc<AppEngineBridge>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) {
     let sample_nodes = vec![
         VfsNode::new(
@@ -98,13 +99,21 @@ fn audit_browser_views_splitter_progress_and_palettes(
                     bytes_per_second: 256 * 1024,
                 },
             );
-        });
+        })
+        .await;
     }
 
     // Dual-pane splitter active drag, popovers, context menu, and all 4 theme palettes
-    let win =
-        open_rusmit_window_with_visibility(base_state.clone(), Arc::clone(engine), None, false, cx)
-            .expect("open palette & popover window");
+    let open_task = cx.update(|cx| {
+        open_rusmit_window_with_visibility(
+            base_state.clone(),
+            Arc::clone(engine),
+            None,
+            false,
+            cx,
+        )
+    });
+    let win = open_task.await.expect("open palette & popover window");
     win.update(cx, |view, window, cx| {
         view.resizing_dual_pane = true;
         view.activity_popover_open = true;
@@ -137,10 +146,10 @@ fn audit_browser_views_splitter_progress_and_palettes(
     .expect("update palette & popover window");
 }
 
-fn audit_all_modal_sheets_and_preferences_tabs(
+async fn audit_all_modal_sheets_and_preferences_tabs(
     base_state: &AppState,
     engine: &Arc<AppEngineBridge>,
-    cx: &mut App,
+    cx: &mut AsyncApp,
 ) {
     for proto in [
         ProtocolKind::Sftp,
@@ -156,14 +165,16 @@ fn audit_all_modal_sheets_and_preferences_tabs(
             st.connect_sheet.set_protocol(proto);
             st.connect_sheet.save_to_favorites = true;
             st.active_window_mut().active_sheet = ActiveSheet::Connect;
-        });
+        })
+        .await;
     }
 
     for tab in PreferenceTab::ALL {
         render_configured_hidden_window(base_state, engine, cx, |st| {
             st.preferences.active_tab = tab;
             st.active_window_mut().active_sheet = ActiveSheet::Preferences;
-        });
+        })
+        .await;
     }
 
     for sheet in [
@@ -201,7 +212,8 @@ fn audit_all_modal_sheets_and_preferences_tabs(
             st.group_error
                 .push_error("/remote/a.txt", "permission denied", true);
             st.active_window_mut().active_sheet = sheet;
-        });
+        })
+        .await;
     }
 }
 
@@ -576,25 +588,29 @@ fn main() {
     let dirs = seed_interactive_dirs(&temp_root);
     let temp_cleanup = temp_root.clone();
 
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         install_app_menus_and_quit(cx);
         register_keybindings(cx);
 
-        audit_browser_views_splitter_progress_and_palettes(&state, &engine, cx);
-        audit_all_modal_sheets_and_preferences_tabs(&state, &engine, cx);
-
-        let win = open_rusmit_window_with_visibility(
-            state.clone(),
-            Arc::clone(&engine),
-            Some("sftp://flow@127.0.0.1:2222/remote".to_string()),
-            false,
-            cx,
-        )
-        .expect("open interactive hidden window");
-
+        let state_async = state.clone();
         let engine_async = Arc::clone(&engine);
         let remote_async = Arc::clone(&remote_state);
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            audit_browser_views_splitter_progress_and_palettes(&state_async, &engine_async, cx)
+                .await;
+            audit_all_modal_sheets_and_preferences_tabs(&state_async, &engine_async, cx).await;
+
+            let open_task = cx.update(|cx| {
+                open_rusmit_window_with_visibility(
+                    state_async.clone(),
+                    Arc::clone(&engine_async),
+                    Some("sftp://flow@127.0.0.1:2222/remote".to_string()),
+                    false,
+                    cx,
+                )
+            });
+            let win = open_task.await.expect("open interactive hidden window");
+
             drive_places_get_info_and_batch_rename(win, &engine_async, &dirs, cx).await;
             drive_remote_editor_quicklook_and_favorites(
                 win,
@@ -613,7 +629,7 @@ fn main() {
             println!(
                 "running 1 test\ntest gpui_window_flows_all_views_sheets_and_controllers ... ok\n"
             );
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(|cx| cx.quit());
         })
         .detach();
     });

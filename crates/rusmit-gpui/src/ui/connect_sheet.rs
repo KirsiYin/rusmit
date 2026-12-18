@@ -757,7 +757,7 @@ pub fn render_connect_sheet(
             move |window, cx| {
                 view_ent_cancel.update(cx, |v, cx| {
                     v.state.connect_sheet.cancel_draft();
-                    v.focus_handle.focus(window);
+                    v.focus_handle.focus(window, cx);
                     v.sync_inputs_from_state(window, cx);
                     v.close_active_sheet(window, cx);
                 });
@@ -941,7 +941,7 @@ pub fn render_new_bucket_sheet(
                                             region.clone();
                                     }
                                     this.state.new_bucket.error = None;
-                                    this.focus_handle.focus(window);
+                                    this.focus_handle.focus(window, cx);
                                     this.sync_inputs_from_state(window, cx);
                                     this.open_sheet(ActiveSheet::Connect, window, cx);
                                     this.refresh_pane(SelectedPane::Right, window, cx);
@@ -1079,7 +1079,7 @@ pub fn render_s3_regions_sheet(
                     let sel = v.state.s3_regions.selected_region.clone();
                     v.state.connect_sheet.form_fields.s3_region = sel.clone();
                     v.state.preferences.default_s3_region = sel.clone();
-                    v.focus_handle.focus(window);
+                    v.focus_handle.focus(window, cx);
                     v.sync_inputs_from_state(window, cx);
                     v.open_sheet(ActiveSheet::Connect, window, cx);
                 });
@@ -1710,7 +1710,7 @@ pub fn render_oauth_status_sheet(
                     v.state.oauth_sheet.clear_secrets();
                     v.state.oauth_sheet.in_progress = false;
                     v.state.oauth_sheet.completed = false;
-                    v.focus_handle.focus(window);
+                    v.focus_handle.focus(window, cx);
                     v.sync_inputs_from_state(window, cx);
                     let ret = v.oauth_return_sheet;
                     v.open_sheet(ret, window, cx);

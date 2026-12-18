@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["gpui-native"]
-gpui-native = ["dep:gpui"]
+gpui-native = ["dep:gpui", "dep:gpui_platform"]
 
 [[bin]]
 name = "rusmit"
@@ -23,6 +23,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
 hex = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }

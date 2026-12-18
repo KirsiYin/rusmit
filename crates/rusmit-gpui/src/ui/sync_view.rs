@@ -92,7 +92,7 @@ pub fn render_sync_sheet(
                                         &right_root,
                                         &right_label,
                                     );
-                                    v.focus_handle.focus(window);
+                                    v.focus_handle.focus(window, cx);
                                     v.sync_inputs_from_state(window, cx);
                                     cx.notify();
                                 }))

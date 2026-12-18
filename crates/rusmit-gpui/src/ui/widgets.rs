@@ -306,7 +306,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         let idx = self.index_for_mouse_position(event.position);
         if event.modifiers.shift {
@@ -481,13 +481,6 @@ struct SingleLinePrepaint {
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll_offset_x: Pixels,
-}
-
-impl IntoElement for SingleLineTextElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for SingleLineTextElement {
@@ -665,7 +658,7 @@ impl Element for SingleLineTextElement {
         let scroll_x = prepaint.scroll_offset_x;
         if let Some(line) = prepaint.line.take() {
             let paint_origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
-            let _ = line.paint(paint_origin, px(18.), window, cx);
+            let _ = line.paint(paint_origin, px(18.), gpui::TextAlign::Left, None, window, cx);
             if focus_handle.is_focused(window) {
                 if let Some(cursor) = prepaint.cursor.take() {
                     window.paint_quad(cursor);
@@ -1086,13 +1079,6 @@ struct CodeInputHook {
     editor: Entity<CodeEditorInput>,
 }
 
-impl IntoElement for CodeInputHook {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for CodeInputHook {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1181,8 +1167,8 @@ impl Render for CodeEditorInput {
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, window, _| {
-                    window.focus(&this.focus_handle);
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
                 }),
             )
             .size_full()
@@ -1250,7 +1236,7 @@ impl Render for CodeEditorInput {
                                     .bg(row_bg)
                                     .rounded(px(3.))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
+                                        window.focus(&this.focus_handle, cx);
                                         let end_pos = line_start
                                             + this.content[line_start..]
                                                 .find('\n')

@@ -8,6 +8,7 @@ use rusmit_core::{
     PromptField, PromptHandler, RusmitError, RusmitResult,
 };
 use russh::client::KeyboardInteractiveAuthResponse;
+#[cfg(unix)]
 use russh::keys::agent::client::AgentClient;
 use russh::keys::encoding::Encoding;
 use russh::keys::key as rkey;
@@ -940,6 +941,7 @@ impl SshAuthPipeline {
         AgentClient::connect_uds(&sock).await.ok()
     }
 
+    #[cfg(unix)]
     fn is_agent_identity_allowed(&self, id_key: &rkey::PublicKey, allowed_fps: &[String]) -> bool {
         if !self.identities_only {
             return true;
@@ -960,6 +962,8 @@ impl SshAuthPipeline {
         if cancel.is_cancelled() {
             return Err(RusmitError::cancelled("SSH agent auth cancelled"));
         }
+        #[cfg(not(unix))]
+        let _ = (handle, username);
         #[cfg(unix)]
         {
             let Some(mut agent) = self.connect_unix_agent().await else {
@@ -987,6 +991,7 @@ impl SshAuthPipeline {
         Ok(None)
     }
 
+    #[cfg(unix)]
     fn allowed_identity_fingerprints(&self) -> Vec<String> {
         let mut out = Vec::new();
         for k in &self.explicit_keys {

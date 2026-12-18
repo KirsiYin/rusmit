@@ -128,7 +128,7 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-fn keybinding_for_command(keystroke: &str, cmd: MenuCommand) -> Option<KeyBinding> {
+fn keybinding_for_command(keystroke: &'static str, cmd: MenuCommand) -> Option<KeyBinding> {
     if gpui::Keystroke::parse(keystroke).is_err() {
         return None;
     }
@@ -215,6 +215,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Quit Rusmit", CmdQuit),
             ],
+            disabled: false,
         },
         Menu {
             name: "File".into(),
@@ -239,6 +240,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Close Tab", CmdCloseTab),
                 MenuItem::action("Close Window", CmdCloseWindow),
             ],
+            disabled: false,
         },
         Menu {
             name: "Edit".into(),
@@ -246,6 +248,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Find / Quick Filter", CmdQuickFilter),
                 MenuItem::action("Batch Rename…", CmdBatchRename),
             ],
+            disabled: false,
         },
         Menu {
             name: "View".into(),
@@ -266,6 +269,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Show/Hide Activity Bar", CmdToggleActivityBar),
                 MenuItem::action("Show Activity Popover", CmdToggleActivityPopover),
             ],
+            disabled: false,
         },
         Menu {
             name: "Go".into(),
@@ -279,6 +283,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Connect to Server…", CmdConnect),
             ],
+            disabled: false,
         },
         Menu {
             name: "Transfer".into(),
@@ -289,6 +294,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Synchronize…", CmdSynchronize),
             ],
+            disabled: false,
         },
         Menu {
             name: "Servers".into(),
@@ -297,6 +303,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Quick Connect", CmdQuickConnect),
                 MenuItem::action("Edit Favorite…", CmdEditServer),
             ],
+            disabled: false,
         },
         Menu {
             name: "Action".into(),
@@ -305,6 +312,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Batch Rename…", CmdBatchRename),
                 MenuItem::action("Send Raw Command…", CmdRawCommand),
             ],
+            disabled: false,
         },
         Menu {
             name: "Window".into(),
@@ -315,6 +323,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Activity Window", CmdOpenActivityWindow),
                 MenuItem::action("Transcript", CmdToggleTranscriptDrawer),
             ],
+            disabled: false,
         },
         Menu {
             name: "Help".into(),
@@ -322,6 +331,7 @@ pub fn build_app_menus() -> Vec<Menu> {
                 MenuItem::action("Welcome Tour", CmdOpenWelcome),
                 MenuItem::action("Acknowledgments", CmdOpenAcknowledgments),
             ],
+            disabled: false,
         },
     ]
 }
@@ -1333,7 +1343,7 @@ impl RootWindowView {
         };
         let initial_palette = ThemePalette::for_mode(view.state.preferences.theme, Some(window));
         view.inputs.sync_palette(initial_palette, cx);
-        view.focus_handle.focus(window);
+        view.focus_handle.focus(window, cx);
         view.refresh_pane(SelectedPane::Left, window, cx);
         view.load_initial_favorites_and_bonjour(window, cx);
         view.reload_ssh_keys_from_safe_dir();
@@ -1534,7 +1544,7 @@ impl RootWindowView {
                         );
                     }
                 }
-                self.focus_handle.focus(window);
+                self.focus_handle.focus(window, cx);
                 self.sync_inputs_from_state(window, cx);
                 self.set_status(ok_status, false);
                 self.open_sheet(return_sheet, window, cx);
@@ -1542,7 +1552,7 @@ impl RootWindowView {
             Err(e) => {
                 self.state.oauth_sheet.in_progress = false;
                 self.state.oauth_sheet.error = Some(e.to_string());
-                self.focus_handle.focus(window);
+                self.focus_handle.focus(window, cx);
                 self.sync_inputs_from_state(window, cx);
                 self.set_status(format!("OAuth2 failed: {e}"), true);
             }
@@ -1594,14 +1604,14 @@ impl RootWindowView {
         }
 
         self.state.active_window_mut().active_sheet = sheet;
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         self.sync_inputs_from_state(window, cx);
         cx.notify();
     }
 
     pub fn close_active_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closing = self.state.active_window().active_sheet;
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         if closing == ActiveSheet::Connect {
             self.state.connect_sheet.clear_secrets();
         } else if closing == ActiveSheet::FavoritesEditor {
@@ -2842,7 +2852,7 @@ impl RootWindowView {
                         secret,
                         ssh_key_path,
                     );
-                this.focus_handle.focus(window);
+                this.focus_handle.focus(window, cx);
                 this.sync_inputs_from_state(window, cx);
                 this.submit_connect_sheet(window, cx);
             },
@@ -2960,7 +2970,7 @@ impl RootWindowView {
         let quit_requested = dispatch_menu_command(&mut self.state, cmd);
         match cmd {
             MenuCommand::NewWindow => {
-                let _ = open_rusmit_window(self.state.clone(), self.engine.clone(), None, cx);
+                open_rusmit_window(self.state.clone(), self.engine.clone(), None, cx).detach();
             }
             MenuCommand::CloseTab => {
                 if let Some(tab_id) = closed_tab_id {
@@ -3032,7 +3042,7 @@ impl RootWindowView {
                 }
             }
             MenuCommand::QuickFilter => {
-                window.focus(&self.inputs.quick_filter.focus_handle(cx));
+                window.focus(&self.inputs.quick_filter.focus_handle(cx), cx);
             }
             MenuCommand::Refresh => {
                 let which = self
@@ -3961,7 +3971,7 @@ pub fn open_rusmit_window(
     engine: Arc<AppEngineBridge>,
     initial_url: Option<String>,
     cx: &mut App,
-) -> Result<gpui::WindowHandle<RootWindowView>> {
+) -> gpui::Task<Result<gpui::WindowHandle<RootWindowView>>> {
     open_rusmit_window_with_visibility(state, engine, initial_url, true, cx)
 }
 
@@ -3971,7 +3981,7 @@ pub fn open_rusmit_window_with_visibility(
     initial_url: Option<String>,
     visible: bool,
     cx: &mut App,
-) -> Result<gpui::WindowHandle<RootWindowView>> {
+) -> gpui::Task<Result<gpui::WindowHandle<RootWindowView>>> {
     let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
     cx.open_window(
         WindowOptions {
