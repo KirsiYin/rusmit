@@ -19,6 +19,7 @@ name = "package-app"
 path = "src/bin/package_app.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 gpui = { workspace = true, optional = true }

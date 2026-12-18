@@ -85,14 +85,7 @@ impl AppEngineConfig {
                 std::env::temp_dir().join(format!("rusmit_isolated_{}", std::process::id()));
             return Self::isolated(pid_dir);
         }
-        let app_support = std::env::var_os("HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Rusmit")
-            })
-            .unwrap_or_else(|| std::env::temp_dir().join("Rusmit"));
+        let app_support = default_production_storage_root();
         Self {
             mode: IsolatedMode::Production,
             staging_root: std::env::temp_dir().join("RusmitStaging"),
@@ -105,6 +98,124 @@ impl AppEngineConfig {
 
     pub fn is_isolated(&self) -> bool {
         self.mode == IsolatedMode::Isolated
+    }
+}
+
+fn default_production_storage_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Rusmit")
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("Rusmit"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(|a| PathBuf::from(a).join("Rusmit"))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|h| {
+                    PathBuf::from(h)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("Rusmit")
+                })
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("Rusmit"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|x| PathBuf::from(x).join("rusmit"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    PathBuf::from(h)
+                        .join(".local")
+                        .join("share")
+                        .join("rusmit")
+                })
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("rusmit"))
+    }
+}
+
+/// Persistent file-backed KeychainStore used on Linux and Windows in production mode so
+/// saved Favorite credentials and OAuth2 refresh tokens survive app restarts.
+#[derive(Debug)]
+struct FileKeychainStore {
+    path: PathBuf,
+    entries: Mutex<BTreeMap<String, String>>,
+}
+
+impl FileKeychainStore {
+    fn new(path: PathBuf) -> Self {
+        let loaded = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            entries: Mutex::new(loaded),
+        }
+    }
+
+    fn key(service: &str, account: &str) -> String {
+        format!("{service}\0{account}")
+    }
+
+    fn persist_snapshot(path: &Path, snapshot: &BTreeMap<String, String>) -> RusmitResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let serialized = serde_json::to_string_pretty(snapshot).map_err(|e| {
+            RusmitError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize keychain store: {e}"),
+            )
+        })?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serialized)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl KeychainStore for FileKeychainStore {
+    async fn set_secret(&self, service: &str, account: &str, secret: &str) -> RusmitResult<()> {
+        let snapshot = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(Self::key(service, account), secret.to_string());
+            guard.clone()
+        };
+        Self::persist_snapshot(&self.path, &snapshot)
+    }
+
+    async fn get_secret(&self, service: &str, account: &str) -> RusmitResult<Option<String>> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.get(&Self::key(service, account)).cloned())
+    }
+
+    async fn delete_secret(&self, service: &str, account: &str) -> RusmitResult<bool> {
+        let (removed, snapshot) = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.remove(&Self::key(service, account)).is_some();
+            (removed, guard.clone())
+        };
+        if removed {
+            Self::persist_snapshot(&self.path, &snapshot)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -235,12 +346,16 @@ impl AppEngineBridge {
             {
                 match MacOsKeychainStore::new(KeychainScope::DefaultLogin) {
                     Ok(kc) => Arc::new(kc),
-                    Err(_) => Arc::new(InMemoryKeychainStore::new()),
+                    Err(_) => Arc::new(FileKeychainStore::new(
+                        config.storage_root.join("keychain.json"),
+                    )),
                 }
             }
             #[cfg(not(target_os = "macos"))]
             {
-                Arc::new(InMemoryKeychainStore::new())
+                Arc::new(FileKeychainStore::new(
+                    config.storage_root.join("keychain.json"),
+                ))
             }
         };
 
@@ -715,11 +830,66 @@ impl AppEngineBridge {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            Err(RusmitError::unsupported(
-                "local open is currently supported on macOS only",
-            ))
+            if let Some(app) = app_path {
+                tokio::process::Command::new(app)
+                    .args(paths)
+                    .spawn()
+                    .map_err(|e| {
+                        RusmitError::new(ErrorKind::Internal, format!("failed to launch app: {e}"))
+                    })?;
+            } else {
+                for path in paths {
+                    let output = tokio::process::Command::new("cmd")
+                        .args(["/C", "start", ""])
+                        .arg(path)
+                        .output()
+                        .await?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        return Err(RusmitError::new(
+                            ErrorKind::Internal,
+                            if stderr.is_empty() {
+                                format!("start exited with {}", output.status)
+                            } else {
+                                stderr
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            if let Some(app) = app_path {
+                tokio::process::Command::new(app)
+                    .args(paths)
+                    .spawn()
+                    .map_err(|e| {
+                        RusmitError::new(ErrorKind::Internal, format!("failed to launch app: {e}"))
+                    })?;
+            } else {
+                for path in paths {
+                    let output = tokio::process::Command::new("xdg-open")
+                        .arg(path)
+                        .output()
+                        .await?;
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        return Err(RusmitError::new(
+                            ErrorKind::Internal,
+                            if stderr.is_empty() {
+                                format!("xdg-open exited with {}", output.status)
+                            } else {
+                                stderr
+                            },
+                        ));
+                    }
+                }
+            }
+            Ok(())
         }
     }
 
@@ -754,11 +924,39 @@ impl AppEngineBridge {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
         {
-            Err(RusmitError::unsupported(
-                "opening external URLs is currently supported on macOS only",
-            ))
+            let output = tokio::process::Command::new("cmd")
+                .args(["/C", "start", "", parsed.as_str()])
+                .output()
+                .await?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("start exited with {}", output.status)
+                } else {
+                    stderr
+                };
+                return Err(RusmitError::new(ErrorKind::Internal, detail));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let output = tokio::process::Command::new("xdg-open")
+                .arg(parsed.as_str())
+                .output()
+                .await?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("xdg-open exited with {}", output.status)
+                } else {
+                    stderr
+                };
+                return Err(RusmitError::new(ErrorKind::Internal, detail));
+            }
+            Ok(())
         }
     }
 
@@ -1282,7 +1480,7 @@ impl AppEngineBridge {
         protocol: ProtocolKind,
         form_fields: &ProtocolFormFields,
     ) -> RusmitResult<OAuth2AuthorizationSession> {
-        let redirect_uri = if protocol == ProtocolKind::Dropbox {
+        let redirect_uri = if protocol == ProtocolKind::Dropbox && cfg!(target_os = "macos") {
             crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI.to_string()
         } else {
             let port = if form_fields.oauth_redirect_port == 0 {
@@ -1448,11 +1646,11 @@ impl AppEngineBridge {
                 .is_some_and(|v| !v.trim().is_empty())
             && !oauth_sheet.state_token.trim().is_empty();
 
-        // Custom URL scheme flow (x-rusmit-oauth://callback) — no localhost port needed.
+        // Custom URL scheme flow (x-rusmit-oauth://callback) on macOS — no localhost port needed.
         let use_custom_scheme = if has_existing_session {
             oauth_sheet.redirect_uri.starts_with("x-rusmit-oauth://")
         } else {
-            protocol == ProtocolKind::Dropbox
+            protocol == ProtocolKind::Dropbox && cfg!(target_os = "macos")
         };
 
         if use_custom_scheme {
@@ -3697,7 +3895,7 @@ mod tests {
             ErrorKind::ConfigurationInvalid
         );
 
-        // Dropbox defaults to x-rusmit-oauth://callback (no localhost) and supports copy-code mode
+        // Dropbox defaults to x-rusmit-oauth://callback on macOS (loopback on Win/Linux) and supports copy-code mode
         let form = ProtocolFormFields {
             oauth_client_id: "dbx-test-key".to_string(),
             ..Default::default()
@@ -3705,10 +3903,39 @@ mod tests {
         let mut sheet = OAuthSheetModel::default();
         let sess = bridge
             .prepare_oauth_sheet(ProtocolKind::Dropbox, &form, &mut sheet)
-            .expect("dropbox custom scheme session");
-        assert_eq!(sheet.redirect_uri, "x-rusmit-oauth://callback");
-        assert!(sess.authorization_url.contains("x-rusmit-oauth%3A%2F%2Fcallback"));
-        assert!(!sess.authorization_url.contains("127.0.0.1"));
+            .expect("dropbox default session");
+        if cfg!(target_os = "macos") {
+            assert_eq!(sheet.redirect_uri, "x-rusmit-oauth://callback");
+            assert!(
+                sess.authorization_url
+                    .contains("x-rusmit-oauth%3A%2F%2Fcallback")
+            );
+            assert!(!sess.authorization_url.contains("127.0.0.1"));
+        } else {
+            assert_eq!(sheet.redirect_uri, "http://127.0.0.1:8765/callback");
+            assert!(sess.authorization_url.contains("127.0.0.1%3A8765"));
+        }
+
+        // Verify FileKeychainStore persistence across instances
+        let kc_path = temp.path().join("keychain_test.json");
+        let kc1 = FileKeychainStore::new(kc_path.clone());
+        kc1.set_secret("rusmit.test", "acct", "secret-val")
+            .await
+            .expect("set");
+        let kc2 = FileKeychainStore::new(kc_path);
+        assert_eq!(
+            kc2.get_secret("rusmit.test", "acct").await.expect("get"),
+            Some("secret-val".to_string())
+        );
+        assert!(
+            kc2.delete_secret("rusmit.test", "acct")
+                .await
+                .expect("del")
+        );
+        assert_eq!(
+            kc2.get_secret("rusmit.test", "acct").await.expect("get2"),
+            None
+        );
 
         let mut copy_sheet = OAuthSheetModel::default();
         let copy_sess = bridge
