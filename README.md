@@ -9,6 +9,10 @@
 
 Rusmit is a lightweight, GPU-accelerated **SFTP, FTP/FTPS, WebDAV, Amazon S3, Azure Blob, and Dropbox client for macOS** — built as a modern, open-source alternative to Transmit, ForkLift, Cyberduck, and FileZilla. It ships both a native desktop app (`Rusmit.app`) and a scriptable automation CLI (`rusmit-cli`).
 
+<p align="center">
+  <img src="docs/rusmit.png" alt="Rusmit dual-pane file transfer client browsing Local and Dropbox side by side" width="900" />
+</p>
+
 ---
 
 ## What Is Rusmit For?
