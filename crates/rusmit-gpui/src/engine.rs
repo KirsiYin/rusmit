@@ -1095,7 +1095,11 @@ impl AppEngineBridge {
 
         if sheet.save_to_favorites {
             let name = if sheet.favorite_name.trim().is_empty() {
-                creds.host.clone()
+                if crate::state::is_oauth_cloud_protocol(creds.protocol) {
+                    creds.protocol.family().display_name().to_string()
+                } else {
+                    creds.host.clone()
+                }
             } else {
                 sheet.favorite_name.trim().to_string()
             };

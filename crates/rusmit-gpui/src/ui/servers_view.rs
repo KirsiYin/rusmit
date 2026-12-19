@@ -283,12 +283,27 @@ pub fn render_servers_view_sheet(
                                                         .text_xs()
                                                         .text_color(palette.text_secondary)
                                                         .truncate()
-                                                        .child(format!(
-                                                            "{}://{}:{}",
-                                                            fav.protocol.family().display_name(),
-                                                            fav.host,
-                                                            fav.port
-                                                        )),
+                                                        .child(
+                                                            if crate::state::is_oauth_cloud_protocol(
+                                                                fav.protocol,
+                                                            ) {
+                                                                format!(
+                                                                    "{} (OAuth 2.0)",
+                                                                    fav.protocol
+                                                                        .family()
+                                                                        .display_name()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{}://{}:{}",
+                                                                    fav.protocol
+                                                                        .family()
+                                                                        .display_name(),
+                                                                    fav.host,
+                                                                    fav.port
+                                                                )
+                                                            },
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -438,6 +453,16 @@ pub fn render_favorites_editor_sheet(
                                         v.state.favorites_editor.draft_protocol =
                                             ProtocolKindDraft(pk);
                                         v.state.favorites_editor.draft_port = pk.default_port();
+                                        if crate::state::is_oauth_cloud_protocol(pk) {
+                                            v.state.favorites_editor.draft_host.clear();
+                                            v.state.favorites_editor.draft_username.clear();
+                                            v.inputs.fav_host.update(cx, |inp, cx| {
+                                                inp.set_text(String::new(), cx);
+                                            });
+                                            v.inputs.fav_username.update(cx, |inp, cx| {
+                                                inp.set_text(String::new(), cx);
+                                            });
+                                        }
                                         v.inputs.fav_port.update(cx, |inp, cx| {
                                             inp.set_text(pk.default_port().to_string(), cx);
                                         });
@@ -904,18 +929,12 @@ pub fn protocol_short_label(pk: ProtocolKind) -> &'static str {
 impl RootWindowView {
     pub fn save_favorite_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ed = &mut self.state.favorites_editor;
-        let is_oauth = matches!(
-            ed.draft_protocol.0.family(),
-            rusmit_protocols::ProtocolFamily::GoogleDrive
-                | rusmit_protocols::ProtocolFamily::Dropbox
-                | rusmit_protocols::ProtocolFamily::Box
-                | rusmit_protocols::ProtocolFamily::OneDrive
-        );
+        let is_oauth = crate::state::is_oauth_cloud_protocol(ed.draft_protocol.0);
         let raw_host = ed.draft_host.trim();
-        let host = if !raw_host.is_empty() {
-            raw_host.to_string()
-        } else if is_oauth {
+        let host = if is_oauth {
             ed.draft_protocol.0.family().canonical_id().to_string()
+        } else if !raw_host.is_empty() {
+            raw_host.to_string()
         } else {
             ed.validation_error = Some("Host/endpoint cannot be empty".to_string());
             cx.notify();
@@ -938,7 +957,7 @@ impl RootWindowView {
             rec.id = id;
         }
         rec.port = ed.draft_port;
-        if !ed.draft_username.trim().is_empty() {
+        if !is_oauth && !ed.draft_username.trim().is_empty() {
             rec.username = Some(ed.draft_username.trim().to_string());
         }
         if !ed.draft_initial_path.trim().is_empty() {

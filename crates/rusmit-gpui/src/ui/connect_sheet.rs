@@ -83,8 +83,20 @@ pub fn render_connect_sheet(
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         v.state.connect_sheet.set_protocol(pk);
+                                        let host_txt = v.state.connect_sheet.host.clone();
+                                        let user_txt = v.state.connect_sheet.username.clone();
+                                        let fav_txt = v.state.connect_sheet.favorite_name.clone();
+                                        v.inputs.conn_host.update(cx, |inp, cx| {
+                                            inp.set_text(host_txt, cx);
+                                        });
                                         v.inputs.conn_port.update(cx, |inp, cx| {
                                             inp.set_text(pk.default_port().to_string(), cx);
+                                        });
+                                        v.inputs.conn_username.update(cx, |inp, cx| {
+                                            inp.set_text(user_txt, cx);
+                                        });
+                                        v.inputs.conn_fav_name.update(cx, |inp, cx| {
+                                            inp.set_text(fav_txt, cx);
                                         });
                                         cx.notify();
                                     }))

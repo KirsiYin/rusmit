@@ -216,14 +216,26 @@ pub fn render_places_bar(
                             .enumerate()
                             .map(|(ix, fav)| {
                                 let fav_clone = fav.clone();
+                                let is_oauth =
+                                    crate::state::is_oauth_cloud_protocol(fav.protocol);
+                                let subtitle = if is_oauth {
+                                    "OAuth 2.0 Cloud".to_string()
+                                } else {
+                                    fav.host.clone()
+                                };
                                 let tip_fav: SharedString = fav.name.clone().into();
-                                let tip_host: SharedString = format!(
-                                    "{} ({}:{})",
-                                    fav.protocol.family().display_name(),
-                                    fav.host,
-                                    fav.port
-                                )
-                                .into();
+                                let tip_host: SharedString = if is_oauth {
+                                    format!("{} (OAuth 2.0)", fav.protocol.family().display_name())
+                                        .into()
+                                } else {
+                                    format!(
+                                        "{} ({}:{})",
+                                        fav.protocol.family().display_name(),
+                                        fav.host,
+                                        fav.port
+                                    )
+                                    .into()
+                                };
                                 div()
                                     .id(("place-fav", ix))
                                     .px(px(8.))
@@ -278,7 +290,7 @@ pub fn render_places_bar(
                                                             .text_xs()
                                                             .text_color(palette.text_muted)
                                                             .truncate()
-                                                            .child(fav.host.clone()),
+                                                            .child(subtitle),
                                                     ),
                                             ),
                                     )

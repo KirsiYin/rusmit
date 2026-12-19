@@ -1518,16 +1518,14 @@ impl RootWindowView {
                     let serialized = serde_json::to_string(&tokens)
                         .unwrap_or_else(|_| tokens.access_token.clone());
                     self.state.favorites_editor.draft_secret = Some(serialized);
-                    if self.state.favorites_editor.draft_host.trim().is_empty() {
-                        self.state.favorites_editor.draft_host = self
-                            .state
-                            .favorites_editor
-                            .draft_protocol
-                            .0
-                            .family()
-                            .canonical_id()
-                            .to_string();
-                    }
+                    self.state.favorites_editor.draft_host = self
+                        .state
+                        .favorites_editor
+                        .draft_protocol
+                        .0
+                        .family()
+                        .canonical_id()
+                        .to_string();
                     if self
                         .state
                         .favorites_editor
@@ -2035,7 +2033,12 @@ impl RootWindowView {
         );
     }
 
-    pub fn apply_favorites_snapshot(&mut self, snap: FavoriteStoreSnapshot) {
+    pub fn apply_favorites_snapshot(&mut self, mut snap: FavoriteStoreSnapshot) {
+        for fav in &mut snap.favorites {
+            if crate::state::is_oauth_cloud_protocol(fav.protocol) {
+                fav.host = fav.protocol.family().canonical_id().to_string();
+            }
+        }
         self.state
             .active_window_mut()
             .dual_pane
@@ -2733,6 +2736,13 @@ impl RootWindowView {
         let cancel = tab.new_child_cancel();
         let proto = creds.protocol;
         let host = creds.host.clone();
+        let tab_label = if !sheet.favorite_name.trim().is_empty() {
+            sheet.favorite_name.trim().to_string()
+        } else if crate::state::is_oauth_cloud_protocol(proto) || host.is_empty() {
+            proto.family().display_name().to_string()
+        } else {
+            host.clone()
+        };
         let port = if creds.port == 0 {
             proto.default_port()
         } else {
@@ -2761,11 +2771,7 @@ impl RootWindowView {
                             this.apply_favorites_snapshot(s);
                         }
                         let tab_mut = this.state.active_window_mut().dual_pane.active_tab_mut();
-                        tab_mut.title = if host.is_empty() {
-                            proto.family().display_name().to_string()
-                        } else {
-                            host.clone()
-                        };
+                        tab_mut.title = tab_label.clone();
                         tab_mut.right_pane.endpoint = PaneEndpointKind::Remote {
                             protocol: proto,
                             host: host.clone(),
@@ -2776,12 +2782,14 @@ impl RootWindowView {
                         tab_mut.right_pane.current_path = pwd;
                         tab_mut.active_pane = SelectedPane::Right;
                         this.state.connect_sheet.clear_secrets();
+                        this.state.connect_sheet.favorite_name.clear();
+                        this.state.connect_sheet.save_to_favorites = false;
                         this.state.connect_sheet.trust_policy =
                             rusmit_core::TlsTrustPolicy::SystemRootsStrict;
                         this.close_active_sheet(window, cx);
                         this.refresh_pane(SelectedPane::Right, window, cx);
                         this.refresh_transcript_entries(cx);
-                        this.set_status(format!("Connected to {host}"), false);
+                        this.set_status(format!("Connected to {tab_label}"), false);
                     }
                     Err(e) => {
                         if e.kind == rusmit_core::ErrorKind::HostKeyMismatch {

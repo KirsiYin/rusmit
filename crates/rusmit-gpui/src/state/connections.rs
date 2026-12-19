@@ -286,6 +286,16 @@ impl Default for ConnectSheetModel {
     }
 }
 
+pub fn is_oauth_cloud_protocol(protocol: ProtocolKind) -> bool {
+    matches!(
+        protocol.family(),
+        ProtocolFamily::GoogleDrive
+            | ProtocolFamily::Dropbox
+            | ProtocolFamily::Box
+            | ProtocolFamily::OneDrive
+    )
+}
+
 impl ConnectSheetModel {
     pub fn clear_secrets(&mut self) {
         self.password_or_token = None;
@@ -306,8 +316,12 @@ impl ConnectSheetModel {
     }
 
     pub fn set_protocol(&mut self, protocol: ProtocolKind) {
+        let changed = self.protocol != protocol;
         self.protocol = protocol;
         self.port = protocol.default_port();
+        if changed && !self.save_to_favorites {
+            self.favorite_name.clear();
+        }
         self.draft_dirty = true;
     }
 
@@ -327,13 +341,7 @@ impl ConnectSheetModel {
             sftp_key_path: clean_key.clone(),
             ..Default::default()
         };
-        let is_oauth = matches!(
-            fav.protocol.family(),
-            ProtocolFamily::GoogleDrive
-                | ProtocolFamily::Dropbox
-                | ProtocolFamily::Box
-                | ProtocolFamily::OneDrive
-        );
+        let is_oauth = is_oauth_cloud_protocol(fav.protocol);
         let password_or_token = if is_oauth {
             if let Some(raw_secret) = secret {
                 let trimmed = raw_secret.trim();
@@ -356,11 +364,21 @@ impl ConnectSheetModel {
         } else {
             secret
         };
+        let host = if is_oauth {
+            fav.protocol.family().canonical_id().to_string()
+        } else {
+            fav.host.clone()
+        };
+        let username = if is_oauth {
+            String::new()
+        } else {
+            fav.username.clone().unwrap_or_default()
+        };
         Self {
             protocol: fav.protocol,
-            host: fav.host.clone(),
+            host,
             port: fav.port,
-            username: fav.username.clone().unwrap_or_default(),
+            username,
             initial_path: fav.initial_path.clone().unwrap_or_else(|| "/".to_string()),
             draft_dirty: false,
             password_or_token,
@@ -422,8 +440,11 @@ impl ConnectSheetModel {
     }
 
     pub fn to_credentials(&self) -> RusmitResult<ConnectionCredentials> {
+        let is_oauth = is_oauth_cloud_protocol(self.protocol);
         let host = self.host.trim();
-        let effective_host = if !host.is_empty() {
+        let effective_host = if is_oauth {
+            self.protocol.family().canonical_id().to_string()
+        } else if !host.is_empty() {
             host.to_string()
         } else if self.protocol == ProtocolKind::Sftp
             && self
@@ -449,14 +470,6 @@ impl ConnectSheetModel {
             && !self.form_fields.azure_account.trim().is_empty()
         {
             format!("{}.blob.core.windows.net", self.form_fields.azure_account)
-        } else if matches!(
-            self.protocol.family(),
-            ProtocolFamily::GoogleDrive
-                | ProtocolFamily::Dropbox
-                | ProtocolFamily::Box
-                | ProtocolFamily::OneDrive
-        ) {
-            self.protocol.family().canonical_id().to_string()
         } else {
             return Err(RusmitError::configuration_invalid(
                 "host/endpoint must be non-empty",
@@ -479,7 +492,11 @@ impl ConnectSheetModel {
             protocol: self.protocol,
             host: effective_host,
             port: self.port,
-            username: self.username.trim().to_string(),
+            username: if is_oauth {
+                String::new()
+            } else {
+                self.username.trim().to_string()
+            },
             password_or_token: self.effective_secret(),
             initial_path,
             trust_policy,
@@ -1189,5 +1206,24 @@ mod tests {
             Some("dbx_ref_1")
         );
         assert!(restored.password_or_token.is_none());
+
+        // Switching from an SFTP server to Dropbox must never leak stale SFTP host/username into credentials
+        let mut stale_sftp = ConnectSheetModel {
+            protocol: ProtocolKind::Sftp,
+            host: "oci".to_string(),
+            username: "ubuntu".to_string(),
+            favorite_name: "oci".to_string(),
+            ..Default::default()
+        };
+        stale_sftp.set_protocol(ProtocolKind::Dropbox);
+        assert!(stale_sftp.favorite_name.is_empty());
+        let dbx_creds = stale_sftp.to_credentials().expect("dropbox creds");
+        assert_eq!(dbx_creds.host, "dropbox");
+        assert!(dbx_creds.username.is_empty());
+
+        let legacy_bad_fav = FavoriteRecord::new("dropbox", ProtocolKind::Dropbox, "oci");
+        let normalized = ConnectSheetModel::from_favorite(&legacy_bad_fav, None);
+        assert_eq!(normalized.host, "dropbox");
+        assert_eq!(normalized.favorite_name, "dropbox");
     }
 }
