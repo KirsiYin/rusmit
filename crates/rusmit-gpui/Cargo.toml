@@ -19,6 +19,7 @@ name = "package-app"
 path = "src/bin/package_app.rs"
 
 [dependencies]
+aes-gcm = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }

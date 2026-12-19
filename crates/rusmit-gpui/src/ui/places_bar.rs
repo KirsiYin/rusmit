@@ -255,9 +255,13 @@ pub fn render_places_bar(
                                             cx,
                                         )
                                     })
-                                    .on_click(cx.listener(move |v, _, window, cx| {
-                                        v.connect_with_favorite(&fav_clone, window, cx);
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |v, ev: &gpui::ClickEvent, window, cx| {
+                                            if ev.click_count() == 1 {
+                                                v.connect_with_favorite(&fav_clone, window, cx);
+                                            }
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()

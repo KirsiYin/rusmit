@@ -367,11 +367,14 @@ mod macos_keychain {
         }
     }
 
+    type KeychainSessionCache = Arc<tokio::sync::Mutex<BTreeMap<(String, String), Option<String>>>>;
+
     #[derive(Debug, Clone)]
     pub struct MacOsKeychainStore {
         scope: KeychainScope,
         memory: InMemoryKeychainStore,
         ephemeral: Option<Arc<EphemeralKeychainGuard>>,
+        session_cache: KeychainSessionCache,
     }
 
     impl MacOsKeychainStore {
@@ -381,6 +384,7 @@ mod macos_keychain {
                     scope,
                     memory: InMemoryKeychainStore::new(),
                     ephemeral: None,
+                    session_cache: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 }),
                 KeychainScope::EphemeralTestFile { path, passphrase } => {
                     if let Some(parent) = path.parent() {
@@ -410,6 +414,7 @@ mod macos_keychain {
                             path: path.clone(),
                             keychain: Mutex::new(keychain),
                         })),
+                        session_cache: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                     })
                 }
             }
@@ -420,6 +425,7 @@ mod macos_keychain {
                 scope: KeychainScope::DefaultLogin,
                 memory: InMemoryKeychainStore::new(),
                 ephemeral: None,
+                session_cache: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             }
         }
 
@@ -492,17 +498,28 @@ mod macos_keychain {
             if matches!(self.scope, KeychainScope::InMemory) {
                 return self.memory.get_secret(service, account).await;
             }
+            let cache_key = (service.to_string(), account.to_string());
+            let mut cache = self.session_cache.lock().await;
+            if matches!(self.scope, KeychainScope::DefaultLogin)
+                && let Some(cached) = cache.get(&cache_key)
+            {
+                return Ok(cached.clone());
+            }
             let service = service.to_string();
             let account = account.to_string();
             let eph = self.ephemeral.clone();
-            tokio::task::spawn_blocking(move || match eph {
+            let value = tokio::task::spawn_blocking(move || match eph {
                 Some(guard) => find_ephemeral_secret(&guard, &service, &account),
                 None => find_login_secret(&service, &account),
             })
             .await
             .map_err(|e| {
                 RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-            })?
+            })??;
+            if matches!(self.scope, KeychainScope::DefaultLogin) {
+                cache.insert(cache_key, value.clone());
+            }
+            Ok(value)
         }
 
         async fn set_secret(&self, service: &str, account: &str, secret: &str) -> RusmitResult<()> {
@@ -514,9 +531,11 @@ mod macos_keychain {
             if matches!(self.scope, KeychainScope::InMemory) {
                 return self.memory.set_secret(service, account, secret).await;
             }
+            let cache_key = (service.to_string(), account.to_string());
+            let mut cache = self.session_cache.lock().await;
             let service = service.to_string();
             let account = account.to_string();
-            let secret = secret.to_string();
+            let secret_owned = secret.to_string();
             let eph = self.ephemeral.clone();
             tokio::task::spawn_blocking(move || match eph {
                 Some(guard) => {
@@ -524,7 +543,7 @@ mod macos_keychain {
                         .keychain
                         .lock()
                         .map_err(|_| RusmitError::new(ErrorKind::Internal, "lock poisoned"))?;
-                    kc.set_generic_password(&service, &account, secret.as_bytes())
+                    kc.set_generic_password(&service, &account, secret_owned.as_bytes())
                         .map_err(|e| {
                             RusmitError::new(
                                 ErrorKind::Internal,
@@ -532,24 +551,30 @@ mod macos_keychain {
                             )
                         })
                 }
-                None => set_generic_password(&service, &account, secret.as_bytes()).map_err(|e| {
-                    RusmitError::new(ErrorKind::Internal, format!("keychain write failed: {e}"))
-                }),
+                None => set_generic_password(&service, &account, secret_owned.as_bytes()).map_err(
+                    |e| RusmitError::new(ErrorKind::Internal, format!("keychain write failed: {e}")),
+                ),
             })
             .await
             .map_err(|e| {
                 RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-            })?
+            })??;
+            if matches!(self.scope, KeychainScope::DefaultLogin) {
+                cache.insert(cache_key, Some(secret.to_string()));
+            }
+            Ok(())
         }
 
         async fn delete_secret(&self, service: &str, account: &str) -> RusmitResult<bool> {
             if matches!(self.scope, KeychainScope::InMemory) {
                 return self.memory.delete_secret(service, account).await;
             }
+            let cache_key = (service.to_string(), account.to_string());
+            let mut cache = self.session_cache.lock().await;
             let service = service.to_string();
             let account = account.to_string();
             let eph = self.ephemeral.clone();
-            tokio::task::spawn_blocking(move || match eph {
+            let deleted = tokio::task::spawn_blocking(move || match eph {
                 Some(guard) => delete_ephemeral_secret(&guard, &service, &account),
                 None => match delete_generic_password(&service, &account) {
                     Ok(()) => Ok(true),
@@ -563,7 +588,11 @@ mod macos_keychain {
             .await
             .map_err(|e| {
                 RusmitError::new(ErrorKind::Internal, format!("keychain task failed: {e}"))
-            })?
+            })??;
+            if matches!(self.scope, KeychainScope::DefaultLogin) {
+                cache.insert(cache_key, None);
+            }
+            Ok(deleted)
         }
     }
 }

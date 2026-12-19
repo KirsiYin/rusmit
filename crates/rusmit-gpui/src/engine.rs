@@ -144,81 +144,6 @@ fn default_production_storage_root() -> PathBuf {
     }
 }
 
-/// Persistent file-backed KeychainStore used on Linux and Windows in production mode so
-/// saved Favorite credentials and OAuth2 refresh tokens survive app restarts.
-#[derive(Debug)]
-struct FileKeychainStore {
-    path: PathBuf,
-    entries: Mutex<BTreeMap<String, String>>,
-}
-
-impl FileKeychainStore {
-    fn new(path: PathBuf) -> Self {
-        let loaded = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
-            .unwrap_or_default();
-        Self {
-            path,
-            entries: Mutex::new(loaded),
-        }
-    }
-
-    fn key(service: &str, account: &str) -> String {
-        format!("{service}\0{account}")
-    }
-
-    fn persist_snapshot(path: &Path, snapshot: &BTreeMap<String, String>) -> RusmitResult<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let serialized = serde_json::to_string_pretty(snapshot).map_err(|e| {
-            RusmitError::new(
-                ErrorKind::Internal,
-                format!("failed to serialize keychain store: {e}"),
-            )
-        })?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serialized)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl KeychainStore for FileKeychainStore {
-    async fn set_secret(&self, service: &str, account: &str, secret: &str) -> RusmitResult<()> {
-        let snapshot = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(Self::key(service, account), secret.to_string());
-            guard.clone()
-        };
-        Self::persist_snapshot(&self.path, &snapshot)
-    }
-
-    async fn get_secret(&self, service: &str, account: &str) -> RusmitResult<Option<String>> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.get(&Self::key(service, account)).cloned())
-    }
-
-    async fn delete_secret(&self, service: &str, account: &str) -> RusmitResult<bool> {
-        let (removed, snapshot) = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = guard.remove(&Self::key(service, account)).is_some();
-            (removed, guard.clone())
-        };
-        if removed {
-            Self::persist_snapshot(&self.path, &snapshot)?;
-        }
-        Ok(removed)
-    }
-}
-
 enum RuntimeHolder {
     Owned(tokio::runtime::Runtime),
     Current(tokio::runtime::Handle),
@@ -344,17 +269,21 @@ impl AppEngineBridge {
         } else {
             #[cfg(target_os = "macos")]
             {
-                match MacOsKeychainStore::new(KeychainScope::DefaultLogin) {
-                    Ok(kc) => Arc::new(kc),
-                    Err(_) => Arc::new(FileKeychainStore::new(
-                        config.storage_root.join("keychain.json"),
-                    )),
-                }
+                let os_kc = MacOsKeychainStore::new(KeychainScope::DefaultLogin)
+                    .ok()
+                    .map(|kc| Arc::new(kc) as Arc<dyn KeychainStore>);
+                Arc::new(crate::vault_keychain::VaultKeychainStore::new(
+                    &config.storage_root,
+                    os_kc.clone(),
+                    os_kc,
+                ))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                Arc::new(FileKeychainStore::new(
-                    config.storage_root.join("keychain.json"),
+                Arc::new(crate::vault_keychain::VaultKeychainStore::new(
+                    &config.storage_root,
+                    None,
+                    None,
                 ))
             }
         };
@@ -3966,13 +3895,13 @@ mod tests {
         );
         assert!(!sess.authorization_url.contains("127.0.0.1"));
 
-        // Verify FileKeychainStore persistence across instances
-        let kc_path = temp.path().join("keychain_test.json");
-        let kc1 = FileKeychainStore::new(kc_path.clone());
+        // Verify VaultKeychainStore persistence across instances
+        let kc_dir = temp.path().join("vault_test");
+        let kc1 = crate::vault_keychain::VaultKeychainStore::new(&kc_dir, None, None);
         kc1.set_secret("rusmit.test", "acct", "secret-val")
             .await
             .expect("set");
-        let kc2 = FileKeychainStore::new(kc_path);
+        let kc2 = crate::vault_keychain::VaultKeychainStore::new(&kc_dir, None, None);
         assert_eq!(
             kc2.get_secret("rusmit.test", "acct").await.expect("get"),
             Some("secret-val".to_string())

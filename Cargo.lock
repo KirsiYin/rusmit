@@ -5596,6 +5596,7 @@ dependencies = [
 name = "rusmit-gpui"
 version = "0.2.2"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "chrono",
  "flate2",

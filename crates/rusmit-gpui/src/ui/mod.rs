@@ -1308,6 +1308,7 @@ pub struct RootWindowView {
     pub oauth_return_sheet: ActiveSheet,
     pub dual_pane_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
     pub resizing_dual_pane: bool,
+    pub connecting_favorite_id: Option<uuid::Uuid>,
 }
 
 impl Focusable for RootWindowView {
@@ -1340,6 +1341,7 @@ impl RootWindowView {
             oauth_return_sheet: ActiveSheet::Connect,
             dual_pane_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             resizing_dual_pane: false,
+            connecting_favorite_id: None,
         };
         let initial_palette = ThemePalette::for_mode(view.state.preferences.theme, Some(window));
         view.inputs.sync_palette(initial_palette, cx);
@@ -2726,6 +2728,7 @@ impl RootWindowView {
         let creds = match sheet.to_credentials() {
             Ok(c) => c,
             Err(err) => {
+                self.connecting_favorite_id = None;
                 self.state.connect_sheet.validation_error = Some(err.to_string());
                 cx.notify();
                 return;
@@ -2765,6 +2768,7 @@ impl RootWindowView {
             },
             move |this, res, window, cx| {
                 this.state.connect_sheet.connecting = false;
+                this.connecting_favorite_id = None;
                 match res {
                     Ok((pwd, snap)) => {
                         if let Some(s) = snap {
@@ -2834,6 +2838,10 @@ impl RootWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.connecting_favorite_id.is_some() || self.state.connect_sheet.connecting {
+            return;
+        }
+        self.connecting_favorite_id = Some(fav.id);
         self.state.connect_sheet.clear_secrets();
         self.state.favorites_editor.clear_draft_secrets();
         let fav_owned = fav.clone();
@@ -2847,7 +2855,15 @@ impl RootWindowView {
             cx,
             async move { bridge.load_favorite_secret(&fav_for_async).await },
             move |this, res, window, cx| {
-                let secret = res.ok().flatten();
+                let secret = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        this.connecting_favorite_id = None;
+                        this.set_status(format!("Failed to load saved credentials: {e}"), true);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let ssh_key_path = this
                     .state
                     .favorites_editor

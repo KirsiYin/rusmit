@@ -656,15 +656,56 @@ fn set_executable_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_dotenv_value(workspace_root: &Path, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(workspace_root.join(".env")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let cleaned = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+pub fn resolve_codesign_identity(workspace_root: Option<&Path>) -> String {
+    if let Ok(val) = std::env::var("RUSMIT_CODESIGN_IDENTITY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(root) = workspace_root
+        && let Some(val) = read_dotenv_value(root, "RUSMIT_CODESIGN_IDENTITY")
+    {
+        return val;
+    }
+    "-".to_string()
+}
+
 pub fn codesign_bundle(bundle_dir: &Path) -> Result<(), String> {
+    let identity = resolve_codesign_identity(None);
+    codesign_bundle_with_identity(bundle_dir, &identity)
+}
+
+pub fn codesign_bundle_with_identity(bundle_dir: &Path, identity: &str) -> Result<(), String> {
     let sign = Command::new("/usr/bin/codesign")
-        .args(["--force", "--deep", "--sign", "-"])
+        .args(["--force", "--deep", "--sign", identity])
         .arg(bundle_dir)
         .output()
         .map_err(|e| format!("failed to execute codesign: {e}"))?;
     if !sign.status.success() {
         return Err(format!(
-            "codesign --force --deep --sign - failed: {}",
+            "codesign --force --deep --sign {identity} failed: {}",
             String::from_utf8_lossy(&sign.stderr).trim()
         ));
     }
@@ -948,7 +989,8 @@ pub fn package_app_bundle(config: &BundleConfig) -> Result<BundleReport, String>
     }
 
     let bundle_path = assemble_bundle_from_binary(&binary_source_path, &effective_cfg)?;
-    codesign_bundle(&bundle_path)?;
+    let codesign_identity = resolve_codesign_identity(Some(&workspace_root));
+    codesign_bundle_with_identity(&bundle_path, &codesign_identity)?;
 
     let audit = verify_bundle_cleanroom(&bundle_path)?;
     if !audit.codesign_verified {

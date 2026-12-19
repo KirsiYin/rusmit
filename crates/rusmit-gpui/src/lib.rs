@@ -5,6 +5,7 @@ pub mod oauth_scheme;
 pub mod state;
 #[cfg(feature = "gpui-native")]
 pub mod ui;
+pub mod vault_keychain;
 
 pub use engine::{AppEngineBridge, AppEngineConfig, IsolatedMode};
 pub use oauth_config::{
