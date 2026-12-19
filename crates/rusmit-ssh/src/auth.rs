@@ -1,6 +1,7 @@
+#[cfg(unix)]
+use crate::keys::russh_public_to_ssh_key;
 use crate::keys::{
-    LoadedSshKey, SshKeyLoader, SshKeyType, russh_public_to_ssh_key, sk_application_id,
-    ssh_key_to_russh_public,
+    LoadedSshKey, SshKeyLoader, SshKeyType, sk_application_id, ssh_key_to_russh_public,
 };
 use async_trait::async_trait;
 use rusmit_core::{
