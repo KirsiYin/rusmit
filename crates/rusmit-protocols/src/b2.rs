@@ -17,13 +17,18 @@ use rusmit_core::{
 use rusmit_vfs::{FilePermissions, NodeKind, VfsNode, VfsPath};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
+use std::collections::HashMap;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 
 pub const DEFAULT_B2_AUTH_URL: &str = "https://api.backblazeb2.com";
+pub const DEFAULT_B2_HOST: &str = "api.backblazeb2.com";
 pub const DEFAULT_B2_PART_SIZE: u64 = 100 * 1024 * 1024;
 pub const MIN_B2_PART_SIZE: u64 = 5 * 1024 * 1024;
+
+const B2_API_PREFIX_V4: &str = "/b2api/v4";
+const B2_API_PREFIX_V2: &str = "/b2api/v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct B2PartRange {
@@ -32,10 +37,31 @@ pub struct B2PartRange {
     pub length: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct B2AllowedBucket {
+    id: String,
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct B2NormalizedAuth {
+    api_prefix: &'static str,
+    account_id: String,
+    authorization_token: String,
+    api_url: String,
+    download_url: String,
+    recommended_part_size: u64,
+    absolute_min_part_size: u64,
+    allowed_buckets: Vec<B2AllowedBucket>,
+    allowed_name_prefix: Option<String>,
+    capabilities: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct B2Session {
     client: Client,
     auth_base_url: String,
+    api_prefix: &'static str,
     key_id: String,
     app_key: String,
     account_id: String,
@@ -44,6 +70,9 @@ struct B2Session {
     download_url: String,
     recommended_part_size: u64,
     absolute_min_part_size: u64,
+    allowed_buckets: Vec<B2AllowedBucket>,
+    allowed_name_prefix: Option<String>,
+    capabilities: Vec<String>,
     pwd: VfsPath,
 }
 
@@ -54,6 +83,7 @@ pub struct B2Connection {
     part_size_override: Option<u64>,
     transcript: Option<TranscriptSink>,
     session: RwLock<Option<B2Session>>,
+    bucket_id_cache: RwLock<HashMap<String, String>>,
     reauth_lock: Mutex<()>,
 }
 
@@ -71,6 +101,7 @@ impl B2Connection {
             part_size_override: None,
             transcript: None,
             session: RwLock::new(None),
+            bucket_id_cache: RwLock::new(HashMap::new()),
             reauth_lock: Mutex::new(()),
         }
     }
@@ -147,21 +178,18 @@ impl B2Connection {
         sess.recommended_part_size.max(sess.absolute_min_part_size)
     }
 
-    async fn authorize_with(
+    async fn authorize_at_prefix(
         &self,
         client: &Client,
         auth_base_url: &str,
-        key_id: &str,
-        app_key: &str,
+        api_prefix: &'static str,
+        auth_hdr: &str,
         cancel: &CancellationToken,
-    ) -> RusmitResult<B2AuthorizeResponse> {
+    ) -> RusmitResult<Option<B2NormalizedAuth>> {
         let url = format!(
-            "{}/b2api/v2/b2_authorize_account",
+            "{}{api_prefix}/b2_authorize_account",
             auth_base_url.trim_end_matches('/')
         );
-        let basic = BASE64.encode(format!("{key_id}:{app_key}"));
-        let auth_hdr = format!("Basic {basic}");
-
         let mut attempt = 0u32;
         loop {
             if cancel.is_cancelled() {
@@ -172,7 +200,7 @@ impl B2Connection {
                 TranscriptDirection::Outgoing,
                 &format!("Authorization: {auth_hdr}"),
             );
-            let req = client.get(&url).header("Authorization", &auth_hdr);
+            let req = client.get(&url).header("Authorization", auth_hdr);
             let resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(RusmitError::cancelled("B2 authorize cancelled")),
@@ -184,6 +212,9 @@ impl B2Connection {
                 .bytes()
                 .await
                 .map_err(|e| map_reqwest_error("b2_authorize_account body", e))?;
+            if status == StatusCode::NOT_FOUND && api_prefix == B2_API_PREFIX_V4 {
+                return Ok(None);
+            }
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
             {
                 self.rate_limit
@@ -198,8 +229,29 @@ impl B2Connection {
             let parsed: B2AuthorizeResponse = serde_json::from_slice(&body).map_err(|e| {
                 RusmitError::malformed_response(format!("invalid B2 authorize JSON: {e}"))
             })?;
-            return Ok(parsed);
+            return Ok(Some(parsed.normalize(api_prefix)?));
         }
+    }
+
+    async fn authorize_with(
+        &self,
+        client: &Client,
+        auth_base_url: &str,
+        key_id: &str,
+        app_key: &str,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<B2NormalizedAuth> {
+        let basic = BASE64.encode(format!("{key_id}:{app_key}"));
+        let auth_hdr = format!("Basic {basic}");
+        if let Some(auth) = self
+            .authorize_at_prefix(client, auth_base_url, B2_API_PREFIX_V4, &auth_hdr, cancel)
+            .await?
+        {
+            return Ok(auth);
+        }
+        self.authorize_at_prefix(client, auth_base_url, B2_API_PREFIX_V2, &auth_hdr, cancel)
+            .await?
+            .ok_or_else(|| RusmitError::not_found("B2 authorize endpoint not found"))
     }
 
     async fn refresh_session_token(&self, cancel: &CancellationToken) -> RusmitResult<B2Session> {
@@ -219,16 +271,16 @@ impl B2Connection {
         let sess = write_guard.as_mut().ok_or_else(|| {
             RusmitError::configuration_invalid("B2 connection disconnected during reauth")
         })?;
+        sess.api_prefix = auth.api_prefix;
         sess.account_id = auth.account_id;
         sess.authorization_token = auth.authorization_token;
         sess.api_url = auth.api_url;
         sess.download_url = auth.download_url;
-        if let Some(rps) = auth.recommended_part_size {
-            sess.recommended_part_size = rps;
-        }
-        if let Some(min_ps) = auth.absolute_minimum_part_size {
-            sess.absolute_min_part_size = min_ps;
-        }
+        sess.recommended_part_size = auth.recommended_part_size;
+        sess.absolute_min_part_size = auth.absolute_min_part_size;
+        sess.allowed_buckets = auth.allowed_buckets;
+        sess.allowed_name_prefix = auth.allowed_name_prefix;
+        sess.capabilities = auth.capabilities;
         Ok(sess.clone())
     }
 
@@ -246,7 +298,11 @@ impl B2Connection {
             if cancel.is_cancelled() {
                 return Err(RusmitError::cancelled(format!("B2 {endpoint} cancelled")));
             }
-            let url = format!("{}/b2api/v2/{endpoint}", sess.api_url.trim_end_matches('/'));
+            let url = format!(
+                "{}{}/{endpoint}",
+                sess.api_url.trim_end_matches('/'),
+                sess.api_prefix
+            );
             self.log_transcript(TranscriptDirection::Outgoing, &format!("POST {url}"));
             self.log_transcript(
                 TranscriptDirection::Outgoing,
@@ -293,54 +349,46 @@ impl B2Connection {
         }
     }
 
-    async fn post_upload_bytes(
+    async fn send_upload_once(
         &self,
         upload_url: &str,
         upload_token: &str,
         headers: &[(&str, &str)],
         body: Bytes,
         cancel: &CancellationToken,
-    ) -> RusmitResult<Vec<u8>> {
+    ) -> RusmitResult<(StatusCode, Option<u64>, Bytes)> {
         let sess = self.require_session().await?;
-        let mut attempt = 0u32;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(RusmitError::cancelled("B2 upload cancelled"));
-            }
-            self.log_transcript(TranscriptDirection::Outgoing, &format!("POST {upload_url}"));
-            let mut req = sess
-                .client
-                .post(upload_url)
-                .header("Authorization", upload_token);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            req = req.body(body.clone());
-
-            let resp = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(RusmitError::cancelled("B2 upload cancelled")),
-                r = req.send() => r.map_err(|e| map_reqwest_error("b2 upload", e))?,
-            };
-            let status = resp.status();
-            let retry_after = parse_retry_after_ms(resp.headers());
-            let resp_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| map_reqwest_error("b2 upload body", e))?;
-            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
-            {
-                self.rate_limit
-                    .wait_backoff(attempt, retry_after, cancel)
-                    .await?;
-                attempt += 1;
-                continue;
-            }
-            if !status.is_success() {
-                return Err(map_b2_error(status, &resp_bytes));
-            }
-            return Ok(resp_bytes.to_vec());
+        if cancel.is_cancelled() {
+            return Err(RusmitError::cancelled("B2 upload cancelled"));
         }
+        self.log_transcript(TranscriptDirection::Outgoing, &format!("POST {upload_url}"));
+        let mut req = sess
+            .client
+            .post(upload_url)
+            .header("Authorization", upload_token);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req = req.body(body);
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(RusmitError::cancelled("B2 upload cancelled")),
+            r = req.send() => r.map_err(|e| map_reqwest_error("b2 upload", e))?,
+        };
+        let status = resp.status();
+        let retry_after = parse_retry_after_ms(resp.headers());
+        let resp_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| map_reqwest_error("b2 upload body", e))?;
+        Ok((status, retry_after, resp_bytes))
+    }
+
+    async fn cache_bucket_id(&self, bucket_name: &str, bucket_id: &str) {
+        self.bucket_id_cache
+            .write()
+            .await
+            .insert(bucket_name.to_string(), bucket_id.to_string());
     }
 
     async fn list_buckets_raw(
@@ -348,11 +396,56 @@ impl B2Connection {
         sess: &B2Session,
         cancel: &CancellationToken,
     ) -> RusmitResult<Vec<B2Bucket>> {
+        if !sess.allowed_buckets.is_empty() {
+            let mut resolved = Vec::with_capacity(sess.allowed_buckets.len());
+            let mut missing_ids = Vec::new();
+            for ab in &sess.allowed_buckets {
+                if let Some(name) = ab.name.as_deref().filter(|n| !n.is_empty()) {
+                    self.cache_bucket_id(name, &ab.id).await;
+                    resolved.push(B2Bucket {
+                        bucket_id: ab.id.clone(),
+                        bucket_name: name.to_string(),
+                    });
+                } else {
+                    missing_ids.push(ab.id.clone());
+                }
+            }
+            if missing_ids.is_empty() {
+                return Ok(resolved);
+            }
+            let can_list = sess.capabilities.is_empty()
+                || sess.capabilities.iter().any(|c| c == "listBuckets");
+            if can_list {
+                for bid in missing_ids {
+                    let req = B2ListBucketsRequest {
+                        account_id: sess.account_id.clone(),
+                        bucket_id: Some(bid),
+                        bucket_name: None,
+                    };
+                    if let Ok(resp) = self
+                        .post_api_json::<_, B2ListBucketsResponse>("b2_list_buckets", &req, cancel)
+                        .await
+                    {
+                        for b in resp.buckets {
+                            self.cache_bucket_id(&b.bucket_name, &b.bucket_id).await;
+                            resolved.push(b);
+                        }
+                    }
+                }
+            }
+            return Ok(resolved);
+        }
+
         let req = B2ListBucketsRequest {
             account_id: sess.account_id.clone(),
+            bucket_id: None,
+            bucket_name: None,
         };
         let resp: B2ListBucketsResponse =
             self.post_api_json("b2_list_buckets", &req, cancel).await?;
+        for b in &resp.buckets {
+            self.cache_bucket_id(&b.bucket_name, &b.bucket_id).await;
+        }
         Ok(resp.buckets)
     }
 
@@ -362,12 +455,95 @@ impl B2Connection {
         bucket_name: &str,
         cancel: &CancellationToken,
     ) -> RusmitResult<String> {
-        let buckets = self.list_buckets_raw(sess, cancel).await?;
-        buckets
-            .into_iter()
-            .find(|b| b.bucket_name == bucket_name)
-            .map(|b| b.bucket_id)
-            .ok_or_else(|| RusmitError::not_found(format!("B2 bucket '{bucket_name}' not found")))
+        if let Some(cached) = self.bucket_id_cache.read().await.get(bucket_name).cloned() {
+            return Ok(cached);
+        }
+        if let Some(ab) = sess
+            .allowed_buckets
+            .iter()
+            .find(|b| b.name.as_deref() == Some(bucket_name))
+        {
+            self.cache_bucket_id(bucket_name, &ab.id).await;
+            return Ok(ab.id.clone());
+        }
+
+        let req = B2ListBucketsRequest {
+            account_id: sess.account_id.clone(),
+            bucket_id: None,
+            bucket_name: Some(bucket_name.to_string()),
+        };
+        match self
+            .post_api_json::<_, B2ListBucketsResponse>("b2_list_buckets", &req, cancel)
+            .await
+        {
+            Ok(resp) => {
+                for b in &resp.buckets {
+                    self.cache_bucket_id(&b.bucket_name, &b.bucket_id).await;
+                }
+                if let Some(found) = resp
+                    .buckets
+                    .into_iter()
+                    .find(|b| b.bucket_name == bucket_name)
+                {
+                    return Ok(found.bucket_id);
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::AuthenticationFailed | ErrorKind::PermissionDenied
+                ) =>
+            {
+                if sess.allowed_buckets.len() == 1 && sess.allowed_buckets[0].name.is_none() {
+                    let id = sess.allowed_buckets[0].id.clone();
+                    self.cache_bucket_id(bucket_name, &id).await;
+                    return Ok(id);
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+
+        Err(RusmitError::not_found(format!(
+            "B2 bucket '{bucket_name}' not found"
+        )))
+    }
+
+    async fn post_upload_with_fresh_url<Req: Serialize>(
+        &self,
+        url_endpoint: &str,
+        url_req: &Req,
+        headers: &[(&str, &str)],
+        payload: Bytes,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        let mut attempt = 0u32;
+        loop {
+            let url_resp: B2GetUploadUrlResponse =
+                self.post_api_json(url_endpoint, url_req, cancel).await?;
+            let (status, retry_after, resp_bytes) = self
+                .send_upload_once(
+                    &url_resp.upload_url,
+                    &url_resp.authorization_token,
+                    headers,
+                    payload.clone(),
+                    cancel,
+                )
+                .await?;
+            if status.is_success() {
+                return Ok(());
+            }
+            if should_refresh_upload_url(status) && attempt < self.rate_limit.max_attempts {
+                if status != StatusCode::UNAUTHORIZED {
+                    self.rate_limit
+                        .wait_backoff(attempt, retry_after, cancel)
+                        .await?;
+                }
+                attempt += 1;
+                continue;
+            }
+            return Err(map_b2_error(status, &resp_bytes));
+        }
     }
 
     async fn upload_small_file(
@@ -381,30 +557,45 @@ impl B2Connection {
         let len = bytes.len() as u64;
         let sha1_hex = hex::encode(Sha1::digest(&bytes));
         let encoded_name = percent_encode_path(key);
-
-        let url_resp: B2GetUploadUrlResponse = self
-            .post_api_json(
-                "b2_get_upload_url",
-                &B2BucketIdRequest {
-                    bucket_id: bucket_id.to_string(),
-                },
-                cancel,
-            )
-            .await?;
-
-        self.post_upload_bytes(
-            &url_resp.upload_url,
-            &url_resp.authorization_token,
-            &[
-                ("X-Bz-File-Name", &encoded_name),
-                ("Content-Type", content_type),
-                ("X-Bz-Content-Sha1", &sha1_hex),
-            ],
+        let headers = [
+            ("X-Bz-File-Name", encoded_name.as_str()),
+            ("Content-Type", content_type),
+            ("X-Bz-Content-Sha1", sha1_hex.as_str()),
+        ];
+        self.post_upload_with_fresh_url(
+            "b2_get_upload_url",
+            &B2BucketIdRequest {
+                bucket_id: bucket_id.to_string(),
+            },
+            &headers,
             bytes,
             cancel,
         )
         .await?;
         Ok(len)
+    }
+
+    async fn finish_large_file_or_cancel(
+        &self,
+        file_id: &str,
+        part_sha1_array: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<()> {
+        if let Err(err) = self
+            .post_api_json::<_, serde_json::Value>(
+                "b2_finish_large_file",
+                &B2FinishLargeFileRequest {
+                    file_id: file_id.to_string(),
+                    part_sha1_array,
+                },
+                cancel,
+            )
+            .await
+        {
+            self.cancel_large_file_best_effort(file_id).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn cancel_large_file_best_effort(&self, file_id: &str) {
@@ -453,59 +644,20 @@ impl B2Connection {
             let start = range.offset as usize;
             let end = (range.offset + range.length) as usize;
             let chunk = Bytes::copy_from_slice(&bytes[start..end]);
-            let sha1_hex = hex::encode(Sha1::digest(&chunk));
-
-            let part_url: B2GetUploadUrlResponse = match self
-                .post_api_json(
-                    "b2_get_upload_part_url",
-                    &B2FileIdRequest {
-                        file_id: started.file_id.clone(),
-                    },
-                    cancel,
-                )
+            match self
+                .upload_single_b2_large_part(&started.file_id, range.part_number, chunk, cancel)
                 .await
             {
-                Ok(u) => u,
+                Ok(sha1_hex) => part_sha1s.push(sha1_hex),
                 Err(err) => {
                     self.cancel_large_file_best_effort(&started.file_id).await;
                     return Err(err);
                 }
-            };
-
-            let part_num_str = range.part_number.to_string();
-            if let Err(err) = self
-                .post_upload_bytes(
-                    &part_url.upload_url,
-                    &part_url.authorization_token,
-                    &[
-                        ("X-Bz-Part-Number", &part_num_str),
-                        ("X-Bz-Content-Sha1", &sha1_hex),
-                    ],
-                    chunk,
-                    cancel,
-                )
-                .await
-            {
-                self.cancel_large_file_best_effort(&started.file_id).await;
-                return Err(err);
             }
-            part_sha1s.push(sha1_hex);
         }
 
-        if let Err(err) = self
-            .post_api_json::<_, serde_json::Value>(
-                "b2_finish_large_file",
-                &B2FinishLargeFileRequest {
-                    file_id: started.file_id.clone(),
-                    part_sha1_array: part_sha1s,
-                },
-                cancel,
-            )
-            .await
-        {
-            self.cancel_large_file_best_effort(&started.file_id).await;
-            return Err(err);
-        }
+        self.finish_large_file_or_cancel(&started.file_id, part_sha1s, cancel)
+            .await?;
 
         Ok(bytes.len() as u64)
     }
@@ -529,7 +681,10 @@ impl B2Connection {
                 cancel,
             )
             .await?;
-        Ok(resp.files.into_iter().find(|f| f.file_name == key))
+        Ok(resp
+            .files
+            .into_iter()
+            .find(|f| f.file_name == key && f.action.as_deref() != Some("folder")))
     }
     async fn delete_matching_versions(
         &self,
@@ -628,23 +783,17 @@ impl B2Connection {
         cancel: &CancellationToken,
     ) -> RusmitResult<String> {
         let sha1_hex = hex::encode(Sha1::digest(&chunk));
-        let part_url: B2GetUploadUrlResponse = self
-            .post_api_json(
-                "b2_get_upload_part_url",
-                &B2FileIdRequest {
-                    file_id: file_id.to_string(),
-                },
-                cancel,
-            )
-            .await?;
         let part_num_str = part_number.to_string();
-        self.post_upload_bytes(
-            &part_url.upload_url,
-            &part_url.authorization_token,
-            &[
-                ("X-Bz-Part-Number", &part_num_str),
-                ("X-Bz-Content-Sha1", &sha1_hex),
-            ],
+        let headers = [
+            ("X-Bz-Part-Number", part_num_str.as_str()),
+            ("X-Bz-Content-Sha1", sha1_hex.as_str()),
+        ];
+        self.post_upload_with_fresh_url(
+            "b2_get_upload_part_url",
+            &B2FileIdRequest {
+                file_id: file_id.to_string(),
+            },
+            &headers,
             chunk,
             cancel,
         )
@@ -726,20 +875,8 @@ impl B2Connection {
             }
         }
 
-        if let Err(err) = self
-            .post_api_json::<_, serde_json::Value>(
-                "b2_finish_large_file",
-                &B2FinishLargeFileRequest {
-                    file_id: started.file_id.clone(),
-                    part_sha1_array: part_sha1s,
-                },
-                cancel,
-            )
-            .await
-        {
-            self.cancel_large_file_best_effort(&started.file_id).await;
-            return Err(err);
-        }
+        self.finish_large_file_or_cancel(&started.file_id, part_sha1s, cancel)
+            .await?;
         Ok(total_uploaded)
     }
 }
@@ -787,18 +924,36 @@ impl RemoteConnection for B2Connection {
             .authorize_with(&client, &auth_base_url, &key_id, &app_key, cancel)
             .await?;
 
+        let mut initial_cache = HashMap::new();
+        for ab in &auth.allowed_buckets {
+            if let Some(name) = ab.name.as_deref().filter(|n| !n.is_empty()) {
+                initial_cache.insert(name.to_string(), ab.id.clone());
+            }
+        }
+        *self.bucket_id_cache.write().await = initial_cache;
+
+        let pwd = resolve_initial_b2_pwd(
+            creds.initial_path.as_ref(),
+            &auth.allowed_buckets,
+            auth.allowed_name_prefix.as_deref(),
+        );
+
         let sess = B2Session {
             client,
             auth_base_url,
+            api_prefix: auth.api_prefix,
             key_id,
             app_key,
             account_id: auth.account_id,
             authorization_token: auth.authorization_token,
             api_url: auth.api_url,
             download_url: auth.download_url,
-            recommended_part_size: auth.recommended_part_size.unwrap_or(DEFAULT_B2_PART_SIZE),
-            absolute_min_part_size: auth.absolute_minimum_part_size.unwrap_or(MIN_B2_PART_SIZE),
-            pwd: creds.initial_path.clone().unwrap_or_else(VfsPath::root),
+            recommended_part_size: auth.recommended_part_size,
+            absolute_min_part_size: auth.absolute_min_part_size,
+            allowed_buckets: auth.allowed_buckets,
+            allowed_name_prefix: auth.allowed_name_prefix,
+            capabilities: auth.capabilities,
+            pwd,
         };
         *self.session.write().await = Some(sess);
         Ok(())
@@ -806,6 +961,7 @@ impl RemoteConnection for B2Connection {
 
     async fn disconnect(&mut self) -> RusmitResult<()> {
         *self.session.write().await = None;
+        self.bucket_id_cache.write().await.clear();
         Ok(())
     }
 
@@ -854,6 +1010,25 @@ impl RemoteConnection for B2Connection {
             Some(ref k) if !k.is_empty() => format!("{}/", k.trim_matches('/')),
             _ => String::new(),
         };
+        let mut query_prefix = prefix.clone();
+        if let Some(allowed_prefix) = sess
+            .allowed_name_prefix
+            .as_deref()
+            .map(|p| p.trim_start_matches('/'))
+            .filter(|p| !p.is_empty())
+            && !prefix.starts_with(allowed_prefix)
+            && allowed_prefix.starts_with(&prefix)
+        {
+            let rest = &allowed_prefix[prefix.len()..];
+            if rest.contains('/') {
+                if let Some(seg) = rest.split('/').find(|s| !s.is_empty()) {
+                    let np = path.join(seg)?;
+                    return Ok(vec![VfsNode::new(seg, np, NodeKind::Folder, 0)]);
+                }
+            } else {
+                query_prefix = allowed_prefix.to_string();
+            }
+        }
 
         let mut start_file_name: Option<String> = None;
         let mut nodes = Vec::new();
@@ -865,10 +1040,10 @@ impl RemoteConnection for B2Connection {
                         bucket_id: bucket_id.clone(),
                         start_file_name: start_file_name.clone(),
                         max_file_count: Some(1000),
-                        prefix: if prefix.is_empty() {
+                        prefix: if query_prefix.is_empty() {
                             None
                         } else {
-                            Some(prefix.clone())
+                            Some(query_prefix.clone())
                         },
                         delimiter: Some("/".to_string()),
                     },
@@ -979,7 +1154,7 @@ impl RemoteConnection for B2Connection {
         let (bucket, key_opt) = split_b2_path(path)?;
         match key_opt {
             None => {
-                let _: B2Bucket = self
+                let created: B2Bucket = self
                     .post_api_json(
                         "b2_create_bucket",
                         &B2CreateBucketRequest {
@@ -990,6 +1165,8 @@ impl RemoteConnection for B2Connection {
                         cancel,
                     )
                     .await?;
+                self.cache_bucket_id(&created.bucket_name, &created.bucket_id)
+                    .await;
                 Ok(())
             }
             Some(key) => {
@@ -1073,6 +1250,7 @@ impl RemoteConnection for B2Connection {
                     cancel,
                 )
                 .await?;
+            self.bucket_id_cache.write().await.remove(&bucket);
             return Ok(());
         };
 
@@ -1153,14 +1331,6 @@ impl RemoteConnection for B2Connection {
         let src_key =
             src_key_opt.ok_or_else(|| RusmitError::invalid_path("cannot copy B2 bucket root"))?;
         let src_bucket_id = self.resolve_bucket_id(&sess, &src_bucket, cancel).await?;
-        let src_file = self
-            .find_file_in_bucket(&src_bucket_id, &src_key, cancel)
-            .await?
-            .ok_or_else(|| RusmitError::not_found(format!("B2 source '{from}' not found")))?;
-        let src_file_id = src_file
-            .file_id
-            .ok_or_else(|| RusmitError::malformed_response("B2 source file missing fileId"))?;
-
         let dest_path = to_dir.join(new_name)?;
         let (dst_bucket, dst_key_opt) = split_b2_path(&dest_path)?;
         let dst_key = dst_key_opt.ok_or_else(|| {
@@ -1168,17 +1338,83 @@ impl RemoteConnection for B2Connection {
         })?;
         let dst_bucket_id = self.resolve_bucket_id(&sess, &dst_bucket, cancel).await?;
 
-        let _: serde_json::Value = self
-            .post_api_json(
-                "b2_copy_file",
-                &B2CopyFileRequest {
-                    source_file_id: src_file_id,
-                    destination_bucket_id: dst_bucket_id,
-                    file_name: dst_key,
-                },
-                cancel,
-            )
-            .await?;
+        if let Some(src_file) = self
+            .find_file_in_bucket(&src_bucket_id, &src_key, cancel)
+            .await?
+        {
+            let src_file_id = src_file
+                .file_id
+                .ok_or_else(|| RusmitError::malformed_response("B2 source file missing fileId"))?;
+            let _: serde_json::Value = self
+                .post_api_json(
+                    "b2_copy_file",
+                    &B2CopyFileRequest {
+                        source_file_id: src_file_id,
+                        destination_bucket_id: dst_bucket_id,
+                        file_name: dst_key,
+                    },
+                    cancel,
+                )
+                .await?;
+            return Ok(());
+        }
+
+        // Virtual folder copy: copy every file under `{src_key}/` to `{dst_key}/{rel}`.
+        let src_prefix = format!("{}/", src_key.trim_matches('/'));
+        let dst_prefix = format!("{}/", dst_key.trim_matches('/'));
+        if src_bucket_id == dst_bucket_id && dst_prefix.starts_with(&src_prefix) {
+            return Err(RusmitError::invalid_path(
+                "cannot copy or move a B2 folder into itself",
+            ));
+        }
+        let mut start_file_name: Option<String> = None;
+        let mut copied_any = false;
+        loop {
+            let resp: B2ListFilesResponse = self
+                .post_api_json(
+                    "b2_list_file_names",
+                    &B2ListFileNamesRequest {
+                        bucket_id: src_bucket_id.clone(),
+                        start_file_name: start_file_name.clone(),
+                        max_file_count: Some(1000),
+                        prefix: Some(src_prefix.clone()),
+                        delimiter: None,
+                    },
+                    cancel,
+                )
+                .await?;
+            for f in resp.files {
+                let Some(rel) = f.file_name.strip_prefix(&src_prefix) else {
+                    continue;
+                };
+                let Some(fid) = f.file_id else {
+                    continue;
+                };
+                let _: serde_json::Value = self
+                    .post_api_json(
+                        "b2_copy_file",
+                        &B2CopyFileRequest {
+                            source_file_id: fid,
+                            destination_bucket_id: dst_bucket_id.clone(),
+                            file_name: format!("{dst_prefix}{rel}"),
+                        },
+                        cancel,
+                    )
+                    .await?;
+                copied_any = true;
+            }
+            match resp.next_file_name {
+                Some(next) if !next.is_empty() && next.starts_with(&src_prefix) => {
+                    start_file_name = Some(next);
+                }
+                _ => break,
+            }
+        }
+        if !copied_any {
+            return Err(RusmitError::not_found(format!(
+                "B2 source '{from}' not found"
+            )));
+        }
         Ok(())
     }
 
@@ -1230,7 +1466,23 @@ impl RemoteConnection for B2Connection {
 
     async fn keep_alive(&self, cancel: &CancellationToken) -> RusmitResult<()> {
         let sess = self.require_session().await?;
-        let _ = self.list_buckets_raw(&sess, cancel).await?;
+        if let Some(first_bucket) = sess.allowed_buckets.first() {
+            let _: B2ListFilesResponse = self
+                .post_api_json(
+                    "b2_list_file_names",
+                    &B2ListFileNamesRequest {
+                        bucket_id: first_bucket.id.clone(),
+                        start_file_name: None,
+                        max_file_count: Some(1),
+                        prefix: sess.allowed_name_prefix.clone(),
+                        delimiter: Some("/".to_string()),
+                    },
+                    cancel,
+                )
+                .await?;
+        } else {
+            let _ = self.list_buckets_raw(&sess, cancel).await?;
+        }
         Ok(())
     }
 }
@@ -1361,20 +1613,201 @@ impl StreamingRemoteConnection for B2Connection {
 struct B2AuthorizeResponse {
     account_id: String,
     authorization_token: String,
-    api_url: String,
-    download_url: String,
+    #[serde(default)]
+    api_url: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
+    #[serde(default)]
     recommended_part_size: Option<u64>,
+    #[serde(default)]
     absolute_minimum_part_size: Option<u64>,
+    #[serde(default)]
+    allowed: Option<B2AllowedLegacyOrV4>,
+    #[serde(default)]
+    api_info: Option<B2ApiInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct B2ApiInfo {
+    #[serde(default)]
+    storage_api: Option<B2StorageApiInfo>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct B2StorageApiInfo {
+    #[serde(default)]
+    api_url: Option<String>,
+    #[serde(default)]
+    download_url: Option<String>,
+    #[serde(default)]
+    recommended_part_size: Option<u64>,
+    #[serde(default)]
+    absolute_minimum_part_size: Option<u64>,
+    #[serde(default)]
+    bucket_id: Option<String>,
+    #[serde(default)]
+    bucket_name: Option<String>,
+    #[serde(default)]
+    name_prefix: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    allowed: Option<B2AllowedLegacyOrV4>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct B2AllowedLegacyOrV4 {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    buckets: Vec<B2AllowedBucketEntry>,
+    #[serde(default)]
+    bucket_id: Option<String>,
+    #[serde(default)]
+    bucket_name: Option<String>,
+    #[serde(default)]
+    name_prefix: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    capabilities: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct B2AllowedBucketEntry {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    bucket_id: Option<String>,
+    #[serde(default)]
+    bucket_name: Option<String>,
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn collect_allowed_buckets(
+    allowed: Option<&B2AllowedLegacyOrV4>,
+    storage: Option<&B2StorageApiInfo>,
+) -> Vec<B2AllowedBucket> {
+    let mut out = Vec::new();
+    if let Some(al) = allowed {
+        for entry in &al.buckets {
+            if let Some(id) = non_empty_trimmed(entry.id.as_deref().or(entry.bucket_id.as_deref()))
+            {
+                let name =
+                    non_empty_trimmed(entry.name.as_deref().or(entry.bucket_name.as_deref()));
+                out.push(B2AllowedBucket { id, name });
+            }
+        }
+        if out.is_empty()
+            && let Some(id) = non_empty_trimmed(al.bucket_id.as_deref())
+        {
+            out.push(B2AllowedBucket {
+                id,
+                name: non_empty_trimmed(al.bucket_name.as_deref()),
+            });
+        }
+    }
+    if out.is_empty()
+        && let Some(s) = storage
+        && let Some(id) = non_empty_trimmed(s.bucket_id.as_deref())
+    {
+        out.push(B2AllowedBucket {
+            id,
+            name: non_empty_trimmed(s.bucket_name.as_deref()),
+        });
+    }
+    out
+}
+
+impl B2AuthorizeResponse {
+    fn normalize(self, api_prefix: &'static str) -> RusmitResult<B2NormalizedAuth> {
+        let storage = self.api_info.and_then(|i| i.storage_api);
+        let api_url = non_empty_trimmed(
+            storage
+                .as_ref()
+                .and_then(|s| s.api_url.as_deref())
+                .or(self.api_url.as_deref()),
+        )
+        .ok_or_else(|| RusmitError::malformed_response("B2 authorize response missing apiUrl"))?;
+        let download_url = non_empty_trimmed(
+            storage
+                .as_ref()
+                .and_then(|s| s.download_url.as_deref())
+                .or(self.download_url.as_deref()),
+        )
+        .unwrap_or_else(|| api_url.clone());
+        let recommended_part_size = storage
+            .as_ref()
+            .and_then(|s| s.recommended_part_size)
+            .or(self.recommended_part_size)
+            .unwrap_or(DEFAULT_B2_PART_SIZE);
+        let absolute_min_part_size = storage
+            .as_ref()
+            .and_then(|s| s.absolute_minimum_part_size)
+            .or(self.absolute_minimum_part_size)
+            .unwrap_or(MIN_B2_PART_SIZE);
+
+        let allowed = storage
+            .as_ref()
+            .and_then(|s| s.allowed.as_ref())
+            .or(self.allowed.as_ref());
+        let allowed_buckets = collect_allowed_buckets(allowed, storage.as_ref());
+        let allowed_name_prefix = allowed
+            .and_then(|al| non_empty_trimmed(al.name_prefix.as_deref()))
+            .or_else(|| {
+                storage
+                    .as_ref()
+                    .and_then(|s| non_empty_trimmed(s.name_prefix.as_deref()))
+            });
+        let capabilities = allowed
+            .map(|al| al.capabilities.clone())
+            .filter(|c| !c.is_empty())
+            .or_else(|| storage.as_ref().map(|s| s.capabilities.clone()))
+            .unwrap_or_default();
+
+        Ok(B2NormalizedAuth {
+            api_prefix,
+            account_id: self.account_id,
+            authorization_token: self.authorization_token,
+            api_url,
+            download_url,
+            recommended_part_size,
+            absolute_min_part_size,
+            allowed_buckets,
+            allowed_name_prefix,
+            capabilities,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct B2ListBucketsRequest {
     account_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bucket_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct B2ListBucketsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     buckets: Vec<B2Bucket>,
 }
 
@@ -1433,6 +1866,7 @@ struct B2ListFileVersionsRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct B2ListFilesResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     files: Vec<B2FileInfo>,
     next_file_name: Option<String>,
 }
@@ -1440,6 +1874,7 @@ struct B2ListFilesResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct B2ListVersionsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     files: Vec<B2FileInfo>,
     next_file_name: Option<String>,
     next_file_id: Option<String>,
@@ -1450,7 +1885,7 @@ struct B2ListVersionsResponse {
 struct B2FileInfo {
     file_id: Option<String>,
     file_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     content_length: u64,
     action: Option<String>,
     upload_timestamp: Option<i64>,
@@ -1515,6 +1950,47 @@ struct B2CopyFileRequest {
 struct B2ErrorBody {
     code: Option<String>,
     message: Option<String>,
+}
+
+fn should_refresh_upload_url(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn resolve_initial_b2_pwd(
+    requested: Option<&VfsPath>,
+    allowed_buckets: &[B2AllowedBucket],
+    allowed_name_prefix: Option<&str>,
+) -> VfsPath {
+    if let Some(p) = requested
+        && !p.is_root()
+    {
+        return p.clone();
+    }
+    if allowed_buckets.len() == 1
+        && let Some(bname) = allowed_buckets[0].name.as_deref().filter(|n| !n.is_empty())
+    {
+        let mut raw = format!("/{bname}");
+        if let Some(np) = allowed_name_prefix
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+        {
+            raw.push('/');
+            raw.push_str(np);
+        }
+        if let Ok(parsed) = VfsPath::parse(&raw) {
+            return parsed;
+        }
+    }
+    VfsPath::root()
 }
 
 fn split_b2_path(path: &VfsPath) -> RusmitResult<(String, Option<String>)> {
@@ -1759,6 +2235,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn b2_v4_null_buckets_and_folder_content_length_deserialize() {
+        let v4_null_buckets = r#"{
+            "accountId": "e28f537ec68f",
+            "authorizationToken": "4_tok",
+            "apiInfo": {
+                "storageApi": {
+                    "apiUrl": "https://api004.backblazeb2.com",
+                    "downloadUrl": "https://f004.backblazeb2.com",
+                    "recommendedPartSize": 100000000,
+                    "absoluteMinimumPartSize": 5000000,
+                    "allowed": {
+                        "buckets": null,
+                        "capabilities": ["listBuckets", "listFiles", "readFiles"],
+                        "namePrefix": null
+                    }
+                }
+            }
+        }"#;
+        let parsed_auth: B2AuthorizeResponse =
+            serde_json::from_str(v4_null_buckets).expect("v4 null buckets");
+        let norm = parsed_auth.normalize(B2_API_PREFIX_V4).expect("normalize");
+        assert!(norm.allowed_buckets.is_empty());
+        assert_eq!(norm.api_url, "https://api004.backblazeb2.com");
+
+        let list_with_null_len =
+            r#"{"files":[{"fileId":null,"fileName":"dir/","contentLength":null,"action":"folder"}],"nextFileName":null}"#;
+        let parsed_list: B2ListFilesResponse =
+            serde_json::from_str(list_with_null_len).expect("null contentLength");
+        assert_eq!(parsed_list.files[0].content_length, 0);
+    }
+
     #[tokio::test]
     async fn b2_auth_upload_url_and_large_file_mock_roundtrip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1847,6 +2355,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(large_up, 9);
+        conn.disconnect().await.unwrap();
+        mock.abort();
+    }
+
+    fn handle_v4_mock_request(
+        req: &str,
+        base_c: &str,
+        upload_hits: &std::sync::atomic::AtomicUsize,
+        copied_names: &std::sync::Mutex<Vec<String>>,
+    ) -> (&'static str, String) {
+        if req.contains("/b2api/v4/b2_authorize_account") {
+            let body = format!(
+                r#"{{"accountId":"acc_v4","authorizationToken":"tok_v4","apiInfo":{{"storageApi":{{"apiUrl":"{base_c}","downloadUrl":"{base_c}","recommendedPartSize":100000000,"absoluteMinimumPartSize":5000000,"allowed":{{"buckets":[{{"id":"bid_only","name":"restricted-bkt"}}],"capabilities":["listFiles","readFiles","writeFiles","deleteFiles"],"namePrefix":null}}}}}}}}"#
+            );
+            ("HTTP/1.1 200 OK", body)
+        } else if req.contains("b2_list_buckets") {
+            (
+                "HTTP/1.1 401 Unauthorized",
+                r#"{"code":"unauthorized","message":"restricted key has no listBuckets"}"#
+                    .to_string(),
+            )
+        } else if req.contains("/b2api/v4/b2_list_file_names") {
+            if req.contains("\"prefix\":\"src/\"") {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"files":[{"fileId":"fid_1","fileName":"src/note.txt","contentLength":4,"action":"upload"}],"nextFileName":null}"#
+                        .to_string(),
+                )
+            } else if req.contains("\"prefix\":\"src\"") {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"files":[],"nextFileName":null}"#.to_string(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"files":[{"fileId":"fid_a","fileName":"hello.txt","contentLength":5,"action":"upload"}],"nextFileName":null}"#
+                        .to_string(),
+                )
+            }
+        } else if req.contains("/b2api/v4/b2_get_upload_url") {
+            (
+                "HTTP/1.1 200 OK",
+                format!(r#"{{"uploadUrl":"{base_c}/pod_upload","authorizationToken":"utok_v4"}}"#),
+            )
+        } else if req.contains("POST /pod_upload") {
+            if upload_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                (
+                    "HTTP/1.1 401 Unauthorized",
+                    r#"{"code":"expired_auth_token","message":"pod token expired"}"#.to_string(),
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"fileId":"fid_up","fileName":"retry.txt"}"#.to_string(),
+                )
+            }
+        } else if req.contains("/b2api/v4/b2_copy_file") {
+            if let Some(body) = req.split("\r\n\r\n").nth(1)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                && let Some(name) = v["fileName"].as_str()
+            {
+                copied_names.lock().unwrap().push(name.to_string());
+            }
+            (
+                "HTTP/1.1 200 OK",
+                r#"{"fileId":"fid_copied","fileName":"dst/note.txt"}"#.to_string(),
+            )
+        } else {
+            (
+                "HTTP/1.1 404 Not Found",
+                r#"{"code":"not_found"}"#.to_string(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn b2_v4_restricted_key_upload_retry_and_folder_copy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let base_c = base.clone();
+        let upload_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upload_hits_c = upload_hits.clone();
+        let copied_names = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let copied_names_c = copied_names.clone();
+        let mock = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status_line, json) =
+                    handle_v4_mock_request(&req, &base_c, &upload_hits_c, &copied_names_c);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+            }
+        });
+
+        let mut conn = B2Connection::new();
+        let cancel = CancellationToken::new();
+        let creds = ConnectionCredentials {
+            protocol: ProtocolKind::B2,
+            host: base,
+            port: addr.port(),
+            username: "restricted-key-id".to_string(),
+            password_or_token: Some("restricted-app-key".to_string()),
+            initial_path: None,
+            trust_policy: TlsTrustPolicy::InsecureTestbedOnly,
+        };
+        conn.connect(&creds, &cancel).await.unwrap();
+        assert_eq!(conn.pwd(&cancel).await.unwrap().as_str(), "/restricted-bkt");
+
+        let root_buckets = conn.list_dir(&VfsPath::root(), &cancel).await.unwrap();
+        assert_eq!(root_buckets.len(), 1);
+        assert_eq!(root_buckets[0].name, "restricted-bkt");
+
+        let files = conn
+            .list_dir(&VfsPath::parse("/restricted-bkt").unwrap(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+
+        conn.keep_alive(&cancel).await.unwrap();
+
+        let uploaded = conn
+            .upload(
+                &TransferRequest {
+                    remote_path: VfsPath::parse("/restricted-bkt/retry.txt").unwrap(),
+                    byte_offset: 0,
+                    total_size: Some(4),
+                    gzipped: false,
+                },
+                b"data",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded, 4);
+        assert_eq!(upload_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        conn.remote_copy(
+            &VfsPath::parse("/restricted-bkt/src").unwrap(),
+            &VfsPath::parse("/restricted-bkt").unwrap(),
+            "dst",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*copied_names.lock().unwrap(), vec!["dst/note.txt"]);
+
         conn.disconnect().await.unwrap();
         mock.abort();
     }

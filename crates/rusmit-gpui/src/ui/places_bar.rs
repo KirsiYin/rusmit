@@ -216,10 +216,17 @@ pub fn render_places_bar(
                             .enumerate()
                             .map(|(ix, fav)| {
                                 let fav_clone = fav.clone();
-                                let is_oauth =
-                                    crate::state::is_oauth_cloud_protocol(fav.protocol);
+                                let is_oauth = crate::state::is_oauth_cloud_protocol(fav.protocol);
+                                let is_b2 = crate::state::is_b2_protocol(fav.protocol);
+                                let b2_bucket = if is_b2 {
+                                    crate::state::b2_bucket_from_path(fav.initial_path.as_deref())
+                                } else {
+                                    None
+                                };
                                 let subtitle = if is_oauth {
                                     "OAuth 2.0 Cloud".to_string()
+                                } else if is_b2 {
+                                    b2_bucket.clone().unwrap_or_else(|| fav.host.clone())
                                 } else {
                                     fav.host.clone()
                                 };
@@ -227,6 +234,12 @@ pub fn render_places_bar(
                                 let tip_host: SharedString = if is_oauth {
                                     format!("{} (OAuth 2.0)", fav.protocol.family().display_name())
                                         .into()
+                                } else if is_b2 {
+                                    format!(
+                                        "Backblaze B2 ({})",
+                                        b2_bucket.as_deref().unwrap_or(&fav.host)
+                                    )
+                                    .into()
                                 } else {
                                     format!(
                                         "{} ({}:{})",

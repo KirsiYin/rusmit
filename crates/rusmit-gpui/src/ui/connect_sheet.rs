@@ -136,8 +136,8 @@ pub fn render_connect_sheet(
                     ),
                 ),
         )
-        // Common endpoint fields (hidden for OAuth cloud drives that use fixed API endpoints)
-        .when(!is_oauth_drive, |col| {
+        // Common endpoint fields (hidden for OAuth cloud drives and Backblaze B2 which have dedicated fields)
+        .when(!is_oauth_drive && family != ProtocolFamily::B2, |col| {
             col.child(render_field_row(
                 "Server / Endpoint",
                 palette,
@@ -394,13 +394,14 @@ pub fn render_connect_sheet(
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.text_secondary)
-                            .child("BACKBLAZE B2"),
+                            .child("BACKBLAZE B2 (NATIVE API V4)"),
                     )
-                    .child(render_field_row(
-                        "B2 Bucket",
-                        palette,
-                        view.inputs.conn_b2_bucket.clone(),
-                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child("Connects to api.backblazeb2.com. Leave Bucket empty for Master/Unrestricted keys, or enter a bucket name for restricted Application Keys."),
+                    )
                     .child(render_field_row(
                         "Key ID",
                         palette,
@@ -410,6 +411,11 @@ pub fn render_connect_sheet(
                         "Application Key",
                         palette,
                         view.inputs.conn_b2_app_key.clone(),
+                    ))
+                    .child(render_field_row(
+                        "Bucket (Optional)",
+                        palette,
+                        view.inputs.conn_b2_bucket.clone(),
                     )),
             )
         })

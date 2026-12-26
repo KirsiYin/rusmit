@@ -2039,6 +2039,10 @@ impl RootWindowView {
         for fav in &mut snap.favorites {
             if crate::state::is_oauth_cloud_protocol(fav.protocol) {
                 fav.host = fav.protocol.family().canonical_id().to_string();
+            } else if crate::state::is_b2_protocol(fav.protocol)
+                && !crate::state::is_explicit_b2_endpoint(&fav.host)
+            {
+                fav.host = crate::state::DEFAULT_B2_HOST.to_string();
             }
         }
         self.state
@@ -2743,6 +2747,9 @@ impl RootWindowView {
             sheet.favorite_name.trim().to_string()
         } else if crate::state::is_oauth_cloud_protocol(proto) || host.is_empty() {
             proto.family().display_name().to_string()
+        } else if crate::state::is_b2_protocol(proto) {
+            crate::state::b2_bucket_from_path(creds.initial_path.as_ref().map(|p| p.as_str()))
+                .unwrap_or_else(|| "Backblaze B2".to_string())
         } else {
             host.clone()
         };
@@ -3293,6 +3300,21 @@ impl RootWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        const MENU_ACTIONS: &[(&str, MenuCommand)] = &[
+            ("transfer", MenuCommand::TransferSelected),
+            ("transfer_no_rules", MenuCommand::TransferWithoutRules),
+            ("get_info", MenuCommand::GetInfo),
+            ("quick_look", MenuCommand::QuickLook),
+            ("batch_rename", MenuCommand::BatchRename),
+            ("duplicate", MenuCommand::Duplicate),
+            ("move_files", MenuCommand::MoveFiles),
+            ("new_folder", MenuCommand::NewFolder),
+            ("new_file", MenuCommand::NewFile),
+            ("new_symlink", MenuCommand::NewSymlink),
+            ("copy_url", MenuCommand::CopyUrl),
+            ("raw_command", MenuCommand::RawCommand),
+            ("delete", MenuCommand::Delete),
+        ];
         let target_pane = self
             .context_menu
             .as_ref()
@@ -3308,23 +3330,12 @@ impl RootWindowView {
         match action_id {
             "open_local" => self.open_selected_local_items(target_pane, window, cx),
             "open_local_with" => self.open_selected_local_items_with(target_pane, window, cx),
-            "transfer" => self.execute_menu_command(MenuCommand::TransferSelected, window, cx),
-            "transfer_no_rules" => {
-                self.execute_menu_command(MenuCommand::TransferWithoutRules, window, cx)
-            }
-            "get_info" => self.execute_menu_command(MenuCommand::GetInfo, window, cx),
-            "quick_look" => self.execute_menu_command(MenuCommand::QuickLook, window, cx),
             "edit_remote" => self.open_editor_for_selection(window, cx),
-            "batch_rename" => self.execute_menu_command(MenuCommand::BatchRename, window, cx),
-            "duplicate" => self.execute_menu_command(MenuCommand::Duplicate, window, cx),
-            "move_files" => self.execute_menu_command(MenuCommand::MoveFiles, window, cx),
-            "new_folder" => self.execute_menu_command(MenuCommand::NewFolder, window, cx),
-            "new_file" => self.execute_menu_command(MenuCommand::NewFile, window, cx),
-            "new_symlink" => self.execute_menu_command(MenuCommand::NewSymlink, window, cx),
-            "copy_url" => self.execute_menu_command(MenuCommand::CopyUrl, window, cx),
-            "raw_command" => self.execute_menu_command(MenuCommand::RawCommand, window, cx),
-            "delete" => self.execute_menu_command(MenuCommand::Delete, window, cx),
-            _ => {}
+            other => {
+                if let Some(&(_, cmd)) = MENU_ACTIONS.iter().find(|(id, _)| *id == other) {
+                    self.execute_menu_command(cmd, window, cx);
+                }
+            }
         }
     }
 

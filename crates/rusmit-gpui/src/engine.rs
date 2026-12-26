@@ -133,12 +133,8 @@ fn default_production_storage_root() -> PathBuf {
             .filter(|v| !v.is_empty())
             .map(|x| PathBuf::from(x).join("rusmit"))
             .or_else(|| {
-                std::env::var_os("HOME").map(|h| {
-                    PathBuf::from(h)
-                        .join(".local")
-                        .join("share")
-                        .join("rusmit")
-                })
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".local").join("share").join("rusmit"))
             })
             .unwrap_or_else(|| std::env::temp_dir().join("rusmit"))
     }
@@ -233,7 +229,8 @@ pub struct AppEngineBridge {
     tab_endpoints: Arc<RwLock<HashMap<Uuid, (ConnectionCredentials, ConnectionOptions)>>>,
     tab_s3_iam: Arc<RwLock<HashMap<Uuid, S3IamConfig>>>,
     tab_reconnect_locks: Arc<Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>>,
-    oauth_callbacks: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<RusmitResult<String>>>>>,
+    oauth_callbacks:
+        Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<RusmitResult<String>>>>>,
     staging_files: Arc<Mutex<HashMap<Uuid, Vec<PathBuf>>>>,
     local_fs: LocalFsClient,
 }
@@ -713,8 +710,7 @@ impl AppEngineBridge {
             .await
     }
 
-    pub async fn open_local_paths(
-        &self,
+    async fn validate_local_open_targets(
         paths: &[PathBuf],
         app_path: Option<&Path>,
     ) -> RusmitResult<()> {
@@ -737,6 +733,15 @@ impl AppEngineBridge {
                 app.display()
             )));
         }
+        Ok(())
+    }
+
+    pub async fn open_local_paths(
+        &self,
+        paths: &[PathBuf],
+        app_path: Option<&Path>,
+    ) -> RusmitResult<()> {
+        Self::validate_local_open_targets(paths, app_path).await?;
         if self.is_isolated() {
             return Ok(());
         }
@@ -919,9 +924,11 @@ impl AppEngineBridge {
             .filter(|s| !s.is_empty())?;
         let cfg = oauth_pkce_config_for_protocol(creds.protocol, &[]).ok()?;
         let service = format!("rusmit.oauth.{}", cfg.provider);
-        let mut flow = OAuth2PkceFlow::new(cfg, client_id)
-            .ok()?
-            .with_keychain(Arc::clone(&self.keychain), service, "default");
+        let mut flow = OAuth2PkceFlow::new(cfg, client_id).ok()?.with_keychain(
+            Arc::clone(&self.keychain),
+            service,
+            "default",
+        );
         if let Some(secret) =
             crate::oauth_config::effective_oauth_client_secret(creds.protocol, client_id)
         {
@@ -1026,6 +1033,11 @@ impl AppEngineBridge {
             let name = if sheet.favorite_name.trim().is_empty() {
                 if crate::state::is_oauth_cloud_protocol(creds.protocol) {
                     creds.protocol.family().display_name().to_string()
+                } else if crate::state::is_b2_protocol(creds.protocol) {
+                    crate::state::b2_bucket_from_path(
+                        creds.initial_path.as_ref().map(|p| p.as_str()),
+                    )
+                    .unwrap_or_else(|| "Backblaze B2".to_string())
                 } else {
                     creds.host.clone()
                 }
@@ -1560,6 +1572,112 @@ impl AppEngineBridge {
         }
     }
 
+    async fn authorize_oauth_custom_scheme(
+        &self,
+        protocol: ProtocolKind,
+        has_existing_session: bool,
+        form_fields: &mut ProtocolFormFields,
+        oauth_sheet: &mut OAuthSheetModel,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<OAuthTokenSet> {
+        let (expected_state, auth_url) = if has_existing_session {
+            (
+                oauth_sheet.state_token.clone(),
+                oauth_sheet.auth_url.clone().unwrap_or_default(),
+            )
+        } else {
+            let session = self.prepare_oauth_sheet_with_redirect(
+                protocol,
+                form_fields,
+                crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI,
+                oauth_sheet,
+            )?;
+            (session.state, session.authorization_url)
+        };
+
+        if !self.is_isolated() {
+            crate::oauth_scheme::register_custom_url_scheme_if_needed();
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut map = self
+                .oauth_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(expected_state.clone(), tx);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        let ipc_listener = crate::oauth_scheme::OAuthIpcListener::bind(&self.config.storage_root)
+            .await
+            .ok();
+
+        let _ = self.open_external_url(&auth_url).await;
+
+        let code = self
+            .await_custom_scheme_code(
+                &expected_state,
+                rx,
+                #[cfg(not(target_os = "macos"))]
+                ipc_listener,
+                cancel,
+            )
+            .await?;
+        oauth_sheet.auth_code = code;
+        self.complete_oauth_sheet_exchange(form_fields, oauth_sheet, cancel)
+            .await
+    }
+
+    async fn await_custom_scheme_code(
+        &self,
+        expected_state: &str,
+        mut rx: tokio::sync::oneshot::Receiver<RusmitResult<String>>,
+        #[cfg(not(target_os = "macos"))] ipc_listener: Option<
+            crate::oauth_scheme::OAuthIpcListener,
+        >,
+        cancel: &CancellationToken,
+    ) -> RusmitResult<String> {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(ipc) = ipc_listener {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                        map.remove(expected_state);
+                        return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
+                    }
+                    recv = &mut rx => {
+                        return match recv {
+                            Ok(res) => res,
+                            Err(_) => Err(RusmitError::cancelled("OAuth2 callback channel closed")),
+                        };
+                    }
+                    fwd = ipc.wait_for_callback_url(cancel) => {
+                        if let Ok(raw_url) = fwd {
+                            let _ = self.deliver_oauth_callback_url(&raw_url);
+                        }
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(expected_state);
+                Err(RusmitError::cancelled("OAuth2 authorization cancelled"))
+            }
+            recv = &mut rx => {
+                match recv {
+                    Ok(res) => res,
+                    Err(_) => Err(RusmitError::cancelled("OAuth2 callback channel closed")),
+                }
+            }
+        }
+    }
+
     pub async fn authorize_oauth_loopback(
         &self,
         protocol: ProtocolKind,
@@ -1587,136 +1705,50 @@ impl AppEngineBridge {
         };
 
         if use_custom_scheme {
-            let (expected_state, auth_url) = if has_existing_session {
-                (
-                    oauth_sheet.state_token.clone(),
-                    oauth_sheet.auth_url.clone().unwrap_or_default(),
-                )
-            } else {
-                let session = self.prepare_oauth_sheet_with_redirect(
-                    protocol,
-                    form_fields,
-                    crate::oauth_config::OAUTH_CUSTOM_REDIRECT_URI,
-                    oauth_sheet,
-                )?;
-                (session.state, session.authorization_url)
-            };
-
-            if !self.is_isolated() {
-                crate::oauth_scheme::register_custom_url_scheme_if_needed();
-            }
-
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            {
-                let mut map = self
-                    .oauth_callbacks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.insert(expected_state.clone(), tx);
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            let ipc_listener = crate::oauth_scheme::OAuthIpcListener::bind(&self.config.storage_root)
-                .await
-                .ok();
-
-            let _ = self.open_external_url(&auth_url).await;
-
-            #[cfg(not(target_os = "macos"))]
-            let code = if let Some(ipc) = ipc_listener {
-                let mut rx = rx;
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                            map.remove(&expected_state);
-                            return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
-                        }
-                        recv = &mut rx => {
-                            match recv {
-                                Ok(res) => break res?,
-                                Err(_) => return Err(RusmitError::cancelled("OAuth2 callback channel closed")),
-                            }
-                        }
-                        fwd = ipc.wait_for_callback_url(&cancel) => {
-                            if let Ok(raw_url) = fwd {
-                                let _ = self.deliver_oauth_callback_url(&raw_url);
-                            }
-                        }
-                    }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                        map.remove(&expected_state);
-                        return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
-                    }
-                    recv = rx => {
-                        match recv {
-                            Ok(res) => res?,
-                            Err(_) => return Err(RusmitError::cancelled("OAuth2 callback channel closed")),
-                        }
-                    }
-                }
-            };
-
-            #[cfg(target_os = "macos")]
-            let code = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let mut map = self.oauth_callbacks.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(&expected_state);
-                    return Err(RusmitError::cancelled("OAuth2 authorization cancelled"));
-                }
-                recv = rx => {
-                    match recv {
-                        Ok(res) => res?,
-                        Err(_) => return Err(RusmitError::cancelled("OAuth2 callback channel closed")),
-                    }
-                }
-            };
-            oauth_sheet.auth_code = code;
             return self
-                .complete_oauth_sheet_exchange(form_fields, oauth_sheet, &cancel)
+                .authorize_oauth_custom_scheme(
+                    protocol,
+                    has_existing_session,
+                    form_fields,
+                    oauth_sheet,
+                    &cancel,
+                )
                 .await;
         }
 
-        let (listener, expected_state, auth_url) = if has_existing_session
-            && !oauth_sheet.redirect_uri.trim().is_empty()
-        {
-            let fallback_port = if form_fields.oauth_redirect_port == 0 {
-                8765
+        let (listener, expected_state, auth_url) =
+            if has_existing_session && !oauth_sheet.redirect_uri.trim().is_empty() {
+                let fallback_port = if form_fields.oauth_redirect_port == 0 {
+                    8765
+                } else {
+                    form_fields.oauth_redirect_port
+                };
+                let port = url::Url::parse(&oauth_sheet.redirect_uri)
+                    .ok()
+                    .and_then(|u| u.port())
+                    .unwrap_or(fallback_port);
+                let (_bound_addr, listener) =
+                    OAuth2PkceFlow::bind_loopback_callback_listener(port).await?;
+                let state = oauth_sheet.state_token.clone();
+                let url = oauth_sheet.auth_url.clone().unwrap_or_default();
+                (listener, state, url)
             } else {
-                form_fields.oauth_redirect_port
+                let port = if form_fields.oauth_redirect_port == 0 {
+                    8765
+                } else {
+                    form_fields.oauth_redirect_port
+                };
+                let (bound_addr, listener) =
+                    OAuth2PkceFlow::bind_loopback_callback_listener(port).await?;
+                let redirect_uri = format!("http://127.0.0.1:{}/callback", bound_addr.port());
+                let session = self.prepare_oauth_sheet_with_redirect(
+                    protocol,
+                    form_fields,
+                    &redirect_uri,
+                    oauth_sheet,
+                )?;
+                (listener, session.state, session.authorization_url)
             };
-            let port = url::Url::parse(&oauth_sheet.redirect_uri)
-                .ok()
-                .and_then(|u| u.port())
-                .unwrap_or(fallback_port);
-            let (_bound_addr, listener) = OAuth2PkceFlow::bind_loopback_callback_listener(port).await?;
-            let state = oauth_sheet.state_token.clone();
-            let url = oauth_sheet.auth_url.clone().unwrap_or_default();
-            (listener, state, url)
-        } else {
-            let port = if form_fields.oauth_redirect_port == 0 {
-                8765
-            } else {
-                form_fields.oauth_redirect_port
-            };
-            let (bound_addr, listener) =
-                OAuth2PkceFlow::bind_loopback_callback_listener(port).await?;
-            let redirect_uri = format!("http://127.0.0.1:{}/callback", bound_addr.port());
-            let session = self.prepare_oauth_sheet_with_redirect(
-                protocol,
-                form_fields,
-                &redirect_uri,
-                oauth_sheet,
-            )?;
-            (listener, session.state, session.authorization_url)
-        };
 
         let _ = self.open_external_url(&auth_url).await;
         let code =
@@ -3906,11 +3938,7 @@ mod tests {
             kc2.get_secret("rusmit.test", "acct").await.expect("get"),
             Some("secret-val".to_string())
         );
-        assert!(
-            kc2.delete_secret("rusmit.test", "acct")
-                .await
-                .expect("del")
-        );
+        assert!(kc2.delete_secret("rusmit.test", "acct").await.expect("del"));
         assert_eq!(
             kc2.get_secret("rusmit.test", "acct").await.expect("get2"),
             None

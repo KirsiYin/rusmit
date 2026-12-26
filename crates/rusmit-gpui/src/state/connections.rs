@@ -286,6 +286,8 @@ impl Default for ConnectSheetModel {
     }
 }
 
+pub const DEFAULT_B2_HOST: &str = rusmit_protocols::b2::DEFAULT_B2_HOST;
+
 pub fn is_oauth_cloud_protocol(protocol: ProtocolKind) -> bool {
     matches!(
         protocol.family(),
@@ -294,6 +296,65 @@ pub fn is_oauth_cloud_protocol(protocol: ProtocolKind) -> bool {
             | ProtocolFamily::Box
             | ProtocolFamily::OneDrive
     )
+}
+
+pub fn is_b2_protocol(protocol: ProtocolKind) -> bool {
+    protocol == ProtocolKind::B2
+}
+
+pub fn is_explicit_b2_endpoint(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower == DEFAULT_B2_HOST
+        || lower.ends_with(".backblazeb2.com")
+        || lower == "127.0.0.1"
+        || lower == "localhost"
+        || lower == "::1"
+}
+
+pub fn b2_bucket_from_path(path: Option<&str>) -> Option<String> {
+    let raw = path?.trim();
+    let seg = raw.trim_start_matches('/').split('/').next()?;
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn normalize_b2_initial_path(bucket: &str, raw_path: &str) -> String {
+    let clean_bucket = bucket.trim().trim_matches('/');
+    let clean_raw = raw_path.trim();
+    if clean_bucket.is_empty() {
+        if clean_raw.is_empty() {
+            "/".to_string()
+        } else if clean_raw.starts_with('/') {
+            clean_raw.to_string()
+        } else {
+            format!("/{clean_raw}")
+        }
+    } else if clean_raw.is_empty() || clean_raw == "/" {
+        format!("/{clean_bucket}")
+    } else {
+        let prefixed = if clean_raw.starts_with('/') {
+            clean_raw.to_string()
+        } else {
+            format!("/{clean_raw}")
+        };
+        let exact = format!("/{clean_bucket}");
+        let under = format!("/{clean_bucket}/");
+        if prefixed == exact || prefixed.starts_with(&under) {
+            prefixed
+        } else {
+            format!("/{clean_bucket}{prefixed}")
+        }
+    }
 }
 
 impl ConnectSheetModel {
@@ -342,6 +403,7 @@ impl ConnectSheetModel {
             ..Default::default()
         };
         let is_oauth = is_oauth_cloud_protocol(fav.protocol);
+        let is_b2 = is_b2_protocol(fav.protocol);
         let password_or_token = if is_oauth {
             if let Some(raw_secret) = secret {
                 let trimmed = raw_secret.trim();
@@ -361,11 +423,23 @@ impl ConnectSheetModel {
                 }
             }
             None
+        } else if is_b2 {
+            form_fields.b2_key_id = fav.username.clone().unwrap_or_default();
+            form_fields.b2_application_key = secret.filter(|s| !s.is_empty());
+            form_fields.b2_bucket =
+                b2_bucket_from_path(fav.initial_path.as_deref()).unwrap_or_default();
+            None
         } else {
             secret
         };
         let host = if is_oauth {
             fav.protocol.family().canonical_id().to_string()
+        } else if is_b2 {
+            if is_explicit_b2_endpoint(&fav.host) {
+                fav.host.trim().to_string()
+            } else {
+                DEFAULT_B2_HOST.to_string()
+            }
         } else {
             fav.host.clone()
         };
@@ -390,6 +464,14 @@ impl ConnectSheetModel {
     }
 
     pub fn effective_secret(&self) -> Option<String> {
+        if self.protocol.family() == ProtocolFamily::B2 {
+            return self
+                .form_fields
+                .b2_application_key
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned();
+        }
         if let Some(pw) = self.password_or_token.as_ref().filter(|s| !s.is_empty()) {
             return Some(pw.clone());
         }
@@ -441,9 +523,16 @@ impl ConnectSheetModel {
 
     pub fn to_credentials(&self) -> RusmitResult<ConnectionCredentials> {
         let is_oauth = is_oauth_cloud_protocol(self.protocol);
+        let is_b2 = is_b2_protocol(self.protocol);
         let host = self.host.trim();
         let effective_host = if is_oauth {
             self.protocol.family().canonical_id().to_string()
+        } else if is_b2 {
+            if is_explicit_b2_endpoint(host) {
+                host.to_string()
+            } else {
+                DEFAULT_B2_HOST.to_string()
+            }
         } else if !host.is_empty() {
             host.to_string()
         } else if self.protocol == ProtocolKind::Sftp
@@ -476,7 +565,11 @@ impl ConnectSheetModel {
             ));
         };
 
-        let initial_path = if self.initial_path.trim().is_empty() {
+        let initial_path = if is_b2 {
+            let normalized =
+                normalize_b2_initial_path(&self.form_fields.b2_bucket, &self.initial_path);
+            Some(VfsPath::parse(&normalized)?)
+        } else if self.initial_path.trim().is_empty() {
             None
         } else {
             Some(VfsPath::parse(&self.initial_path)?)
@@ -488,15 +581,19 @@ impl ConnectSheetModel {
             self.trust_policy.clone()
         };
 
+        let username = if is_oauth {
+            String::new()
+        } else if is_b2 {
+            self.form_fields.b2_key_id.trim().to_string()
+        } else {
+            self.username.trim().to_string()
+        };
+
         Ok(ConnectionCredentials {
             protocol: self.protocol,
             host: effective_host,
             port: self.port,
-            username: if is_oauth {
-                String::new()
-            } else {
-                self.username.trim().to_string()
-            },
+            username,
             password_or_token: self.effective_secret(),
             initial_path,
             trust_policy,
@@ -1180,7 +1277,10 @@ mod tests {
             ),
             Some(("SHA256:AbCdEf123".to_string(), "::1".to_string(), 2222))
         );
+    }
 
+    #[test]
+    fn dropbox_oauth_token_bundle_and_stale_host_isolation() {
         // Dropbox OAuth2 refreshable token bundle serialization & favorite round-trip
         let mut dbx_sheet = ConnectSheetModel::default();
         dbx_sheet.set_protocol(ProtocolKind::Dropbox);
@@ -1225,5 +1325,72 @@ mod tests {
         let normalized = ConnectSheetModel::from_favorite(&legacy_bad_fav, None);
         assert_eq!(normalized.host, "dropbox");
         assert_eq!(normalized.favorite_name, "dropbox");
+    }
+
+    #[test]
+    fn b2_credentials_stale_host_and_favorite_roundtrip() {
+        // Switching from SFTP to B2 without filling B2 fields must never leak SFTP username/password
+        let mut stale_empty_b2 = ConnectSheetModel {
+            protocol: ProtocolKind::Sftp,
+            host: "oci".to_string(),
+            username: "ubuntu".to_string(),
+            password_or_token: Some("stale-sftp-pw".to_string()),
+            ..Default::default()
+        };
+        stale_empty_b2.set_protocol(ProtocolKind::B2);
+        let empty_b2_creds = stale_empty_b2.to_credentials().expect("empty b2 creds");
+        assert_eq!(empty_b2_creds.host, DEFAULT_B2_HOST);
+        assert!(empty_b2_creds.username.is_empty());
+        assert!(empty_b2_creds.password_or_token.is_none());
+
+        let mut stale_to_b2 = ConnectSheetModel {
+            protocol: ProtocolKind::Sftp,
+            host: "oci".to_string(),
+            username: "ubuntu".to_string(),
+            password_or_token: Some("stale-sftp-pw".to_string()),
+            ..Default::default()
+        };
+        stale_to_b2.set_protocol(ProtocolKind::B2);
+        stale_to_b2.form_fields.b2_key_id = "005key123".to_string();
+        stale_to_b2.form_fields.b2_application_key = Some("K005secret".to_string());
+        stale_to_b2.form_fields.b2_bucket = "media-backup".to_string();
+        let b2_creds = stale_to_b2.to_credentials().expect("b2 creds");
+        assert_eq!(b2_creds.host, DEFAULT_B2_HOST);
+        assert_eq!(b2_creds.username, "005key123");
+        assert_eq!(b2_creds.password_or_token.as_deref(), Some("K005secret"));
+        assert_eq!(
+            b2_creds.initial_path.as_ref().map(|p| p.as_str()),
+            Some("/media-backup")
+        );
+
+        let mut b2_fav = FavoriteRecord::new("B2 Media", ProtocolKind::B2, DEFAULT_B2_HOST);
+        b2_fav.username = Some("005key123".to_string());
+        b2_fav.initial_path = Some("/media-backup/2026".to_string());
+        let restored_b2 = ConnectSheetModel::from_favorite(&b2_fav, Some("K005secret".to_string()));
+        assert_eq!(restored_b2.host, DEFAULT_B2_HOST);
+        assert_eq!(restored_b2.form_fields.b2_key_id, "005key123");
+        assert_eq!(
+            restored_b2.form_fields.b2_application_key.as_deref(),
+            Some("K005secret")
+        );
+        assert_eq!(restored_b2.form_fields.b2_bucket, "media-backup");
+        assert_eq!(
+            restored_b2
+                .to_credentials()
+                .expect("restored b2 creds")
+                .initial_path
+                .as_ref()
+                .map(|p| p.as_str()),
+            Some("/media-backup/2026")
+        );
+
+        let mut local_b2 = ConnectSheetModel::default();
+        local_b2.set_protocol(ProtocolKind::B2);
+        local_b2.host = "http://127.0.0.1:9100".to_string();
+        local_b2.form_fields.b2_key_id = "local_key".to_string();
+        assert_eq!(
+            local_b2.to_credentials().expect("local b2").host,
+            "http://127.0.0.1:9100"
+        );
     }
 }

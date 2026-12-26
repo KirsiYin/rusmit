@@ -293,6 +293,21 @@ pub fn render_servers_view_sheet(
                                                                         .family()
                                                                         .display_name()
                                                                 )
+                                                            } else if crate::state::is_b2_protocol(
+                                                                fav.protocol,
+                                                            ) {
+                                                                if let Some(bucket) =
+                                                                    crate::state::b2_bucket_from_path(
+                                                                        fav.initial_path.as_deref(),
+                                                                    )
+                                                                {
+                                                                    format!("Backblaze B2 · {bucket}")
+                                                                } else {
+                                                                    format!(
+                                                                        "Backblaze B2 · {}",
+                                                                        fav.host
+                                                                    )
+                                                                }
                                                             } else {
                                                                 format!(
                                                                     "{}://{}:{}",
@@ -462,6 +477,27 @@ pub fn render_favorites_editor_sheet(
                                             v.inputs.fav_username.update(cx, |inp, cx| {
                                                 inp.set_text(String::new(), cx);
                                             });
+                                        } else if crate::state::is_b2_protocol(pk)
+                                            && !crate::state::is_explicit_b2_endpoint(
+                                                &v.state.favorites_editor.draft_host,
+                                            )
+                                        {
+                                            v.state.favorites_editor.draft_host =
+                                                crate::state::DEFAULT_B2_HOST.to_string();
+                                            v.inputs.fav_host.update(cx, |inp, cx| {
+                                                inp.set_text(
+                                                    crate::state::DEFAULT_B2_HOST.to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        } else if !crate::state::is_b2_protocol(pk)
+                                            && v.state.favorites_editor.draft_host.trim()
+                                                == crate::state::DEFAULT_B2_HOST
+                                        {
+                                            v.state.favorites_editor.draft_host.clear();
+                                            v.inputs.fav_host.update(cx, |inp, cx| {
+                                                inp.set_text(String::new(), cx);
+                                            });
                                         }
                                         v.inputs.fav_port.update(cx, |inp, cx| {
                                             inp.set_text(pk.default_port().to_string(), cx);
@@ -511,13 +547,8 @@ pub fn render_favorites_editor_sheet(
             view.inputs.fav_name.clone(),
         ))
         .when(
-            !matches!(
-                ed.draft_protocol.0.family(),
-                rusmit_protocols::ProtocolFamily::GoogleDrive
-                    | rusmit_protocols::ProtocolFamily::Dropbox
-                    | rusmit_protocols::ProtocolFamily::Box
-                    | rusmit_protocols::ProtocolFamily::OneDrive
-            ),
+            !crate::state::is_oauth_cloud_protocol(ed.draft_protocol.0)
+                && !crate::state::is_b2_protocol(ed.draft_protocol.0),
             |col| {
                 col.child(render_field_row(
                     "Server / Host",
@@ -541,6 +572,41 @@ pub fn render_favorites_editor_sheet(
                 ))
             },
         )
+        .when(crate::state::is_b2_protocol(ed.draft_protocol.0), |col| {
+            col.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(palette.surface_alt_bg)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_secondary)
+                            .child("BACKBLAZE B2"),
+                    )
+                    .child(render_field_row(
+                        "Key ID",
+                        palette,
+                        view.inputs.fav_username.clone(),
+                    ))
+                    .child(render_field_row(
+                        "Application Key",
+                        palette,
+                        view.inputs.fav_secret.clone(),
+                    ))
+                    .child(render_field_row(
+                        "Auth Endpoint",
+                        palette,
+                        view.inputs.fav_host.clone(),
+                    )),
+            )
+        })
         .when(
             matches!(
                 ed.draft_protocol.0.family(),
@@ -684,7 +750,11 @@ pub fn render_favorites_editor_sheet(
             },
         )
         .child(render_field_row(
-            "Initial Path",
+            if crate::state::is_b2_protocol(ed.draft_protocol.0) {
+                "Bucket / Initial Path"
+            } else {
+                "Initial Path"
+            },
             palette,
             view.inputs.fav_initial_path.clone(),
         ))
@@ -898,6 +968,7 @@ pub fn is_protocol_enabled_in_ui(pk: ProtocolKind) -> bool {
             | ProtocolKind::WebDav
             | ProtocolKind::WebDavHttps
             | ProtocolKind::S3
+            | ProtocolKind::B2
             | ProtocolKind::Azure
             | ProtocolKind::Dropbox
     )
@@ -930,9 +1001,16 @@ impl RootWindowView {
     pub fn save_favorite_from_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ed = &mut self.state.favorites_editor;
         let is_oauth = crate::state::is_oauth_cloud_protocol(ed.draft_protocol.0);
+        let is_b2 = crate::state::is_b2_protocol(ed.draft_protocol.0);
         let raw_host = ed.draft_host.trim();
         let host = if is_oauth {
             ed.draft_protocol.0.family().canonical_id().to_string()
+        } else if is_b2 {
+            if crate::state::is_explicit_b2_endpoint(raw_host) {
+                raw_host.to_string()
+            } else {
+                crate::state::DEFAULT_B2_HOST.to_string()
+            }
         } else if !raw_host.is_empty() {
             raw_host.to_string()
         } else {
@@ -940,8 +1018,23 @@ impl RootWindowView {
             cx.notify();
             return;
         };
+        let normalized_b2_path = if is_b2 && !ed.draft_initial_path.trim().is_empty() {
+            Some(crate::state::normalize_b2_initial_path(
+                "",
+                &ed.draft_initial_path,
+            ))
+        } else {
+            None
+        };
+        let b2_bucket_label = if is_b2 {
+            crate::state::b2_bucket_from_path(normalized_b2_path.as_deref())
+        } else {
+            None
+        };
         let default_name = if is_oauth {
             protocol_short_label(ed.draft_protocol.0)
+        } else if is_b2 {
+            b2_bucket_label.as_deref().unwrap_or("Backblaze B2")
         } else {
             host.as_str()
         };
@@ -960,7 +1053,9 @@ impl RootWindowView {
         if !is_oauth && !ed.draft_username.trim().is_empty() {
             rec.username = Some(ed.draft_username.trim().to_string());
         }
-        if !ed.draft_initial_path.trim().is_empty() {
+        if let Some(b2_path) = normalized_b2_path {
+            rec.initial_path = Some(b2_path);
+        } else if !ed.draft_initial_path.trim().is_empty() {
             rec.initial_path = Some(ed.draft_initial_path.trim().to_string());
         }
         rec.group_id = ed.selected_group_id;
@@ -1075,14 +1170,15 @@ mod tests {
                 ProtocolKind::WebDav,
                 ProtocolKind::WebDavHttps,
                 ProtocolKind::S3,
+                ProtocolKind::B2,
                 ProtocolKind::Azure,
                 ProtocolKind::Dropbox,
             ]
         );
+        assert!(is_protocol_enabled_in_ui(ProtocolKind::B2));
         assert!(!is_protocol_enabled_in_ui(ProtocolKind::GoogleDrive));
         assert!(!is_protocol_enabled_in_ui(ProtocolKind::OneDrive));
         assert!(!is_protocol_enabled_in_ui(ProtocolKind::Box));
-        assert!(!is_protocol_enabled_in_ui(ProtocolKind::B2));
         assert!(!is_protocol_enabled_in_ui(ProtocolKind::OpenStackSwift));
     }
 }

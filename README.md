@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](Cargo.toml)
 
-Rusmit is a lightweight, GPU-accelerated **SFTP, FTP/FTPS, WebDAV, Amazon S3, Azure Blob, and Dropbox client for macOS** — built as a modern, open-source alternative to Transmit, ForkLift, Cyberduck, and FileZilla. It ships both a native desktop app (`Rusmit.app`) and a scriptable automation CLI (`rusmit-cli`).
+Rusmit is a lightweight, GPU-accelerated **SFTP, FTP/FTPS, WebDAV, Amazon S3, Backblaze B2, Azure Blob, and Dropbox client for macOS** — built as a modern, open-source alternative to Transmit, ForkLift, Cyberduck, and FileZilla. It ships both a native desktop app (`Rusmit.app`) and a scriptable automation CLI (`rusmit-cli`).
 
 <p align="center">
   <img src="docs/rusmit.png" alt="Rusmit dual-pane file transfer client browsing Local and Dropbox side by side" width="900" />
@@ -20,7 +20,7 @@ Rusmit is a lightweight, GPU-accelerated **SFTP, FTP/FTPS, WebDAV, Amazon S3, Az
 Use Rusmit whenever you need to browse, upload, download, edit, or synchronize files between your Mac, remote servers, object storage buckets, and cloud drives in one unified dual-pane workspace:
 
 - **Developers & Sysadmins:** Manage remote Linux servers over **SFTP** (SSH keys, `~/.ssh/config`, `ProxyCommand`, `known_hosts`), edit remote config files directly in your editor, and deploy folders recursively without leaving a single window.
-- **Cloud & DevOps Workflows:** Browse and transfer files on **Amazon S3**, S3-compatible storage (**MinIO**, **Cloudflare R2**), and **Microsoft Azure Blob Storage** with multipart uploads and path-style endpoints.
+- **Cloud & DevOps Workflows:** Browse and transfer files on **Amazon S3**, S3-compatible storage (**MinIO**, **Cloudflare R2**), **Backblaze B2** (Native API v4, Master & Restricted Application Keys), and **Microsoft Azure Blob Storage** with multipart uploads and path-style endpoints.
 - **Everyday Cloud & Web Hosting:** Connect to **Dropbox** with 1-click OAuth 2.0 PKCE sign-in (automatic token refresh) or manage websites over **FTP / FTPS Explicit** and **WebDAV / WebDAV HTTPS**.
 - **Automation & Scripting:** Run headless transfers, folder syncs, and server checks from shell scripts or CI using `rusmit-cli`.
 
@@ -58,6 +58,7 @@ These protocols are active in the UI and verified against real services or live 
 | --- | --- | --- |
 | **SFTP** | Verified (Live & Docker) | SSH2 over `rusmit-ssh`, SSH keys, `~/.ssh/config`, `ProxyCommand`, `known_hosts`, auto-reconnect |
 | **Dropbox** | Verified (Live) | Dropbox API v2, OAuth 2.0 PKCE (`x-rusmit-oauth://callback` or Copy-Code), Keychain auto-refresh |
+| **Backblaze B2** | Verified (Live) | B2 Native API v4 (`api.backblazeb2.com`), Master / Unrestricted / Restricted Application Keys, large file multipart upload, folder copy/rename |
 | **FTP / FTPS Explicit** | Verified (Docker `pure-ftpd`) | Plain FTP & Explicit TLS + 11 directory listing dialect parsers (`MLSx`, `UNIX`, `NT`, `VMS`, etc.) |
 | **WebDAV / WebDAV HTTPS** | Verified (Docker Apache `mod_dav`) | Full WebDAV CRUD & streaming transfers |
 | **Amazon S3 & S3-Compatible** | Verified (Docker `minio`) | AWS SigV4, multipart uploads, path-style addressing (works with AWS S3, MinIO, Cloudflare R2) |
@@ -70,7 +71,6 @@ The protocols below have driver scaffolding and in-process mock tests in `rusmit
 - **Google Drive** *(incoming)*
 - **Microsoft OneDrive & OneDrive for Business** *(incoming)*
 - **Box** *(incoming)*
-- **Backblaze B2** *(incoming)*
 - **Microsoft Azure File Shares** *(incoming)*
 - **FTPS Implicit** *(incoming)*
 - **Amazon S3 IAM Role (STS)** & **DreamObjects** *(incoming)*
